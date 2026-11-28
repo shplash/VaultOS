@@ -1,0 +1,53 @@
+name: Update AltSource
+
+on:
+  release:
+    types:
+      - published
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  update-source:
+    name: Update apps.json
+    # A tag is a release; a run from a branch has nothing to add.
+    if: startsWith(github.ref, 'refs/tags/')
+
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    env:
+      RELEASE_TAG: ${{ github.ref_name }}
+
+    steps:
+      - name: Clone
+        uses: actions/checkout@v4
+
+      - name: Clone the source
+        uses: actions/checkout@v4
+        with:
+          repository: shplash/shplash-repo
+          path: source
+          token: ${{ secrets.SOURCE_REPO_TOKEN }}
+
+      - name: Update the entry
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          SOURCE_FILE: source/apps.json
+        run: python3 update_source.py "$RELEASE_TAG"
+
+      - name: Commit
+        run: |
+          set -euo pipefail
+          cd source
+          if git diff --quiet -- apps.json; then
+            echo "apps.json already carries $RELEASE_TAG."
+            exit 0
+          fi
+          git config user.name "shplash-bot"
+          git config user.email "actions@github.com"
+          git add apps.json
+          git commit -m "Update VaultOS to $RELEASE_TAG"
+          git push
