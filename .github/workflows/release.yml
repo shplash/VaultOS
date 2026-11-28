@@ -4,6 +4,9 @@ on:
   release:
     types:
       - published
+  # The same build can be started by hand from a tag, so a failed run is retried
+  # without publishing the release again.
+  workflow_dispatch:
 
 defaults:
   run:
@@ -21,9 +24,9 @@ jobs:
   # binary that was never checked.
   tests:
     name: Host tests
-    # The draft build release is not a version: publishing it by accident must
-    # not build a release whose version is its tag.
-    if: github.event.release.tag_name != 'private-builds'
+    # A tag names the version: the draft build release is not one, and a run from
+    # a branch has no version to name.
+    if: startsWith(github.ref, 'refs/tags/') && github.ref_name != 'private-builds'
 
     runs-on: ${{ vars.VAULTOS_MACOS_RUNNER || 'macos-15-intel' }}
     timeout-minutes: 15
@@ -38,7 +41,7 @@ jobs:
   ios:
     name: iOS
     needs: tests
-    if: github.event.release.tag_name != 'private-builds'
+    if: startsWith(github.ref, 'refs/tags/') && github.ref_name != 'private-builds'
 
     runs-on: ${{ vars.VAULTOS_MACOS_RUNNER || 'macos-15-intel' }}
     timeout-minutes: 150
@@ -74,7 +77,7 @@ jobs:
           # Through the environment rather than written into the command: a tag
           # is free text, and one holding a quote or a backtick would otherwise
           # be run as shell.
-          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          RELEASE_TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
           cmake \
@@ -119,7 +122,7 @@ jobs:
       - name: Upload
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          RELEASE_TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
           cp build/vaultos.ipa VaultOS.ipa
