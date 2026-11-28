@@ -21,6 +21,9 @@ jobs:
   # binary that was never checked.
   tests:
     name: Host tests
+    # The draft build release is not a version: publishing it by accident must
+    # not build a release whose version is its tag.
+    if: github.event.release.tag_name != 'private-builds'
 
     runs-on: ${{ vars.VAULTOS_MACOS_RUNNER || 'macos-15-intel' }}
     timeout-minutes: 15
@@ -35,6 +38,7 @@ jobs:
   ios:
     name: iOS
     needs: tests
+    if: github.event.release.tag_name != 'private-builds'
 
     runs-on: ${{ vars.VAULTOS_MACOS_RUNNER || 'macos-15-intel' }}
     timeout-minutes: 150
@@ -119,5 +123,5 @@ jobs:
         run: |
           set -euo pipefail
           cp build/vaultos.ipa VaultOS.ipa
-          gh release upload "$RELEASE_TAG" VaultOS.ipa
+          gh release upload "$RELEASE_TAG" VaultOS.ipa --clobber
           rm VaultOS.ipa

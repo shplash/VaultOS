@@ -120,6 +120,26 @@ exe_name="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Info.pl
 [ "$(/usr/libexec/PlistBuddy -c 'Print :LSSupportsOpeningDocumentsInPlace' "$app/Info.plist")" = "true" ] \
     || fail "the application cannot open picked files (LSSupportsOpeningDocumentsInPlace missing)"
 
+identity="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Info.plist")"
+[ "$identity" = "com.shplash.vaultos" ] \
+    || fail "the application bundle identifier is $identity"
+
+display_name="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleDisplayName' "$app/Info.plist")"
+[ "$display_name" = "VaultOS" ] \
+    || fail "the application display name is $display_name"
+
+app_version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Info.plist")"
+case "$app_version" in
+    ''|*'$'*|*MACOSX_BUNDLE*) fail "the application version is $app_version" ;;
+esac
+
+app_build="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$app/Info.plist")"
+case "$app_build" in
+    ''|*'$'*|*MACOSX_BUNDLE*) fail "the application build number is $app_build" ;;
+esac
+
+note "application identity: $identity, version $app_version ($app_build)"
+
 # Both engine adapters have to reject the (Object*)-1 the interface parks in the
 # hand slots. The Fallout 1 one was missed once and it cost a crash on the main
 # menu; this keeps it from being removed again by accident.
