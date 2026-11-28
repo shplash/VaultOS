@@ -461,8 +461,8 @@ static void iosListReset();
 #define IOS_LIST_HOLD_MS 280
 // The barter table is the one list the player reads while scrolling it, so a
 // finger on a row waits longer there before the row is taken. Fallout 1 holds
-// its own barter rows for the same 560 ms, so the two games feel alike.
-#define IOS_LIST_HOLD_BARTER_MS 560
+// its own barter rows for the same 380 ms, so the two games feel alike.
+#define IOS_LIST_HOLD_BARTER_MS 380
 #define IOS_LIST_SLOP_POINTS 6
 // A finger that has travelled further than this is scrolling the list, however
 // slowly it goes. How far it has ended up from where it landed is not enough

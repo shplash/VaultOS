@@ -1297,6 +1297,9 @@ final class GameControlsOverlay: UIView {
         offerButton.isHidden = true
         offerButton.accessibilityLabel = "Offer"
         offerButton.backgroundOpacity = 0.9
+        // One second: a trade closes for both sides, so the hold is deliberate
+        // without feeling stuck.
+        offerButton.holdSeconds = 1
         offerButton.onHold = { [weak self] in
             fallout_ios_press_action(23)
             self?.refreshControls()
