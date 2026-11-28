@@ -13,7 +13,17 @@
     <img src="https://img.shields.io/github/stars/shplash/vaultos?style=for-the-badge&label=stars&color=729864">
   </a>
 
-  <a href="https://github.com/shplash/vaultos/releases">
+  <a href="https://raw.githubusercontent.com/shplash/shplash-repo/main/apps.json">
+    <img src="https://img.shields.io/badge/AltSource-Get-729864?style=for-the-badge">
+  </a>
+
+  <br>
+
+  <a href="https://github.com/shplash/vaultos/releases/latest">
+    <img src="https://img.shields.io/github/v/release/shplash/vaultos?style=for-the-badge&label=release&color=0A84FF">
+  </a>
+
+  <a href="https://github.com/shplash/vaultos/releases/latest/download/VaultOS.ipa">
     <img src="https://img.shields.io/badge/Download-IPA-0A84FF?style=for-the-badge">
   </a>
 </p>
@@ -29,10 +39,12 @@
 
 ## Install
 
-1. Get the latest [release](https://github.com/shplash/vaultos/releases).
-2. Sideload the IPA with AltStore, SideStore, Feather, LiveContainer or TrollStore.
+1. Add the [AltStore source](https://raw.githubusercontent.com/shplash/shplash-repo/main/apps.json)
+   to AltStore or SideStore, and install VaultOS from there.
+2. Or get the latest [release](https://github.com/shplash/vaultos/releases) and sideload the IPA
+   with AltStore, SideStore, Feather, LiveContainer or TrollStore.
 
-If LiveContainer doesn’t let you select the zip, try turning its **Fix File Picker** option on.
+If LiveContainer doesn't let you select the zip, try turning its **Fix File Picker** option on.
 
 ## Requirements
 
