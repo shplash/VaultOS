@@ -2,6 +2,9 @@
 #import <QuartzCore/QuartzCore.h>
 #import <UIKit/UIKit.h>
 
+#include <cstdio>
+#include <cstring>
+
 #include "engine_present.h"
 #include "launcher/launcher.h"
 
@@ -147,6 +150,7 @@ CAMetalLayer* gPresentLayer = nil;
 NSString* gPresentModeKey = nil;
 NSString* gPresentFrameRateKey = nil;
 NSString* gPresentVibranceKey = nil;
+char gPresentGameId[32] = { 0 };
 UIStackView* gPresentTestBar = nil;
 VaultPresentButton* gPresentModeButton = nil;
 VaultPresentButton* gPresentVibrantButton = nil;
@@ -161,15 +165,19 @@ double gPresentShift = 0;
 
 void presentPrepareKeys()
 {
-    if (gPresentModeKey != nil) {
-        return;
-    }
-
     NSUserDefaults* defaults = [NSUserDefaults standardUserDefaults];
     NSString* game = [defaults stringForKey:@"launcher.game"];
     if (game.length == 0) {
         game = @"fallout1";
     }
+
+    // The keys carry the game they were made for: when the launcher switches to
+    // the other game in the same session, the next engine reads its own settings.
+    if (gPresentModeKey != nil && std::strcmp(gPresentGameId, game.UTF8String) == 0) {
+        return;
+    }
+
+    std::snprintf(gPresentGameId, sizeof(gPresentGameId), "%s", game.UTF8String);
 
     gPresentModeKey = [NSString stringWithFormat:@"launcher.%@.imageScaling", game];
     gPresentFrameRateKey = [NSString stringWithFormat:@"launcher.%@.frameRate", game];
