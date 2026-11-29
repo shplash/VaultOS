@@ -2450,12 +2450,18 @@ void combat(STRUCT_664980* attack)
         return;
     }
 
-    if (attack != NULL && !isInCombat() && (attack->attacker->flags & OBJECT_HIDDEN) != 0) {
-        debug_printf("[combat] dropped an attack from a hidden critter: %s pid %d tile %d elev %d\n",
+    if (attack != NULL
+        && !isInCombat()
+        && ((attack->attacker->flags & OBJECT_HIDDEN) != 0
+            || attack->attacker->elevation != map_elevation
+            || attack->defender->elevation != map_elevation)) {
+        debug_printf("[combat] dropped an attack that cannot join the fight: %s pid %d tile %d elev %d flags 0x%x, map elev %d\n",
             object_name(attack->attacker),
             attack->attacker->pid,
             attack->attacker->tile,
-            attack->attacker->elevation);
+            attack->attacker->elevation,
+            attack->attacker->flags,
+            map_elevation);
         return;
     }
 
