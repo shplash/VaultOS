@@ -3455,6 +3455,8 @@ void _combat(CombatStartData* csd)
             _combatNumTurns += 1;
         } while (!_combat_should_end());
 
+        _gcsd = nullptr;
+
         if (_combat_end_due_to_load) {
             gameUiEnable();
             gameMouseSetMode(GAME_MOUSE_MODE_MOVE);

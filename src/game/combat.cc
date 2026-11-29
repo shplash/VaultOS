@@ -2508,6 +2508,8 @@ void combat(STRUCT_664980* attack)
             v6 = 0;
         } while (!combat_should_end());
 
+        gcsd = NULL;
+
         if (combat_end_due_to_load) {
             game_ui_enable();
             gmouse_3d_set_mode(GAME_MOUSE_MODE_MOVE);
