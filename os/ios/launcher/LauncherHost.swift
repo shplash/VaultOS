@@ -1501,10 +1501,14 @@ final class GameControlsOverlay: UIView {
         }
 
         // The wide plates over the game's own CANCEL carry the glyph beside the
-        // word; every other BACK stacks the two.
+        // word; every other BACK stacks the two, and only those plates paint an
+        // opaque one, so BACK matches the controls beside it elsewhere.
         backButton.layout = currentScreen == .skilldex || currentScreen == .calledShot
             ? .horizontal
             : .stacked
+        backButton.solidBackground = currentScreen == .skilldex
+            || currentScreen == .options
+            || currentScreen == .calledShot
 
         if currentScreen.isMenu {
             layoutMenuControls()
@@ -1569,7 +1573,7 @@ final class GameControlsOverlay: UIView {
         }
 
         if currentScreen == .worldmap {
-            placeWorldMapHint(in: box)
+            placeWorldMapHint()
         }
 
         if currentScreen == .options {
@@ -1755,15 +1759,20 @@ final class GameControlsOverlay: UIView {
         }
     }
 
-    /// One line on the interface's top bar, above the map: the map itself is
-    /// left uncovered.
-    private func placeWorldMapHint(in box: CGRect) {
+    /// One line in the interface's top bar, above the map and centred on it:
+    /// the map view is 22..472 of the 640-wide map window, so its middle stands
+    /// 73 pixels left of the window's, and the bar is the window's first 21
+    /// rows. The map itself is left uncovered.
+    private func placeWorldMapHint() {
+        let surface = gameSurface()
         let unit = gameRect(CGRect(x: 0, y: 0, width: 1, height: 1)).width
-        let height = max(14, min(20, 12 * unit))
-        let width = max(140, min(bounds.width - 24, 260 * unit))
-        let x = min(max(box.midX - width / 2, 8), max(8, bounds.width - width - 8))
+        let windowTop = surface.midY - 240 * unit
+        let height = max(14, min(20, 17 * unit))
+        let width = max(140, min(surface.width - 24, 260 * unit))
+        let centreX = surface.midX - 73 * unit
+        let x = min(max(centreX - width / 2, 8), max(8, bounds.width - width - 8))
         worldMapHint.frame = CGRect(x: x,
-                                    y: max(4, box.minY - height - 3),
+                                    y: windowTop + max(1, (21 * unit - height) / 2),
                                     width: width,
                                     height: height)
         worldMapHint.font = VaultUI.label(max(10, min(15, 10 * unit)), weight: .semibold)
@@ -2088,7 +2097,14 @@ final class GameControlsOverlay: UIView {
     }
 
     @objc private func sideActionPressed(_ sender: LabeledControlButton) {
-        fallout_ios_press_action(Int32(sender.tag))
+        // The reload mode is the reload button's own job, so the mode button
+        // steps past it: shoot, aimed shot, shoot again, with reload left to
+        // the button that reloads.
+        if sender === fireModeButton {
+            fallout_ios_fire_mode_next()
+        } else {
+            fallout_ios_press_action(Int32(sender.tag))
+        }
         if sender.tag == 6 {
             skipPressedAt = Date()
         }
@@ -2441,6 +2457,11 @@ final class GameControlsOverlay: UIView {
         if screen != currentScreen {
             currentScreen = screen
             setTray(open: false)
+            if screen == .worldmap {
+                // The map opens with the pointer wherever the world left it,
+                // usually a corner: it starts in the middle of the map instead.
+                fallout_ios_center_cursor()
+            }
             if inspectOn {
                 inspectOn = false
                 fallout_ios_press_action(18)
