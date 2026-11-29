@@ -2265,6 +2265,15 @@ bool combat_can_end_combat()
 // 0x420798
 static int combat_turn(Object* a1, bool a2)
 {
+    // The combat list can name a critter that was never created: skip its turn
+    // rather than read through the hole.
+    if (a1 == NULL) {
+        debug_printf("[combat] turn for a missing critter\n");
+        return 0;
+    }
+
+    debug_printf("[combat] turn: pid %d tile %d elev %d\n", a1->pid, a1->tile, a1->elevation);
+
     int action_points;
     bool script_override = false;
     Script* script;
@@ -2429,6 +2438,14 @@ static bool combat_should_end()
 // 0x420B20
 void combat(STRUCT_664980* attack)
 {
+    // A critter that a failed script load never created leaves an attack naming
+    // an object that is not there. Dropping it here keeps the elevations below,
+    // and gcsd afterwards, from being read through a NULL.
+    if (attack != NULL && (attack->attacker == NULL || attack->defender == NULL)) {
+        debug_printf("[combat] dropped an attack with a missing critter\n");
+        attack = NULL;
+    }
+
     if (attack == NULL
         || (attack->attacker == NULL || attack->attacker->elevation == map_elevation)
         || (attack->defender == NULL || attack->defender->elevation == map_elevation)) {

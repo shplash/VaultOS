@@ -1145,6 +1145,13 @@ int critter_wake_clear(Object* obj, void* data)
 // 0x428BB0
 int critter_set_who_hit_me(Object* critter, Object* who_hit_me)
 {
+    // A critter that failed to load is asked here to remember a fight it is not
+    // part of.
+    if (critter == NULL) {
+        debug_printf("\n[combat] who hit me for a missing critter!");
+        return -1;
+    }
+
     if (who_hit_me != NULL && FID_TYPE(who_hit_me->fid) != OBJ_TYPE_CRITTER) {
         return -1;
     }
