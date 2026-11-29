@@ -1015,6 +1015,10 @@ final class GameControlsOverlay: UIView {
     private var keepTargeting = false
     private var quickSaveSerial: Int32 = -1
     private var trayOpen = false
+    /// Whether the walk cursor would act on what the pointer is over, so the
+    /// action button can offer the action instead of the walk.
+    private var hoverAction = false
+    private var aimButtons: [AimSlotButton] = []
 
     /// Refreshes the overlay on screen. Called from the engine's input loop
     /// between frames, so nothing here may change the view hierarchy.
@@ -1296,7 +1300,7 @@ final class GameControlsOverlay: UIView {
 
         offerButton.isHidden = true
         offerButton.accessibilityLabel = "Offer"
-        offerButton.backgroundOpacity = 0.9
+        offerButton.solidBackground = true
         // One second: a trade closes for both sides, so the hold is deliberate
         // without feeling stuck.
         offerButton.holdSeconds = 1
@@ -1310,9 +1314,22 @@ final class GameControlsOverlay: UIView {
         talkButton.isHidden = true
         talkButton.tag = 24
         talkButton.accessibilityLabel = "Talk"
-        talkButton.backgroundOpacity = 0.9
+        talkButton.solidBackground = true
         talkButton.addTarget(self, action: #selector(sideActionPressed(_:)), for: .touchUpInside)
         addSubview(talkButton)
+
+        // The called shot panel's own rows: one plate per body part, beside the
+        // line the game prints for it, carrying the chance it prints there.
+        for (index, name) in GameControlsOverlay.aimSlotNames.enumerated() {
+            let button = AimSlotButton(frame: .zero)
+            button.tag = index
+            button.accessibilityLabel = name
+            button.chance = -1
+            button.isHidden = true
+            button.addTarget(self, action: #selector(aimSlotPressed(_:)), for: .touchUpInside)
+            aimButtons.append(button)
+            addSubview(button)
+        }
 
         // Two joined plates beside the engine's own "MOVE ITEMS" window, each
         // the size of BACK: ALL over DONE, then + over −. A half draws no plate
@@ -1510,6 +1527,16 @@ final class GameControlsOverlay: UIView {
         let clampTop = max(10, safeAreaInsets.top + 6)
         let clampBottom = bounds.height - max(10, safeAreaInsets.bottom + 6)
 
+        if currentScreen == .calledShot {
+            // BACK keeps out of the panel's way: its columns belong to the aim
+            // buttons, which stand beside the lines they take.
+            backButton.solidBackground = false
+            backButton.frame = clampFrame(CGRect(x: clampLeft, y: clampBottom - side,
+                                                width: side, height: side))
+            placeAimButtons(in: box, side: side)
+            return
+        }
+
         if currentScreen == .options {
             // The preferences window is the whole game screen, and the engine
             // reports it as the ESC menu's panel, which used to put BACK on top
@@ -1633,6 +1660,63 @@ final class GameControlsOverlay: UIView {
         helpButton.frame = clampFrame(CGRect(x: outerX, y: max(8, table.minY + 4),
                                              width: helpSide, height: helpSide))
         helpButton.layer.cornerRadius = max(6, helpSide * 0.20)
+    }
+
+    /// The called shot panel's own lines, each with the chance the game prints
+    /// for that body part, so picking one is a tap instead of a cursor to place.
+    private func refreshAimButtons() {
+        let open = currentScreen == .calledShot && fallout_ios_aim_chance(0) >= 0
+        var changed = false
+
+        for (index, button) in aimButtons.enumerated() {
+            let chance = open ? Int(fallout_ios_aim_chance(Int32(index))) : -1
+            button.chance = chance
+
+            let shown = chance >= 0
+            if button.isHidden == shown {
+                button.isHidden = !shown
+                changed = true
+            }
+        }
+
+        // A button that has just been taken out of hiding needs its place before
+        // it is drawn, since it is laid out from the panel the engine reports.
+        if changed {
+            setNeedsLayout()
+        }
+    }
+
+    /// Four slots down each side of the panel, on the line the game prints for
+    /// the body part they take. Where the screen is too narrow for a column
+    /// beside the panel, the button covers its own line instead.
+    private func placeAimButtons(in panel: CGRect, side: CGFloat) {
+        guard aimButtons.count == GameControlsOverlay.aimSlotNames.count else {
+            return
+        }
+
+        let gap: CGFloat = 6
+        let width = max(30, min(side * 1.05, 76))
+        let beside = panel.minX - gap - width >= 8
+            && panel.maxX + gap + width <= bounds.width - 8
+
+        for (index, button) in aimButtons.enumerated() where !button.isHidden {
+            var x: Int32 = 0
+            var y: Int32 = 0
+            var rowWidth: Int32 = 0
+            var rowHeight: Int32 = 0
+            guard fallout_ios_aim_row_rect(Int32(index), &x, &y, &rowWidth, &rowHeight) != 0 else {
+                continue
+            }
+
+            let row = gameRect(CGRect(x: CGFloat(x), y: CGFloat(y),
+                                      width: CGFloat(rowWidth), height: CGFloat(rowHeight)))
+            let height = max(28, min(side, row.height * 1.3))
+            let top = min(max(row.midY - height / 2, 8), max(8, bounds.height - height - 8))
+            let onLeft = index < 4
+            let column = onLeft ? panel.minX - gap - width : panel.maxX + gap
+            let over = onLeft ? panel.minX + 4 : panel.maxX - width - 4
+            button.frame = CGRect(x: beside ? column : over, y: top, width: width, height: height)
+        }
     }
 
     private func clampFrame(_ frame: CGRect) -> CGRect {
@@ -1766,6 +1850,11 @@ final class GameControlsOverlay: UIView {
     private static var tutorialKey: String {
         return LauncherModel.optionKey("tutorialShown", for: ControlLayout.activeGame())
     }
+
+    /// The called shot panel's rows, down its left column and then its right
+    /// one: the order the game prints them in.
+    private static let aimSlotNames = ["Head", "Eyes", "Right arm", "Right leg",
+                                       "Torso", "Groin", "Left arm", "Left leg"]
 
     /// The three things the game itself never says out loud.
     private static var tutorialTips: [(String, String)] {
@@ -1920,6 +2009,8 @@ final class GameControlsOverlay: UIView {
         // it back into movement, or into combat targeting during a fight.
         if currentScreen == .game && fallout_ios_cursor_mode() == 3 {
             fallout_ios_press_action(fallout_ios_action_available(5) != 0 ? 12 : 13)
+        } else if currentScreen == .game && hoverAction {
+            fallout_ios_act_at_pointer()
         } else {
             fallout_ios_right_click()
         }
@@ -1931,6 +2022,18 @@ final class GameControlsOverlay: UIView {
         fallout_ios_back()
         refreshControls()
         impactFeedback()
+    }
+
+    /// One row of the called shot panel: the slot the game would otherwise take
+    /// from its own line, a tap away.
+    @objc private func aimSlotPressed(_ sender: AimSlotButton) {
+        guard sender.tag >= 0, sender.tag < GameControlsOverlay.aimSlotNames.count else {
+            return
+        }
+
+        fallout_ios_aim_press(Int32(sender.tag))
+        refreshControls()
+        selectionFeedback()
     }
 
     @objc private func sideActionPressed(_ sender: LabeledControlButton) {
@@ -2202,6 +2305,9 @@ final class GameControlsOverlay: UIView {
         for button in sideButtons {
             button.controlOpacity = value
         }
+        for button in aimButtons {
+            button.controlOpacity = value
+        }
     }
 
     private func refreshControls() {
@@ -2239,6 +2345,9 @@ final class GameControlsOverlay: UIView {
             tellAboutButton.isHidden = true
             offerButton.isHidden = true
             talkButton.isHidden = true
+            for button in aimButtons {
+                button.isHidden = true
+            }
             helpCard.isHidden = true
             helpBackdrop.isHidden = true
             quickSaveNotice.isHidden = true
@@ -2280,6 +2389,8 @@ final class GameControlsOverlay: UIView {
             setNeedsLayout()
         }
 
+        refreshAimButtons()
+
         if screen == .death || screen == .menu {
             for control in controls {
                 control.isHidden = true
@@ -2290,6 +2401,9 @@ final class GameControlsOverlay: UIView {
             tellAboutButton.isHidden = true
             offerButton.isHidden = true
             talkButton.isHidden = true
+            for button in aimButtons {
+                button.isHidden = true
+            }
             helpCard.isHidden = true
             helpBackdrop.isHidden = true
             CATransaction.flush()
@@ -2422,14 +2536,28 @@ final class GameControlsOverlay: UIView {
             showQuickSaveResult(saved: true)
         }
 
+        // Outside combat the walk cursor is the pointer, and the game opens a
+        // thing by clicking it with the action cursor: where that click would do
+        // something the button offers it, so the press acts instead of walking.
+        hoverAction = currentScreen == .game
+            && !inCombat
+            && mode == 0
+            && fallout_ios_action_at_pointer() != 0
+
         let symbol: String
         let title: String
         let accessibilityTitle: String
         switch mode {
         case 0:
-            symbol = "arrow.up.and.down.and.arrow.left.and.right"
-            title = "MOVE"
-            accessibilityTitle = "Move cursor"
+            if hoverAction {
+                symbol = "hand.tap"
+                title = "ACTION"
+                accessibilityTitle = "Act on what the pointer is over"
+            } else {
+                symbol = "arrow.up.and.down.and.arrow.left.and.right"
+                title = "MOVE"
+                accessibilityTitle = "Move cursor"
+            }
         case 2:
             symbol = "scope"
             title = "TARGET"
@@ -2589,6 +2717,103 @@ final class GameControlsOverlay: UIView {
             cg.addLine(to: CGPoint(x: centerX + crosshairRadius + tick, y: centerY))
             cg.strokePath()
         }
+    }
+}
+
+/// One body part of the called shot panel: the chance the game prints for it, in
+/// a plate big enough to land a finger on, standing beside the line it belongs
+/// to. A part the attack cannot reach shows an X and takes no press.
+private final class AimSlotButton: UIControl {
+    private let plate = VaultPanelView()
+    private let pressWash = UIView()
+    private let chanceLabel = UILabel()
+
+    /// -1 for a slot the panel is not offering.
+    var chance: Int = -1 {
+        didSet {
+            guard chance != oldValue else {
+                return
+            }
+
+            chanceLabel.text = chance > 0 ? "\(chance)%" : "X"
+            isEnabled = chance > 0
+        }
+    }
+
+    var controlOpacity: CGFloat = 1 {
+        didSet {
+            updateAlpha()
+        }
+    }
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+
+        backgroundColor = .clear
+
+        plate.fill = ControlTheme.panel
+        plate.edge = ControlTheme.border
+        plate.lineWidth = 1.25
+        plate.innerEdge = ControlTheme.innerEdge
+        plate.innerInset = 2
+        plate.shadowOpacity = 0.25
+        plate.corner = 10
+        insertSubview(plate, at: 0)
+
+        pressWash.backgroundColor = ControlTheme.pressed
+        pressWash.isUserInteractionEnabled = false
+        pressWash.isHidden = true
+        insertSubview(pressWash, aboveSubview: plate)
+
+        chanceLabel.font = VaultUI.label(15, weight: .bold)
+        chanceLabel.textAlignment = .center
+        chanceLabel.adjustsFontSizeToFitWidth = true
+        chanceLabel.minimumScaleFactor = 0.6
+        chanceLabel.textColor = ControlTheme.control
+        chanceLabel.isUserInteractionEnabled = false
+        addSubview(chanceLabel)
+
+        isAccessibilityElement = true
+        accessibilityTraits = .button
+        updateAlpha()
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override var isEnabled: Bool {
+        didSet {
+            updateAlpha()
+        }
+    }
+
+    override var isHighlighted: Bool {
+        didSet {
+            plate.fill = isHighlighted ? ControlTheme.pressed : ControlTheme.panel
+            plate.edge = isHighlighted ? ControlTheme.pressedEdge : ControlTheme.border
+            pressWash.isHidden = !isHighlighted
+        }
+    }
+
+    private func updateAlpha() {
+        let opacity = min(max(controlOpacity, 0.1), 1)
+        alpha = isEnabled ? opacity : min(0.35, opacity)
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+
+        let radius = max(6, min(min(16, bounds.height * 0.24), bounds.width * 0.26))
+        plate.frame = bounds
+        plate.corner = radius
+
+        pressWash.frame = bounds
+        pressWash.layer.cornerRadius = radius
+
+        let fontSize = max(11, min(20, min(bounds.height * 0.52, bounds.width * 0.38)))
+        chanceLabel.font = VaultUI.label(fontSize, weight: .bold)
+        chanceLabel.frame = bounds.insetBy(dx: 1, dy: 1)
     }
 }
 
