@@ -1043,6 +1043,17 @@ static int ai_try_attack(Object* critter, Object* target)
         }
 
         bad_shot = combat_check_bad_shot(critter, target, hit_mode, false);
+
+        debug_printf("[combat] ai: %s pid %d on %s pid %d, distance %d, hit mode %d, bad shot %d, ap %d\n",
+            object_name(critter),
+            critter->pid,
+            object_name(target),
+            target->pid,
+            obj_dist(critter, target),
+            hit_mode,
+            bad_shot,
+            critter->data.critter.combat.ap);
+
         switch (bad_shot) {
         case COMBAT_BAD_SHOT_OK:
             to_hit = determine_to_hit(critter, target, HIT_LOCATION_UNCALLED, hit_mode);
@@ -1210,6 +1221,13 @@ Object* combat_ai(Object* critter, Object* target)
             target = ai_danger_source(critter);
             if (target != NULL) {
                 ai_try_attack(critter, target);
+            } else {
+                debug_printf("[combat] ai: %s pid %d has no target, team %d, who hit me %d, damaged last turn %d\n",
+                    object_name(critter),
+                    critter->pid,
+                    critter->data.critter.combat.team,
+                    critter->data.critter.combat.whoHitMe != NULL ? 1 : 0,
+                    critter->data.critter.combat.damageLastTurn);
             }
         }
     } else {
