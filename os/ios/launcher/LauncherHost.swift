@@ -860,9 +860,6 @@ final class GameControlsOverlay: UIView {
     /// receiving touches in the empty area, which kills the trackpad cursor
     /// (touch.cc and mouse.cc turn finger events into mouse movement).
     private static let overlayTag = 0xF0110
-    private static var windowObserver: NSObjectProtocol?
-    private static var windowRetryTimer: Timer?
-    private static var overlayClock: Timer?
     /// Keeps the overlay alive across SDL window changes.
     private static var installedOverlay: GameControlsOverlay?
 
@@ -1005,7 +1002,7 @@ final class GameControlsOverlay: UIView {
     private var menuRectScreen: ScreenMode = .game
     private let quickSaveNotice = UIView()
     private let quickSaveNoticeLabel = UILabel()
-    private var quickSaveNoticeTimer: Timer?
+    private var quickSaveNoticeUntil: Date?
     private var keyboardIsUp = false
     private var pushedUp: CGFloat = 0
     private var keyboardTap: UITapGestureRecognizer?
@@ -1038,9 +1035,24 @@ final class GameControlsOverlay: UIView {
     /// come back at once instead of after the animation.
     private var aimChosen = false
 
-    /// Refreshes the overlay on screen. Called from the engine's input loop
-    /// between frames, so nothing here may change the view hierarchy.
+    /// Refreshes what the overlay offers. Called from the engine's own loop
+    /// between frames, and also where the overlay is first built: that is the
+    /// one moment the engine is neither creating its window nor loading a map.
     static func refreshInstalled() {
+        guard let window = sdlWindow() else {
+            return
+        }
+
+        if installedOverlay == nil {
+            attach(to: window)
+        } else if let overlay = installedOverlay {
+            if overlay.superview !== window {
+                attach(to: window)
+            } else if window.subviews.last !== overlay {
+                window.bringSubviewToFront(overlay)
+            }
+        }
+
         installedOverlay?.refreshControls()
     }
 
@@ -1051,63 +1063,17 @@ final class GameControlsOverlay: UIView {
     static func install() {
         ControlLayout.migrateIfNeeded()
 
-        // The engine calls this once its SDL window exists (Fallout 1 does from
-        // svga_init), so the overlay can attach at once.
-        if let window = sdlWindow() {
-            attach(to: window)
-        } else {
-            // Fallout 2 does not call back after creating its window, so wait
-            // for that window rather than covering it with one of our own.
-            observeEngineWindow()
-            watchForEngineWindow()
-        }
-
-        startOverlayClock()
+        // The overlay is not built here: this runs while the engine is creating
+        // its window (Fallout 1 calls it from svga_init) or before that window
+        // exists at all (Fallout 2 never calls back), and attaching there is the
+        // re-entrancy that crashed. The engine's own refresh builds it instead.
     }
 
-    /// The game has ended: the overlay and the clock that keeps it in front go
-    /// with it. Left behind, they kept reading an engine that no longer exists,
-    /// which crashed from the clock's own timer.
+    /// The game has ended: the overlay goes with it, so nothing is left reading
+    /// an engine that has shut itself down.
     static func stop() {
-        overlayClock?.invalidate()
-        overlayClock = nil
-
-        windowRetryTimer?.invalidate()
-        windowRetryTimer = nil
-
-        if let observer = windowObserver {
-            NotificationCenter.default.removeObserver(observer)
-            windowObserver = nil
-        }
-
         installedOverlay?.removeFromSuperview()
         installedOverlay = nil
-    }
-
-    /// Notices SDL's window if the visibility notification is not posted or
-    /// arrives too early; the engine's run loop is the only clock here.
-    private static func watchForEngineWindow() {
-        guard windowRetryTimer == nil else {
-            return
-        }
-
-        var remaining = 100
-        let timer = Timer(timeInterval: 0.1, repeats: true) { timer in
-            if let window = sdlWindow() {
-                timer.invalidate()
-                windowRetryTimer = nil
-                attach(to: window)
-                return
-            }
-
-            remaining -= 1
-            if remaining <= 0 {
-                timer.invalidate()
-                windowRetryTimer = nil
-            }
-        }
-        windowRetryTimer = timer
-        RunLoop.main.add(timer, forMode: .common)
     }
 
     /// SDL's window is the only visible one at the normal level once the engine
@@ -1119,33 +1085,7 @@ final class GameControlsOverlay: UIView {
         }
     }
 
-    private static func observeEngineWindow() {
-        guard windowObserver == nil else {
-            return
-        }
-
-        // queue: nil delivers synchronously on the posting thread, the main
-        // thread during SDL window creation; a main-queue observer would only
-        // run when a run loop the engine blocks for the whole session spins.
-        windowObserver = NotificationCenter.default.addObserver(
-            forName: UIWindow.didBecomeVisibleNotification,
-            object: nil,
-            queue: nil
-        ) { notification in
-            guard let window = notification.object as? UIWindow else {
-                return
-            }
-            guard !window.isHidden, window.windowLevel == .normal else {
-                return
-            }
-            attach(to: window)
-        }
-    }
-
     private static func attach(to window: UIWindow) {
-        windowRetryTimer?.invalidate()
-        windowRetryTimer = nil
-
         guard window.viewWithTag(overlayTag) == nil else {
             return
         }
@@ -1160,34 +1100,6 @@ final class GameControlsOverlay: UIView {
         window.addSubview(overlay)
         window.bringSubviewToFront(overlay)
         overlay.setNeedsLayout()
-    }
-
-    private static func ensureFrontmost() {
-        guard let overlay = installedOverlay else {
-            return
-        }
-
-        guard let window = overlay.window ?? sdlWindow() else {
-            return
-        }
-
-        if overlay.superview !== window {
-            attach(to: window)
-        } else if window.subviews.last !== overlay {
-            window.bringSubviewToFront(overlay)
-        }
-    }
-
-    private static func startOverlayClock() {
-        guard overlayClock == nil else {
-            return
-        }
-
-        let timer = Timer(timeInterval: 0.5, repeats: true) { _ in
-            ensureFrontmost()
-        }
-        overlayClock = timer
-        RunLoop.main.add(timer, forMode: .common)
     }
 
     override init(frame: CGRect) {
@@ -2245,19 +2157,13 @@ final class GameControlsOverlay: UIView {
     private func showSaveNotice(_ text: String) {
         quickSaveNoticeLabel.text = text
         quickSaveNotice.isHidden = false
+        quickSaveNoticeUntil = Date().addingTimeInterval(6)
         setNeedsLayout()
-        quickSaveNoticeTimer?.invalidate()
-        let timer = Timer(timeInterval: 6, repeats: false) { [weak self] _ in
-            self?.quickSaveNotice.isHidden = true
-        }
-        quickSaveNoticeTimer = timer
-        RunLoop.main.add(timer, forMode: .common)
     }
 
     private func hideSaveNotice() {
         quickSaveNotice.isHidden = true
-        quickSaveNoticeTimer?.invalidate()
-        quickSaveNoticeTimer = nil
+        quickSaveNoticeUntil = nil
     }
 
     private var saveHaptics: Bool {
@@ -2422,10 +2328,17 @@ final class GameControlsOverlay: UIView {
     }
 
     private func refreshControls() {
-        // No view hierarchy work here: this runs on the engine's own loop, where
-        // attaching, resizing or reordering views crashed. Attaching is the
-        // engine window watcher's job.
+        // No view hierarchy work here beyond what the overlay already owns: this
+        // runs on the engine's own loop, and attaching is the static refresh's
+        // job, which only runs from that loop.
         applyControlOpacity(ControlLayout.controlsOpacity())
+
+        // The save notice's deadline is checked here rather than from a timer of
+        // its own, so no code of the launcher's runs while the engine works.
+        if let until = quickSaveNoticeUntil, Date() >= until {
+            quickSaveNoticeUntil = nil
+            quickSaveNotice.isHidden = true
+        }
 
         var controls: [UIView] = [joystick, actionButton, backButton, pipButton, skipButton, skillButton, swapButton, endButton, reloadButton, fireModeButton, savesButton, loadButton, quickSaveButton, trayButton, saveAssembly, saveDivider, amountAssembly, amountDivider, stepAssembly, stepDivider, amountAllButton, amountDoneButton, amountPlusButton, amountMinusButton]
         controls.append(contentsOf: sideButtons as [UIView])
@@ -3187,6 +3100,13 @@ private final class LabeledControlButton: UIControl {
         }
 
         cancelHold()
+
+        // A touch that began before the overlay went away must not reach the
+        // engine from here.
+        if window == nil {
+            return
+        }
+
         onHold()
     }
 
@@ -3674,6 +3594,13 @@ final class MovieSkipButton: UIControl {
 
     private func trigger() {
         cancelProgress()
+
+        // A hold that began before the overlay went away must not reach the
+        // engine from here.
+        if window == nil {
+            return
+        }
+
         onTrigger?()
     }
 }
