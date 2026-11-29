@@ -4638,7 +4638,7 @@ bool combat_to_hit(Object* target, int* accuracy)
 // 0x423D98
 void combat_attack_this(Object* a1)
 {
-    if (a1 == NULL) {
+    if (a1 == NULL || a1 == obj_dude) {
         return;
     }
 

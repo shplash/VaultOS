@@ -5795,7 +5795,7 @@ bool _combat_to_hit(Object* target, int* accuracy)
 // 0x4267CC
 void _combat_attack_this(Object* target)
 {
-    if (target == nullptr) {
+    if (target == nullptr || target == gDude) {
         return;
     }
 
