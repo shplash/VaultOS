@@ -897,6 +897,10 @@ void request_load_slot(int slot)
 // and the note that the app is back, so a later one is written again.
 int background_save()
 {
+    if (auto_save_ready() == 0) {
+        return 0;
+    }
+
     return fallout::loadsave_save_background();
 }
 
