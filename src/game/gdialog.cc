@@ -4176,4 +4176,37 @@ int ios_dialogue_button_rect(int action, int* x, int* y, int* width, int* height
     return 1;
 }
 
+int ios_dialogue_option_count()
+{
+    if (gOptionWin == -1 || dialogueReviewShown) {
+        return 0;
+    }
+
+    return gdNumOptions;
+}
+
+int ios_dialogue_option_rect(int index, int* x, int* y, int* width, int* height)
+{
+    if (gOptionWin == -1 || dialogueReviewShown || index < 0 || index >= gdNumOptions) {
+        return 0;
+    }
+
+    GameDialogOptionEntry* option = &(dialogBlock.options[index]);
+    if (option->btn == -1) {
+        return 0;
+    }
+
+    Window* window = NULL;
+    Button* button = GNW_find_button(option->btn, &window);
+    if (button == NULL || window == NULL) {
+        return 0;
+    }
+
+    if (x != NULL) *x = window->rect.ulx + button->rect.ulx;
+    if (y != NULL) *y = window->rect.uly + button->rect.uly;
+    if (width != NULL) *width = button->rect.lrx - button->rect.ulx + 1;
+    if (height != NULL) *height = button->rect.lry - button->rect.uly + 1;
+    return 1;
+}
+
 } // namespace fallout

@@ -45,6 +45,8 @@ void gdialogSetBarterMod(int modifier);
 int gdActivateBarter(int modifier);
 void barter_end_to_talk_to();
 int ios_dialogue_button_rect(int action, int* x, int* y, int* width, int* height);
+int ios_dialogue_option_count();
+int ios_dialogue_option_rect(int index, int* x, int* y, int* width, int* height);
 
 } // namespace fallout
 

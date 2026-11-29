@@ -499,17 +499,29 @@ extern "C" void fallout_ios_aim_press(int slot)
     }
 }
 
-extern "C" int fallout_ios_action_at_pointer(void)
+extern "C" int fallout_ios_dialogue_option_count(void)
 {
-    return g_engine != NULL && g_engine->action_at_pointer != NULL
-        ? g_engine->action_at_pointer()
+    return g_engine != NULL && g_engine->dialogue_option_count != NULL
+        ? g_engine->dialogue_option_count()
         : 0;
 }
 
-extern "C" void fallout_ios_act_at_pointer(void)
+extern "C" int fallout_ios_dialogue_option_rect(int index, int* x, int* y, int* width, int* height)
 {
-    if (g_engine != NULL && g_engine->act_at_pointer != NULL) {
-        g_engine->act_at_pointer();
+    if (x != NULL) *x = 0;
+    if (y != NULL) *y = 0;
+    if (width != NULL) *width = 0;
+    if (height != NULL) *height = 0;
+
+    return g_engine != NULL && g_engine->dialogue_option_rect != NULL
+        ? g_engine->dialogue_option_rect(index, x, y, width, height)
+        : 0;
+}
+
+extern "C" void fallout_ios_dialogue_option_press(int index)
+{
+    if (g_engine != NULL && g_engine->dialogue_option_press != NULL) {
+        g_engine->dialogue_option_press(index);
     }
 }
 

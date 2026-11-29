@@ -21,7 +21,7 @@
 extern "C" {
 #endif
 
-#define FALLOUT_ENGINE_ABI_VERSION 13
+#define FALLOUT_ENGINE_ABI_VERSION 14
 
 // Callbacks the engine may use to talk back to the launcher application.
 // They are implemented by the application and passed to the engine before run()
@@ -119,20 +119,21 @@ typedef struct FalloutEngineAPI {
     // its right one, the order the game lists them in.
     int (*aim_chance)(int slot);
 
-    // The slot's line in the panel, in game screen pixels, so the overlay can
-    // put its own button against it. Returns 0 when the panel is not on screen.
+    // The chance the panel prints for that slot, as a rectangle in game screen
+    // pixels, so the overlay can put its own button on it. Returns 0 when the
+    // panel is not on screen.
     int (*aim_row_rect)(int slot, int* x, int* y, int* width, int* height);
 
     // Takes the slot, as the panel's own row would.
     void (*aim_press)(int slot);
 
-    // 1 when the game view would act on what the pointer is over, so the
-    // overlay's MOVE button can offer that action instead of the walk.
-    int (*action_at_pointer)(void);
+    // The dialogue's reply options, the rows the game also numbers for its own
+    // keys: how many are on screen, and one row's line in game screen pixels.
+    int (*dialogue_option_count)(void);
+    int (*dialogue_option_rect)(int index, int* x, int* y, int* width, int* height);
 
-    // Acts on what the pointer is over: the game's action cursor's click,
-    // without the player having to switch to it first.
-    void (*act_at_pointer)(void);
+    // Takes a reply option, as its own number key would.
+    void (*dialogue_option_press)(int index);
 
     int (*cursor_mode_requests)(void);
 

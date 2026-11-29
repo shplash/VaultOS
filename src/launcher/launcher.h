@@ -199,10 +199,11 @@ int fallout_ios_aim_chance(int slot);
 int fallout_ios_aim_row_rect(int slot, int* x, int* y, int* width, int* height);
 void fallout_ios_aim_press(int slot);
 
-// Whether the game view would act on what the pointer is over, and the press
-// that does it without the player switching cursor mode first.
-int fallout_ios_action_at_pointer(void);
-void fallout_ios_act_at_pointer(void);
+// The dialogue's reply options: how many are on screen, one row's line in game
+// screen pixels, and the press that takes it as its own number key would.
+int fallout_ios_dialogue_option_count(void);
+int fallout_ios_dialogue_option_rect(int index, int* x, int* y, int* width, int* height);
+void fallout_ios_dialogue_option_press(int index);
 
 int fallout_ios_cursor_mode_requests(void);
 void fallout_ios_auto_save_failed(void);

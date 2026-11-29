@@ -4487,13 +4487,13 @@ int ios_aim_row_rect(int slot, int* x, int* y, int* width, int* height)
         return 0;
     }
 
-    // The panel prints the left column's chances at 33 and its names at 74, and
-    // the right column's names up to 351 with their chances at 373.
+    // The panel prints each column's chance as two digits: at 33 on the left
+    // and at 373 on the right, 17 pixels tall from call_ty[row] - 86.
     const int row = slot % 4;
-    if (x != NULL) *x = ios_call_x + (slot < 4 ? 24 : 290);
-    if (y != NULL) *y = ios_call_y + call_ty[row] - 88;
-    if (width != NULL) *width = 110;
-    if (height != NULL) *height = 20;
+    if (x != NULL) *x = ios_call_x + (slot < 4 ? 33 : 373);
+    if (y != NULL) *y = ios_call_y + call_ty[row] - 86;
+    if (width != NULL) *width = 18;
+    if (height != NULL) *height = 17;
     return 1;
 }
 
