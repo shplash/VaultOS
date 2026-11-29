@@ -666,6 +666,19 @@ void ensure_save_directories(const fs::path& install_dir)
 {
     std::error_code ec;
     const fs::path root = savegame_root(install_dir);
+
+    // An import the system stopped half way leaves the saves it replaced beside
+    // the folder: put them back before an empty folder takes their place.
+    const fs::path previous = root.parent_path() / (root.filename().string() + ".previous");
+    const bool has_root = fs::exists(root, ec);
+    ec.clear();
+    const bool has_previous = fs::exists(previous, ec);
+    ec.clear();
+    if (!has_root && has_previous) {
+        fs::rename(previous, root, ec);
+        ec.clear();
+    }
+
     for (int slot = 1; slot <= 10; slot++) {
         char name[16];
         std::snprintf(name, sizeof(name), "SLOT%02d", slot);
@@ -2266,15 +2279,36 @@ int launcher_import_saves(const char* zip_path, const char* install_dir)
     archive.close();
 
     // The import replaces rather than merges: a slot left behind by newer saves
-    // would look like part of the backup. The launcher warns first.
-    fs::remove_all(saves, ec);
+    // would look like part of the backup. The launcher warns first, and the saves
+    // it replaces are kept until the new ones are in place.
+    const fs::path previous = saves.parent_path() / (saves.filename().string() + ".previous");
+
+    fs::remove_all(previous, ec);
     ec.clear();
+
+    const bool had_saves = fs::exists(saves, ec);
+    ec.clear();
+    if (had_saves) {
+        fs::rename(saves, previous, ec);
+        if (ec) {
+            fs::remove_all(staging, ec);
+            fail("Cannot replace " + saves.string() + ".");
+            return LAUNCHER_ERROR;
+        }
+    }
+
     fs::rename(staging, saves, ec);
     if (ec) {
+        if (had_saves) {
+            std::error_code restore_ec;
+            fs::rename(previous, saves, restore_ec);
+        }
         fs::remove_all(staging, ec);
         fail("Cannot replace " + saves.string() + ".");
         return LAUNCHER_ERROR;
     }
+
+    fs::remove_all(previous, ec);
 
     ensure_save_directories(destination);
 
