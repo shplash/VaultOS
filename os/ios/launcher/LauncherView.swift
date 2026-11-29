@@ -1691,10 +1691,10 @@ struct LauncherView: View {
 
             ScrollView(.vertical, showsIndicators: true) {
                 VStack(alignment: .leading, spacing: 0) {
-                    tip("shplash", "The iOS app, its launcher and touch controls.")
+                    tip("shplash", "The iOS app, its launcher, touch controls and the engine work behind them.")
                     // The licence asks a modified copy to say so: this is that
                     // notice.
-                    tip("Engines", "A modified version of Fallout Community Edition and Fallout 2 Community Edition by Alexander Batalov (alexbatalov), under the Sustainable Use License. The launcher, the iOS port and the touch controls are added here.")
+                    tip("Engines", "A modified version of Fallout Community Edition and Fallout 2 Community Edition by Alexander Batalov (alexbatalov), under the Sustainable Use License.")
                     tip("Libraries", "SDL 2.0, zlib, fpattern, libarchive, liblzma and adecode, with Octicons, Boxicons and Anton. Their notices are inside the app, and in the project's third_party folder.")
                     tip("Notices", "Fallout is a trademark of Bethesda Softworks. Unofficial fan project, not affiliated with Bethesda or Interplay. You must own the games to play.")
                     footnote("The app contains no game data; bring your own installation.")
@@ -2077,8 +2077,8 @@ struct LauncherView: View {
                             .kerning(1.6)
                             .foregroundColor(selected ? accent : Theme.faint)
 
-                        // HALF on a phone, FULL on a tablet: the preset this
-                        // screen starts on.
+                        // The preset this screen starts on: HALF on a phone and
+                        // on a tablet, with FULL offered as the experimental one.
                         if preset.id == model.startingPreset.id {
                             Text(L.t("(recommended)"))
                                 .font(Vault.label(9, weight: .regular))
