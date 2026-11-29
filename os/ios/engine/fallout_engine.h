@@ -127,14 +127,6 @@ typedef struct FalloutEngineAPI {
     // Takes the slot, as the panel's own row would.
     void (*aim_press)(int slot);
 
-    // The dialogue's reply options, the rows the game also numbers for its own
-    // keys: how many are on screen, and one row's line in game screen pixels.
-    int (*dialogue_option_count)(void);
-    int (*dialogue_option_rect)(int index, int* x, int* y, int* width, int* height);
-
-    // Takes a reply option, as its own number key would.
-    void (*dialogue_option_press)(int index);
-
     int (*cursor_mode_requests)(void);
 
     // The slot the launcher wants loaded as the game starts; 0 for none.

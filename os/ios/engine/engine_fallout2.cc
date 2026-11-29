@@ -860,80 +860,6 @@ void aim_press(int slot)
     fallout::iosAimSelect(slot);
 }
 
-// Fallout 2 keeps its dialogue options window to its own file. The window sits
-// at the middle of the dialogue screen, so the manager is asked for it there and
-// its rows are the buttons carrying the 1200-series code the game uses for them.
-fallout::Window* dialogue_options_window()
-{
-    const int x = (fallout::screenGetWidth() - 640) / 2 + 127;
-    const int y = (fallout::screenGetHeight() - 480) / 2 + 335;
-
-    const int id = fallout::windowGetAtPoint(x + 2, y + 2);
-    if (id < 0) {
-        return nullptr;
-    }
-
-    fallout::Window* window = fallout::windowGetWindow(id);
-    if (window == nullptr || window->width != 393 || window->height != 117) {
-        return nullptr;
-    }
-
-    return window;
-}
-
-int dialogue_option_count()
-{
-    fallout::Window* window = dialogue_options_window();
-    if (window == nullptr) {
-        return 0;
-    }
-
-    int count = 0;
-    for (fallout::Button* button = window->buttonListHead; button != nullptr; button = button->next) {
-        const int index = button->mouseEnterEventCode - 1200;
-        if (index >= 0 && index < 9 && index + 1 > count) {
-            count = index + 1;
-        }
-    }
-
-    return count;
-}
-
-int dialogue_option_rect(int index, int* x, int* y, int* width, int* height)
-{
-    if (index < 0 || index > 8) {
-        return 0;
-    }
-
-    fallout::Window* window = dialogue_options_window();
-    if (window == nullptr) {
-        return 0;
-    }
-
-    for (fallout::Button* button = window->buttonListHead; button != nullptr; button = button->next) {
-        if (button->mouseEnterEventCode != 1200 + index) {
-            continue;
-        }
-
-        if (x != NULL) *x = window->rect.left + button->rect.left;
-        if (y != NULL) *y = window->rect.top + button->rect.top;
-        if (width != NULL) *width = button->rect.right - button->rect.left + 1;
-        if (height != NULL) *height = button->rect.bottom - button->rect.top + 1;
-        return 1;
-    }
-
-    return 0;
-}
-
-void dialogue_option_press(int index)
-{
-    if (index < 0 || index > 8) {
-        return;
-    }
-
-    send_key(static_cast<SDL_Scancode>(SDL_SCANCODE_1 + index));
-}
-
 int cursor_mode_requests()
 {
     return fallout_engine_mode_requests();
@@ -984,9 +910,6 @@ const FalloutEngineAPI g_api = {
     aim_chance,
     aim_row_rect,
     aim_press,
-    dialogue_option_count,
-    dialogue_option_rect,
-    dialogue_option_press,
     cursor_mode_requests,
     request_load_slot,
     background_save,

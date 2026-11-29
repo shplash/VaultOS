@@ -681,27 +681,6 @@ void aim_press(int slot)
     fallout::ios_aim_select(slot);
 }
 
-int dialogue_option_count()
-{
-    return fallout::ios_dialogue_option_count();
-}
-
-int dialogue_option_rect(int index, int* x, int* y, int* width, int* height)
-{
-    return fallout::ios_dialogue_option_rect(index, x, y, width, height);
-}
-
-// The reply rows are the number keys the dialogue itself takes one by one, so a
-// plate on the overlay is that key rather than a press at a place on the screen.
-void dialogue_option_press(int index)
-{
-    if (index < 0 || index > 8) {
-        return;
-    }
-
-    ios_send_scan_code(static_cast<SDL_Scancode>(SDL_SCANCODE_1 + index));
-}
-
 int cursor_mode_requests()
 {
     return fallout_engine_mode_requests();
@@ -752,9 +731,6 @@ const FalloutEngineAPI g_api = {
     aim_chance,
     aim_row_rect,
     aim_press,
-    dialogue_option_count,
-    dialogue_option_rect,
-    dialogue_option_press,
     cursor_mode_requests,
     request_load_slot,
     background_save,

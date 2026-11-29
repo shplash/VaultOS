@@ -499,32 +499,6 @@ extern "C" void fallout_ios_aim_press(int slot)
     }
 }
 
-extern "C" int fallout_ios_dialogue_option_count(void)
-{
-    return g_engine != NULL && g_engine->dialogue_option_count != NULL
-        ? g_engine->dialogue_option_count()
-        : 0;
-}
-
-extern "C" int fallout_ios_dialogue_option_rect(int index, int* x, int* y, int* width, int* height)
-{
-    if (x != NULL) *x = 0;
-    if (y != NULL) *y = 0;
-    if (width != NULL) *width = 0;
-    if (height != NULL) *height = 0;
-
-    return g_engine != NULL && g_engine->dialogue_option_rect != NULL
-        ? g_engine->dialogue_option_rect(index, x, y, width, height)
-        : 0;
-}
-
-extern "C" void fallout_ios_dialogue_option_press(int index)
-{
-    if (g_engine != NULL && g_engine->dialogue_option_press != NULL) {
-        g_engine->dialogue_option_press(index);
-    }
-}
-
 extern "C" int fallout_ios_cursor_mode_requests(void)
 {
     return g_engine != NULL && g_engine->cursor_mode_requests != NULL
