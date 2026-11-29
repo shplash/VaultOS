@@ -1754,13 +1754,17 @@ static void combat_begin(Object* a1)
     combat_elev = map_elevation;
 
     if (!isInCombat()) {
-        // iOS: what a fight is made of, and who opened it, so a critter that
-        // cannot be seen can be named from the log with the tile it stands on.
-        debug_printf("[combat] begin: %s pid %d tile %d elev %d\n",
-            object_name(a1),
-            a1->pid,
-            a1->tile,
-            a1->elevation);
+        // iOS: what a fight is made of. The only caller passes no critter - A in
+        // the field opens it with combat_begin(NULL) - so the log names none.
+        if (a1 != NULL) {
+            debug_printf("[combat] begin: %s pid %d tile %d elev %d\n",
+                object_name(a1),
+                a1->pid,
+                a1->tile,
+                a1->elevation);
+        } else {
+            debug_printf("[combat] begin\n");
+        }
 
         combat_exps = 0;
         combat_list = NULL;
