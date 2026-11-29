@@ -35,6 +35,15 @@ static const FalloutEngineAPI* g_engine = NULL;
 // its own with its intros and menu.
 static int g_requested_slot;
 
+// The crash handler runs with the engine's locks possibly held, so it only reads
+// this path; the launcher fills it before the engine starts.
+static char g_crash_path[4096] = "crash.txt";
+
+extern "C" const char* fallout_ios_crash_path(void)
+{
+    return g_crash_path;
+}
+
 // MARK: - Launcher run loop
 
 extern "C" void fallout_ios_run_launcher_loop(void)
@@ -275,6 +284,12 @@ int fallout_ios_launch_selected_engine(int argc, char** argv)
     }
 
     NSString* installDirectory = installDirectoryForGame(identifier);
+    NSString* supportDirectory = [[documentsDirectory() stringByAppendingPathComponent:@"VaultOS"] stringByStandardizingPath];
+    [[NSFileManager defaultManager] createDirectoryAtPath:supportDirectory
+                              withIntermediateDirectories:YES
+                                               attributes:nil
+                                                    error:NULL];
+    snprintf(g_crash_path, sizeof(g_crash_path), "%s/crash.txt", [supportDirectory fileSystemRepresentation]);
     [[NSFileManager defaultManager] createDirectoryAtPath:installDirectory
                               withIntermediateDirectories:YES
                                                attributes:nil

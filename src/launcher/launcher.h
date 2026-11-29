@@ -254,6 +254,10 @@ int fallout_ios_should_launch_game(void);
 // close itself with no explanation. Implemented in Objective-C++.
 void fallout_ios_report_engine_failure(const char* message);
 
+// iOS only: the path of the crash report, filled in before the engine starts.
+// The signal handler reads it without calling any C or Foundation function.
+const char* fallout_ios_crash_path(void);
+
 #if defined(__cplusplus)
 }
 #endif

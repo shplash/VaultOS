@@ -16,11 +16,9 @@
 #include <execinfo.h>
 #include <fcntl.h>
 #include <signal.h>
-#include <stdio.h>
 #include <string.h>
 #include <unistd.h>
 
-#include "engine/engine_glue.h"
 #include "host/host.h"
 #include "launcher/launcher.h"
 
@@ -42,14 +40,52 @@ static void ios_crash_handler(int signal, siginfo_t* info, void* context)
     void* frames[64];
     const int count = backtrace(frames, 64);
 
-    const int fd = open(fallout_engine_support_file("crash.txt"), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    const int fd = open(fallout_ios_crash_path(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd != -1) {
+        // Only async-signal-safe calls from here on. The path was prepared by
+        // the launcher before the engine started.
         char line[128];
-        const int length = snprintf(line, sizeof(line),
-            "signal %d, faulting address %p\n",
-            signal,
-            info != NULL ? info->si_addr : NULL);
-        write(fd, line, (size_t)length);
+        char* cursor = line;
+        static const char prefix[] = "signal ";
+        for (const char* p = prefix; *p != '\0'; p++) {
+            *cursor++ = *p;
+        }
+
+        int value = signal;
+        char digits[16];
+        char* end = digits + sizeof(digits);
+        char* start = end;
+        do {
+            *--start = (char)('0' + value % 10);
+            value /= 10;
+        } while (value != 0);
+        for (; start != end; start++) {
+            *cursor++ = *start;
+        }
+
+        static const char middle[] = ", faulting address ";
+        for (const char* p = middle; *p != '\0'; p++) {
+            *cursor++ = *p;
+        }
+
+        static const char hex[] = "0123456789abcdef";
+        uintptr_t address = info != NULL ? (uintptr_t)info->si_addr : 0;
+        *cursor++ = '0';
+        *cursor++ = 'x';
+        bool leading = true;
+        for (int shift = (int)(sizeof(uintptr_t) * 8) - 4; shift >= 0; shift -= 4) {
+            int nibble = (int)((address >> shift) & 0xF);
+            if (nibble != 0 || !leading) {
+                *cursor++ = hex[nibble];
+                leading = false;
+            }
+        }
+        if (leading) {
+            *cursor++ = '0';
+        }
+        *cursor++ = '\n';
+
+        write(fd, line, (size_t)(cursor - line));
         backtrace_symbols_fd(frames, count, fd);
         close(fd);
     }
