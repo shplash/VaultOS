@@ -174,6 +174,10 @@ void fallout_ios_screen_size(int* width, int* height);
 int fallout_ios_action_available(int action);
 void fallout_ios_press_action(int action);
 int fallout_ios_fire_mode(void);
+// Steps the attack mode on, past the reload mode the reload button covers, and
+// puts the pointer in the middle of the game screen.
+void fallout_ios_fire_mode_next(void);
+void fallout_ios_center_cursor(void);
 int fallout_ios_in_game(void);
 int fallout_ios_movie_state(void);
 int fallout_ios_screen(void);

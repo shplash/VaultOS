@@ -18,6 +18,7 @@
 #include "game.h"
 #include "game_movie.h"
 #include "game_mouse.h"
+#include "game_sound.h"
 #include "interface.h"
 #include "item.h"
 #include "loadsave.h"
@@ -187,6 +188,22 @@ int active_item_action()
 int fire_mode()
 {
     return active_item_action();
+}
+
+void fire_mode_next()
+{
+    // The game's own cycle includes the reload mode, which the overlay's reload
+    // button already covers, so a press that lands there steps once more.
+    fallout::soundPlayFile("ib1p1xx1");
+    fallout::interfaceCycleItemAction();
+    if (fire_mode() == fallout::INTERFACE_ITEM_ACTION_RELOAD) {
+        fallout::interfaceCycleItemAction();
+    }
+}
+
+void center_cursor()
+{
+    fallout::_mouse_set_position(fallout::screenGetWidth() / 2, fallout::screenGetHeight() / 2);
 }
 
 int in_game()
@@ -900,6 +917,8 @@ const FalloutEngineAPI g_api = {
     pause_audio,
     resume_audio,
     fire_mode,
+    fire_mode_next,
+    center_cursor,
     in_game,
     movie_state,
     screen,

@@ -1427,9 +1427,17 @@ int intface_toggle_item_state()
     return 0;
 }
 
-// 0x454D20
-void intface_use_item()
+int ios_item_action()
 {
+    if (interfaceWindow == -1) {
+        return -1;
+    }
+
+    return itemButtonItems[itemCurrentItem].action;
+}
+
+// 0x454D20
+void intface_use_item(){
     if (interfaceWindow == -1) {
         return;
     }

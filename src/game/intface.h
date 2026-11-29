@@ -50,6 +50,8 @@ int intface_get_attack(int* hitMode, bool* aiming);
 int intface_update_items(bool animated);
 int intface_toggle_items(bool animated);
 int intface_toggle_item_state();
+// The action the item in hand is set to, one of `InterfaceItemAction`.
+int ios_item_action();
 // The interface's own reload: fills the weapon in hand, redraws the ammo lights
 // and plays its ready sound. 0 when something was loaded, -1 when nothing was.
 int intface_item_reload();

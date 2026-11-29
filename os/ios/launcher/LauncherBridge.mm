@@ -388,6 +388,20 @@ extern "C" int fallout_ios_fire_mode(void)
         : -1;
 }
 
+extern "C" void fallout_ios_fire_mode_next(void)
+{
+    if (g_engine != NULL && g_engine->fire_mode_next != NULL) {
+        g_engine->fire_mode_next();
+    }
+}
+
+extern "C" void fallout_ios_center_cursor(void)
+{
+    if (g_engine != NULL && g_engine->center_cursor != NULL) {
+        g_engine->center_cursor();
+    }
+}
+
 extern "C" int fallout_ios_in_game(void)
 {
     return g_engine != NULL && g_engine->in_game != NULL

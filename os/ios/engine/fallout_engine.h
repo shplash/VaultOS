@@ -21,7 +21,7 @@
 extern "C" {
 #endif
 
-#define FALLOUT_ENGINE_ABI_VERSION 14
+#define FALLOUT_ENGINE_ABI_VERSION 15
 
 // Callbacks the engine may use to talk back to the launcher application.
 // They are implemented by the application and passed to the engine before run()
@@ -83,6 +83,13 @@ typedef struct FalloutEngineAPI {
     // Fallout 2: the selected attack/fire mode (INTERFACE_ITEM_ACTION_*), or
     // -1 when the game has no weapon mode to report. Fallout 1 returns -1.
     int (*fire_mode)(void);
+
+    // Steps the weapon's mode on to the next one the reload button does not
+    // already cover: the game still cycles through reload inside.
+    void (*fire_mode_next)(void);
+
+    // Puts the pointer in the middle of the game screen.
+    void (*center_cursor)(void);
 
     int (*in_game)(void);
 

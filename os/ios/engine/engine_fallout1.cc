@@ -18,6 +18,7 @@
 #include "game/gdialog.h"
 #include "game/gmouse.h"
 #include "game/gmovie.h"
+#include "game/gsound.h"
 #include "game/intface.h"
 #include "game/inventry.h"
 #include "game/ios_screen.h"
@@ -526,6 +527,22 @@ int fire_mode()
     return aiming ? mode + 1 : mode;
 }
 
+void fire_mode_next()
+{
+    // The game's own cycle includes the reload mode, which the overlay's reload
+    // button already covers, so a press that lands there steps once more.
+    fallout::gsound_play_sfx_file("ib1p1xx1");
+    fallout::intface_toggle_item_state();
+    if (fallout::ios_item_action() == fallout::INTERFACE_ITEM_ACTION_RELOAD) {
+        fallout::intface_toggle_item_state();
+    }
+}
+
+void center_cursor()
+{
+    fallout::mouse_set_position(fallout::screenGetWidth() / 2, fallout::screenGetHeight() / 2);
+}
+
 int in_game()
 {
     if (fallout::moviePlaying()) {
@@ -721,6 +738,8 @@ const FalloutEngineAPI g_api = {
     pause_audio,
     resume_audio,
     fire_mode,
+    fire_mode_next,
+    center_cursor,
     in_game,
     movie_state,
     screen,
