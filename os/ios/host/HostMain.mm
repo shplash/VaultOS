@@ -37,9 +37,6 @@ extern "C" void fallout_ios_game_ended(void);
 // send with the others.
 static void ios_crash_handler(int signal, siginfo_t* info, void* context)
 {
-    void* frames[64];
-    const int count = backtrace(frames, 64);
-
     const int fd = open(fallout_ios_crash_path(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd != -1) {
         // Only async-signal-safe calls from here on. The path was prepared by
@@ -86,6 +83,11 @@ static void ios_crash_handler(int signal, siginfo_t* info, void* context)
         *cursor++ = '\n';
 
         write(fd, line, (size_t)(cursor - line));
+
+        // The signal and the address are on disk before the stack is unwound, so
+        // a report survives even if the walk itself fails.
+        void* frames[64];
+        const int count = backtrace(frames, 64);
         backtrace_symbols_fd(frames, count, fd);
         close(fd);
     }
