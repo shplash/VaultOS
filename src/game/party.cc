@@ -449,6 +449,12 @@ int partyMemberRestingHeal(int a1)
 
     for (index = 0; index < partyMemberCount; index++) {
         partyMember = &(partyMemberList[index]);
+        if (partyMember->object == NULL) {
+            // A member whose object was not created on this map: the log says
+            // so as "Can't find script" when the map loads.
+            continue;
+        }
+
         if (PID_TYPE(partyMember->object->pid) == OBJ_TYPE_CRITTER) {
             healingRate = stat_level(partyMember->object, STAT_HEALING_RATE);
             critter_adjust_hits(partyMember->object, v1 * healingRate);
@@ -466,7 +472,7 @@ Object* partyMemberFindObjFromPid(int pid)
 
     for (index = 0; index < partyMemberCount; index++) {
         object = partyMemberList[index].object;
-        if (object->pid == pid) {
+        if (object != NULL && object->pid == pid) {
             return object;
         }
     }
