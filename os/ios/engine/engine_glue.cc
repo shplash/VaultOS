@@ -38,6 +38,14 @@ const char* fallout_engine_support_file(const char* name)
     static char path[4096];
     char directory[4096];
 
+    // No installation selected yet: leave the file in the working directory,
+    // which is the app's own Documents, rather than in a folder that is not
+    // there. The crash handler calls this before any engine has run.
+    if (g_install_dir[0] == '\0') {
+        std::snprintf(path, sizeof(path), "%s", name);
+        return path;
+    }
+
     // The folder sits beside the installations: one level above a game's own
     // folder, and inside the app's Documents for Fallout 1 itself.
     std::snprintf(directory, sizeof(directory), "%s", g_install_dir);

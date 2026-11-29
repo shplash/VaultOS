@@ -20,6 +20,7 @@
 #include <string.h>
 #include <unistd.h>
 
+#include "engine/engine_glue.h"
 #include "host/host.h"
 #include "launcher/launcher.h"
 
@@ -33,14 +34,15 @@ extern "C" void fallout_ios_game_ended(void);
 
 // A crash leaves nothing behind that can be read back on the device, and the
 // report iOS keeps for Analytics cannot be opened here. This writes the signal,
-// the address that faulted and the call stack into a file beside the engine's
-// own log, so the failing function is named in a log the player can send.
+// the address that faulted and the call stack into the VaultOS folder beside the
+// engine's own log, so the failing function is named in a log the player can
+// send with the others.
 static void ios_crash_handler(int signal, siginfo_t* info, void* context)
 {
     void* frames[64];
     const int count = backtrace(frames, 64);
 
-    const int fd = open("fallout1-crash.txt", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    const int fd = open(fallout_engine_support_file("crash.txt"), O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd != -1) {
         char line[128];
         const int length = snprintf(line, sizeof(line),
