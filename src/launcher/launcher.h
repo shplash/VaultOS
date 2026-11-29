@@ -191,6 +191,19 @@ void fallout_ios_request_load_slot(int slot);
 int fallout_ios_menu_rect(int* x, int* y, int* width, int* height);
 int fallout_ios_quick_save_serial(void);
 int fallout_ios_action_button_rect(int action, int* x, int* y, int* width, int* height);
+
+// The called shot panel: the chance printed for one of its eight slots, -1 when
+// the panel is not on screen, the slot's line in game screen pixels, and the
+// press that takes it.
+int fallout_ios_aim_chance(int slot);
+int fallout_ios_aim_row_rect(int slot, int* x, int* y, int* width, int* height);
+void fallout_ios_aim_press(int slot);
+
+// Whether the game view would act on what the pointer is over, and the press
+// that does it without the player switching cursor mode first.
+int fallout_ios_action_at_pointer(void);
+void fallout_ios_act_at_pointer(void);
+
 int fallout_ios_cursor_mode_requests(void);
 void fallout_ios_auto_save_failed(void);
 void fallout_ios_menu_music_start(void);

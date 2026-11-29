@@ -113,6 +113,12 @@ int gmouse_3d_build_hex_frame(const char* string, int color);
 void gmouse_3d_synch_item_highlight();
 void gmouse_remove_item_outline(Object* object);
 
+// Whether the game view would act on what the pointer is over, and the press
+// that does it: the action cursor's own click, without the player switching to
+// that cursor first.
+int ios_action_at_pointer();
+void ios_act_at_pointer();
+
 void gameMouseRefreshImmediately();
 
 } // namespace fallout

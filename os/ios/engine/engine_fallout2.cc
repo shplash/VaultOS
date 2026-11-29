@@ -44,6 +44,9 @@ void mouseIosClick(int state);
 bool iosCombatCanEnd();
 bool iosCombatCanSkipTurn();
 int iosQuickSaveAuto();
+int iosAimChance(int slot);
+int iosAimRowRect(int slot, int* x, int* y, int* width, int* height);
+void iosAimSelect(int slot);
 }
 
 namespace {
@@ -842,6 +845,33 @@ int action_button_rect(int action, int* x, int* y, int* width, int* height)
     return 1;
 }
 
+int aim_chance(int slot)
+{
+    return fallout::iosAimChance(slot);
+}
+
+int aim_row_rect(int slot, int* x, int* y, int* width, int* height)
+{
+    return fallout::iosAimRowRect(slot, x, y, width, height);
+}
+
+void aim_press(int slot)
+{
+    fallout::iosAimSelect(slot);
+}
+
+// Fallout 2 keeps its lookup of what the pointer is over to its own mouse file,
+// so the walk cursor cannot offer the action there yet and the button keeps its
+// MOVE/ACTION switch.
+int action_at_pointer()
+{
+    return 0;
+}
+
+void act_at_pointer()
+{
+}
+
 int cursor_mode_requests()
 {
     return fallout_engine_mode_requests();
@@ -889,6 +919,11 @@ const FalloutEngineAPI g_api = {
     menu_rect,
     quick_save_serial,
     action_button_rect,
+    aim_chance,
+    aim_row_rect,
+    aim_press,
+    action_at_pointer,
+    act_at_pointer,
     cursor_mode_requests,
     request_load_slot,
     background_save,

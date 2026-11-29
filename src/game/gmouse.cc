@@ -13,6 +13,7 @@
 #include "game/gconfig.h"
 #include "game/gsound.h"
 #include "game/intface.h"
+#include "game/ios_screen.h"
 #include "game/item.h"
 #include "game/map.h"
 #include "game/object.h"
@@ -25,6 +26,7 @@
 #include "plib/gnw/gnw.h"
 #include "plib/gnw/grbuf.h"
 #include "plib/gnw/input.h"
+#include "plib/gnw/mouse.h"
 #include "plib/gnw/rect.h"
 #include "plib/gnw/svga.h"
 #include "plib/gnw/text.h"
@@ -2558,6 +2560,34 @@ void gameMouseRefreshImmediately()
 {
     gmouse_bk_process();
     renderPresent();
+}
+
+// The game opens a thing by clicking it with the action cursor, and with a
+// finger that costs a press to switch to that cursor first. The on-screen button
+// therefore offers the action itself whenever the pointer is over something it
+// would open, and says MOVE when there is nothing there.
+int ios_action_at_pointer()
+{
+    if (ios_screen != IOS_SCREEN_GAME || !gmouse_enabled || isInCombat()) {
+        return 0;
+    }
+
+    // Only from the walk cursor: in the action cursor a tap already acts, and
+    // the combat and skill cursors are aimed at something else.
+    if (!gmouse_3d_modes_are_enabled() || gmouse_3d_current_mode != GAME_MOUSE_MODE_MOVE) {
+        return 0;
+    }
+
+    return object_under_mouse(-1, true, map_elevation) != NULL ? 1 : 0;
+}
+
+void ios_act_at_pointer()
+{
+    if (gmouse_3d_current_mode == GAME_MOUSE_MODE_MOVE) {
+        gmouse_3d_set_mode(GAME_MOUSE_MODE_ARROW);
+    }
+
+    mouse_ios_left_click();
 }
 
 } // namespace fallout

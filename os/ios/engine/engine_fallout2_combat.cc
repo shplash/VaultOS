@@ -1920,6 +1920,15 @@ static Object* gCalledShotCritter;
 // 0x56D374
 static int gCalledShotWindow;
 
+// Set by the on-screen aim buttons: the panel reads it as the press of the row
+// its slot belongs to. -1 for no request.
+int iosAimRequest = -1;
+
+static int gCalledShotX;
+static int gCalledShotY;
+static int gCalledShotHitMode;
+
+
 // 0x56D378
 static int _combat_elev;
 
@@ -5507,6 +5516,11 @@ static int calledShotSelectHitLocation(Object* critter, int* hitLocation, int hi
         return -1;
     }
 
+    gCalledShotX = calledShotWindowX;
+    gCalledShotY = calledShotWindowY;
+    gCalledShotHitMode = hitMode;
+    iosAimRequest = -1;
+
     unsigned char* windowBuffer = windowGetBuffer(gCalledShotWindow);
 
     FrmImage backgroundFrm;
@@ -5606,6 +5620,11 @@ static int calledShotSelectHitLocation(Object* critter, int* hitLocation, int hi
 
         eventCode = inputGetInput();
 
+        if (iosAimRequest >= 0) {
+            eventCode = iosAimRequest;
+            iosAimRequest = -1;
+        }
+
         if (eventCode == KEY_ESCAPE) {
             break;
         }
@@ -5623,6 +5642,7 @@ static int calledShotSelectHitLocation(Object* critter, int* hitLocation, int hi
     }
 
     iosCalledShotOpen = false;
+    iosAimRequest = -1;
 
     _gmouse_enable();
 
@@ -5643,6 +5663,60 @@ static int calledShotSelectHitLocation(Object* critter, int* hitLocation, int hi
     soundPlayFile("icsxxxx1");
 
     return 0;
+}
+
+static int iosAimLocation(int slot)
+{
+    if (slot < 0 || slot >= 8) {
+        return -1;
+    }
+
+    return slot < 4 ? _hit_loc_left[slot] : _hit_loc_right[slot - 4];
+}
+
+// The panel is the only place that knows the target and the attack, so the
+// chances the on-screen buttons show are asked for here rather than worked out
+// again in the launcher.
+int iosAimChance(int slot)
+{
+    const int location = iosAimLocation(slot);
+    if (!iosCalledShotOpen || location == -1 || gCalledShotCritter == nullptr || gDude == nullptr) {
+        return -1;
+    }
+
+    int chance = _determine_to_hit(gDude, gCalledShotCritter, location, gCalledShotHitMode);
+    if (chance < 0) {
+        chance = 0;
+    } else if (chance > 95) {
+        chance = 95;
+    }
+
+    return chance;
+}
+
+int iosAimRowRect(int slot, int* x, int* y, int* width, int* height)
+{
+    if (!iosCalledShotOpen || iosAimLocation(slot) == -1) {
+        return 0;
+    }
+
+    // The panel prints the left column's chances at 33 and its names at 74, and
+    // the right column's names up to 431 with their chances at 453.
+    const int row = slot % 4;
+    if (x != NULL) *x = gCalledShotX + (slot < 4 ? 24 : 330);
+    if (y != NULL) *y = gCalledShotY + _call_ty[row] - 90;
+    if (width != NULL) *width = slot < 4 ? 132 : 140;
+    if (height != NULL) *height = 20;
+    return 1;
+}
+
+void iosAimSelect(int slot)
+{
+    if (!iosCalledShotOpen || iosAimLocation(slot) == -1) {
+        return;
+    }
+
+    iosAimRequest = slot;
 }
 
 // check for possibility of performing attacking

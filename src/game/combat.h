@@ -60,6 +60,13 @@ int combat_player_knocked_out_by();
 int combat_explode_scenery(Object* a1, Object* a2);
 void combat_delete_critter(Object* obj);
 
+// The called shot panel, driven from the on-screen buttons: the chance the panel
+// prints for one of its eight slots (-1 when the panel is not on screen), the
+// slot's line in game pixels, and the press that takes it.
+int ios_aim_chance(int slot);
+int ios_aim_row_rect(int slot, int* x, int* y, int* width, int* height);
+void ios_aim_select(int slot);
+
 static inline bool isInCombat()
 {
     return (combat_state & COMBAT_STATE_0x01) != 0;

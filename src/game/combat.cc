@@ -1515,6 +1515,16 @@ static Object* call_target;
 // 0x56BC74
 static int call_win;
 
+// Set by the on-screen aim buttons: the panel reads it as the press of the row
+// its slot belongs to. -1 for no request.
+int ios_aim_request = -1;
+
+static bool ios_called_shot_open = false;
+static int ios_call_x;
+static int ios_call_y;
+static int ios_call_hit_mode;
+
+
 // 0x56BC78
 static int combat_elev;
 
@@ -4257,6 +4267,11 @@ static int get_called_shot_location(Object* critter, int* hit_location, int hit_
         return -1;
     }
 
+    ios_call_x = calledShotWindowX;
+    ios_call_y = calledShotWindowY;
+    ios_call_hit_mode = hit_mode;
+    ios_aim_request = -1;
+
     int fid;
     CacheEntry* handle;
     unsigned char* data;
@@ -4382,11 +4397,18 @@ static int get_called_shot_location(Object* critter, int* hit_location, int hit_
     gmouse_disable(0);
     gmouse_set_cursor(MOUSE_CURSOR_ARROW);
 
+    ios_called_shot_open = true;
+
     int eventCode;
     while (true) {
         sharedFpsLimiter.mark();
 
         eventCode = get_input();
+
+        if (ios_aim_request >= 0) {
+            eventCode = ios_aim_request;
+            ios_aim_request = -1;
+        }
 
         if (eventCode == KEY_ESCAPE) {
             break;
@@ -4403,6 +4425,9 @@ static int get_called_shot_location(Object* critter, int* hit_location, int hit_
         renderPresent();
         sharedFpsLimiter.throttle();
     }
+
+    ios_called_shot_open = false;
+    ios_aim_request = -1;
 
     gmouse_enable();
 
@@ -4425,6 +4450,60 @@ static int get_called_shot_location(Object* critter, int* hit_location, int hit_
     gsound_play_sfx_file("icsxxxx1");
 
     return 0;
+}
+
+static int ios_aim_location(int slot)
+{
+    if (slot < 0 || slot >= 8) {
+        return -1;
+    }
+
+    return slot < 4 ? hit_loc_left[slot] : hit_loc_right[slot - 4];
+}
+
+// The panel is the only place that knows the target and the attack, so the
+// chances the on-screen buttons show are asked for here rather than worked out
+// again in the launcher.
+int ios_aim_chance(int slot)
+{
+    const int location = ios_aim_location(slot);
+    if (!ios_called_shot_open || location == -1 || call_target == nullptr || obj_dude == nullptr) {
+        return -1;
+    }
+
+    int chance = determine_to_hit(obj_dude, call_target, location, ios_call_hit_mode);
+    if (chance < 0) {
+        chance = 0;
+    } else if (chance > 95) {
+        chance = 95;
+    }
+
+    return chance;
+}
+
+int ios_aim_row_rect(int slot, int* x, int* y, int* width, int* height)
+{
+    if (!ios_called_shot_open || ios_aim_location(slot) == -1) {
+        return 0;
+    }
+
+    // The panel prints the left column's chances at 33 and its names at 74, and
+    // the right column's names up to 351 with their chances at 373.
+    const int row = slot % 4;
+    if (x != NULL) *x = ios_call_x + (slot < 4 ? 24 : 290);
+    if (y != NULL) *y = ios_call_y + call_ty[row] - 88;
+    if (width != NULL) *width = 110;
+    if (height != NULL) *height = 20;
+    return 1;
+}
+
+void ios_aim_select(int slot)
+{
+    if (!ios_called_shot_open || ios_aim_location(slot) == -1) {
+        return;
+    }
+
+    ios_aim_request = slot;
 }
 
 // 0x423C2C

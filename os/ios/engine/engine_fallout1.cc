@@ -666,6 +666,31 @@ int action_button_rect(int action, int* x, int* y, int* width, int* height)
     return fallout::ios_dialogue_button_rect(action, x, y, width, height);
 }
 
+int aim_chance(int slot)
+{
+    return fallout::ios_aim_chance(slot);
+}
+
+int aim_row_rect(int slot, int* x, int* y, int* width, int* height)
+{
+    return fallout::ios_aim_row_rect(slot, x, y, width, height);
+}
+
+void aim_press(int slot)
+{
+    fallout::ios_aim_select(slot);
+}
+
+int action_at_pointer()
+{
+    return fallout::ios_action_at_pointer();
+}
+
+void act_at_pointer()
+{
+    fallout::ios_act_at_pointer();
+}
+
 int cursor_mode_requests()
 {
     return fallout_engine_mode_requests();
@@ -713,6 +738,11 @@ const FalloutEngineAPI g_api = {
     menu_rect,
     quick_save_serial,
     action_button_rect,
+    aim_chance,
+    aim_row_rect,
+    aim_press,
+    action_at_pointer,
+    act_at_pointer,
     cursor_mode_requests,
     request_load_slot,
     background_save,

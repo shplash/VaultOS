@@ -21,7 +21,7 @@
 extern "C" {
 #endif
 
-#define FALLOUT_ENGINE_ABI_VERSION 12
+#define FALLOUT_ENGINE_ABI_VERSION 13
 
 // Callbacks the engine may use to talk back to the launcher application.
 // They are implemented by the application and passed to the engine before run()
@@ -112,6 +112,27 @@ typedef struct FalloutEngineAPI {
     int (*quick_save_serial)(void);
 
     int (*action_button_rect)(int action, int* x, int* y, int* width, int* height);
+
+    // The called shot panel, which picks where a hit lands. `aim_chance` is the
+    // chance the panel prints for that slot, 0-95, or -1 when the panel is not
+    // on screen. The eight slots run down the panel's left column and then down
+    // its right one, the order the game lists them in.
+    int (*aim_chance)(int slot);
+
+    // The slot's line in the panel, in game screen pixels, so the overlay can
+    // put its own button against it. Returns 0 when the panel is not on screen.
+    int (*aim_row_rect)(int slot, int* x, int* y, int* width, int* height);
+
+    // Takes the slot, as the panel's own row would.
+    void (*aim_press)(int slot);
+
+    // 1 when the game view would act on what the pointer is over, so the
+    // overlay's MOVE button can offer that action instead of the walk.
+    int (*action_at_pointer)(void);
+
+    // Acts on what the pointer is over: the game's action cursor's click,
+    // without the player having to switch to it first.
+    void (*act_at_pointer)(void);
 
     int (*cursor_mode_requests)(void);
 
