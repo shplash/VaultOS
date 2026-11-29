@@ -2443,11 +2443,20 @@ static bool combat_should_end()
 void combat(STRUCT_664980* attack)
 {
     // A critter that a failed script load never created leaves an attack naming
-    // an object that is not there. Dropping it here keeps the elevations below,
-    // and gcsd afterwards, from being read through a NULL.
+    // an object that is not there, and a hidden critter is left out of the combat
+    // list: either way the fight would be the player alone, so neither starts.
     if (attack != NULL && (attack->attacker == NULL || attack->defender == NULL)) {
         debug_printf("[combat] dropped an attack with a missing critter\n");
-        attack = NULL;
+        return;
+    }
+
+    if (attack != NULL && !isInCombat() && (attack->attacker->flags & OBJECT_HIDDEN) != 0) {
+        debug_printf("[combat] dropped an attack from a hidden critter: %s pid %d tile %d elev %d\n",
+            object_name(attack->attacker),
+            attack->attacker->pid,
+            attack->attacker->tile,
+            attack->attacker->elevation);
+        return;
     }
 
     if (attack == NULL
@@ -2474,6 +2483,23 @@ void combat(STRUCT_664980* attack)
             gcsd = NULL;
         } else {
             if (attack != NULL) {
+                bool listed = false;
+                for (int index = 0; index < list_total; index++) {
+                    if (combat_list[index] == attack->attacker) {
+                        listed = true;
+                        break;
+                    }
+                }
+
+                debug_printf("[combat] requested by %s pid %d tile %d elev %d flags 0x%x, in the fight list %d of %d\n",
+                    object_name(attack->attacker),
+                    attack->attacker->pid,
+                    attack->attacker->tile,
+                    attack->attacker->elevation,
+                    attack->attacker->flags,
+                    listed ? 1 : 0,
+                    list_total);
+
                 combat_sequence_init(attack->attacker, attack->defender);
             } else {
                 combat_sequence_init(NULL, NULL);
