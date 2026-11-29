@@ -11,6 +11,13 @@ public func fallout_ios_present_launcher() {
     LauncherHost.shared.present()
 }
 
+/// Called once the game has ended: the in-game controls go, and the next pass of
+/// the host's loop shows the launcher again.
+@_cdecl("fallout_ios_game_ended")
+public func fallout_ios_game_ended() {
+    LauncherHost.shared.gameEnded()
+}
+
 final class LauncherHost {
     static let shared = LauncherHost()
 
@@ -39,6 +46,15 @@ final class LauncherHost {
     /// launcher keeps its content inside these.
     static var safeInsets: UIEdgeInsets {
         return shared.window?.safeAreaInsets ?? .zero
+    }
+
+    /// The game has ended on its own: the controls are taken down first, so
+    /// nothing is left reading an engine that has shut itself down, and the
+    /// launcher is shown again by the next pass of the host's loop.
+    func gameEnded() {
+        GameControlsOverlay.stop()
+        finished = false
+        LauncherMusic.shared.playIfAvailable()
     }
 
     private func appWillResignActive() {
@@ -1047,6 +1063,25 @@ final class GameControlsOverlay: UIView {
         }
 
         startOverlayClock()
+    }
+
+    /// The game has ended: the overlay and the clock that keeps it in front go
+    /// with it. Left behind, they kept reading an engine that no longer exists,
+    /// which crashed from the clock's own timer.
+    static func stop() {
+        overlayClock?.invalidate()
+        overlayClock = nil
+
+        windowRetryTimer?.invalidate()
+        windowRetryTimer = nil
+
+        if let observer = windowObserver {
+            NotificationCenter.default.removeObserver(observer)
+            windowObserver = nil
+        }
+
+        installedOverlay?.removeFromSuperview()
+        installedOverlay = nil
     }
 
     /// Notices SDL's window if the visibility notification is not posted or

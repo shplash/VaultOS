@@ -292,7 +292,14 @@ int fallout_ios_launch_selected_engine(int argc, char** argv)
         host_install_controls();
     }
 
-    return engine->run(argc, argv);
+    const int result = engine->run(argc, argv);
+
+    // The engine has shut itself down, so the bridge stops handing anything to
+    // it: the controls keep running until Swift is told the game has ended.
+    g_engine = NULL;
+    g_requested_slot = 0;
+
+    return result;
 }
 
 // MARK: - In-game controls

@@ -22,6 +22,10 @@
 // Swift bridging header because it is only needed by this entry point.
 extern "C" void fallout_ios_present_launcher(void);
 
+// Also implemented in Swift: the game has ended, so its controls are taken down
+// and the launcher comes back for the next Play.
+extern "C" void fallout_ios_game_ended(void);
+
 extern "C" int SDL_main(int argc, char** argv)
 {
     SDL_SetHint(SDL_HINT_MOUSE_TOUCH_EVENTS, "0");
@@ -33,14 +37,23 @@ extern "C" int SDL_main(int argc, char** argv)
             chdir([[paths objectAtIndex:0] fileSystemRepresentation]);
         }
 
-        // Blocks until the player taps Play, then hides the launcher window.
-        fallout_ios_present_launcher();
+        // The launcher comes first, then the game it starts. When the game ends
+        // its engine has already shut itself down, so the launcher is shown
+        // again rather than leaving the app on a dead screen: without this the
+        // controls kept reading an engine that no longer existed, which is the
+        // crash the launcher logged from a timer.
+        for (;;) {
+            // Blocks until the player taps Play, then hides the launcher window.
+            fallout_ios_present_launcher();
 
-        if (!fallout_ios_should_launch_game()) {
-            return 0;
+            if (!fallout_ios_should_launch_game()) {
+                return 0;
+            }
+
+            fallout_ios_launch_selected_engine(argc, argv);
+
+            fallout_ios_game_ended();
         }
-
-        return fallout_ios_launch_selected_engine(argc, argv);
     }
 }
 
