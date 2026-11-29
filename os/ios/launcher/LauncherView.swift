@@ -1691,7 +1691,7 @@ struct LauncherView: View {
 
             ScrollView(.vertical, showsIndicators: true) {
                 VStack(alignment: .leading, spacing: 0) {
-                    tip("shplash", "The iOS app, its launcher, touch controls and the engine work behind them.")
+                    tip("shplash", "The iOS app, its launcher, touch controls, the engine work behind them and some new features.")
                     // The licence asks a modified copy to say so: this is that
                     // notice.
                     tip("Engines", "A modified version of Fallout Community Edition and Fallout 2 Community Edition by Alexander Batalov (alexbatalov), under the Sustainable Use License.")
