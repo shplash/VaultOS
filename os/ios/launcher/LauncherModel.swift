@@ -287,20 +287,11 @@ final class LauncherModel: ObservableObject {
         return (width, height)
     }
 
-    /// The preset to start on: the one nearer the screen's own points, its
-    /// pixels divided by its native scale. Matching points keeps the game's
-    /// 640-wide interface near iOS text sizes: on a 3x phone FULL is smaller
-    /// than iOS draws and HALF is nearer, on a 2x tablet FULL is exact.
+    /// The preset to start on: HALF everywhere, on a phone and on a tablet
+    /// alike. FULL stays one tap away and is marked experimental, so the game's
+    /// interface is never smaller than iOS draws its own text.
     static func defaultPresetId() -> String {
-        let native = LauncherModel.nativeResolution()
-        let scale = max(Double(UIScreen.main.nativeScale), 1)
-        let pointsHeight = Double(native.1) / scale
-        let full = displayResolution(divisor: 2, native: native)
-        let half = displayResolution(divisor: 3, native: native)
-
-        return abs(Double(full.1) - pointsHeight) <= abs(Double(half.1) - pointsHeight)
-            ? "full"
-            : "half"
+        return "half"
     }
 
     /// The size to start on, and the one RESET returns to.
