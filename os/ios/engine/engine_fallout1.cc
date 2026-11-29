@@ -532,11 +532,14 @@ void fire_mode_next()
 {
     // The game's own cycle includes the reload mode, which the overlay's reload
     // button already covers, so a press that lands there steps once more.
+    const int before = fire_mode();
     fallout::gsound_play_sfx_file("ib1p1xx1");
     fallout::intface_toggle_item_state();
     if (fallout::ios_item_action() == fallout::INTERFACE_ITEM_ACTION_RELOAD) {
         fallout::intface_toggle_item_state();
     }
+
+    fallout::debug_printf("[combat] mode %d -> %d\n", before, fire_mode());
 }
 
 void center_cursor()

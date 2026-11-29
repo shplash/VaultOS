@@ -1754,6 +1754,14 @@ static void combat_begin(Object* a1)
     combat_elev = map_elevation;
 
     if (!isInCombat()) {
+        // iOS: what a fight is made of, and who opened it, so a critter that
+        // cannot be seen can be named from the log with the tile it stands on.
+        debug_printf("[combat] begin: %s pid %d tile %d elev %d\n",
+            object_name(a1),
+            a1->pid,
+            a1->tile,
+            a1->elevation);
+
         combat_exps = 0;
         combat_list = NULL;
         list_total = obj_create_list(-1, combat_elev, OBJ_TYPE_CRITTER, &combat_list);
@@ -1802,6 +1810,18 @@ static void combat_begin_extra(Object* a1)
 
     combat_ctd_init(&main_ctd, a1, NULL, HIT_MODE_PUNCH, HIT_LOCATION_TORSO);
 
+    for (index = 0; index < list_total; index++) {
+        Object* critter = combat_list[index];
+        debug_printf("[combat] in the fight: %s pid %d team %d tile %d elev %d flags 0x%x art %d\n",
+            object_name(critter),
+            critter->pid,
+            critter->data.critter.combat.team,
+            critter->tile,
+            critter->elevation,
+            critter->flags,
+            art_exists(art_id(OBJ_TYPE_CRITTER, critter->fid & 0xFFF, ANIM_STAND, (critter->fid & 0xF000) >> 12, (critter->fid & 0x70000000) >> 28)));
+    }
+
     combat_turn_obj = a1;
 
     combat_ai_begin(list_total, combat_list);
@@ -1813,6 +1833,8 @@ static void combat_begin_extra(Object* a1)
 // 0x41FF48
 static void combat_over()
 {
+    debug_printf("[combat] over\n");
+
     int index;
 
     add_bk_process(dude_fidget);
@@ -2519,6 +2541,25 @@ int combat_attack(Object* attacker, Object* defender, int hitMode, int hitLocati
     }
 
     combat_ctd_init(&main_ctd, attacker, defender, hitMode, hitLocation);
+
+    // iOS: every attack in full, so a fight with something that cannot be seen
+    // says which critter is hitting, where it stands and what it is holding.
+    Object* weapon = item_hit_with(attacker, hitMode);
+    debug_printf("[combat] %s pid %d team %d tile %d elev %d attacks %s pid %d tile %d elev %d, hit mode %d at distance %d, ammo %d/%d\n",
+        object_name(attacker),
+        attacker->pid,
+        attacker->data.critter.combat.team,
+        attacker->tile,
+        attacker->elevation,
+        object_name(defender),
+        defender->pid,
+        defender->tile,
+        defender->elevation,
+        hitMode,
+        obj_dist(attacker, defender),
+        weapon != NULL ? item_w_curr_ammo(weapon) : -1,
+        weapon != NULL ? item_w_max_ammo(weapon) : -1);
+
     debug_printf("computing attack...\n");
 
     if (compute_attack(&main_ctd) == -1) {
