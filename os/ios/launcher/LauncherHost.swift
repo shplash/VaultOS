@@ -1015,10 +1015,12 @@ final class GameControlsOverlay: UIView {
     private var keepTargeting = false
     private var quickSaveSerial: Int32 = -1
     private var trayOpen = false
-    /// Whether the walk cursor would act on what the pointer is over, so the
-    /// action button can offer the action instead of the walk.
-    private var hoverAction = false
-    private var aimButtons: [AimSlotButton] = []
+    private var aimButtons: [OverlayPlateButton] = []
+    private var replyButtons: [OverlayPlateButton] = []
+    /// Set when a finger took one of the panel's rows: the panel closes on the
+    /// engine's next frame, behind the attack it starts, so the game's controls
+    /// come back at once instead of after the animation.
+    private var aimChosen = false
 
     /// Refreshes the overlay on screen. Called from the engine's input loop
     /// between frames, so nothing here may change the view hierarchy.
@@ -1318,16 +1320,27 @@ final class GameControlsOverlay: UIView {
         talkButton.addTarget(self, action: #selector(sideActionPressed(_:)), for: .touchUpInside)
         addSubview(talkButton)
 
-        // The called shot panel's own rows: one plate per body part, beside the
-        // line the game prints for it, carrying the chance it prints there.
+        // The called shot panel's own rows: one plate per body part, sitting on
+        // the chance the game prints for it.
         for (index, name) in GameControlsOverlay.aimSlotNames.enumerated() {
-            let button = AimSlotButton(frame: .zero)
+            let button = OverlayPlateButton(frame: .zero)
             button.tag = index
             button.accessibilityLabel = name
-            button.chance = -1
             button.isHidden = true
             button.addTarget(self, action: #selector(aimSlotPressed(_:)), for: .touchUpInside)
             aimButtons.append(button)
+            addSubview(button)
+        }
+
+        // The dialogue's reply options, numbered as the game's own keys are.
+        for index in 0..<GameControlsOverlay.replyOptionLimit {
+            let button = OverlayPlateButton(frame: .zero)
+            button.tag = index
+            button.title = "\(index + 1)"
+            button.accessibilityLabel = "Reply \(index + 1)"
+            button.isHidden = true
+            button.addTarget(self, action: #selector(replyPressed(_:)), for: .touchUpInside)
+            replyButtons.append(button)
             addSubview(button)
         }
 
@@ -1528,12 +1541,21 @@ final class GameControlsOverlay: UIView {
         let clampBottom = bounds.height - max(10, safeAreaInsets.bottom + 6)
 
         if currentScreen == .calledShot {
-            // BACK keeps out of the panel's way: its columns belong to the aim
-            // buttons, which stand beside the lines they take.
-            backButton.solidBackground = false
-            backButton.frame = clampFrame(CGRect(x: clampLeft, y: clampBottom - side,
-                                                width: side, height: side))
-            placeAimButtons(in: box, side: side)
+            // BACK covers the panel's own CANCEL, as it does on the skill panel,
+            // and the aim plates sit on the chances the panel prints.
+            if let panel = panel {
+                let width = min(190, panel.width - 40)
+                backButton.solidBackground = true
+                backButton.frame = gameRect(CGRect(x: panel.midX - width / 2 + 2,
+                                                  y: panel.minY + 256,
+                                                  width: max(120, width),
+                                                  height: 40))
+            } else {
+                backButton.solidBackground = false
+                backButton.frame = clampFrame(CGRect(x: clampLeft, y: clampBottom - side,
+                                                    width: side, height: side))
+            }
+            placeAimButtons()
             return
         }
 
@@ -1573,6 +1595,7 @@ final class GameControlsOverlay: UIView {
 
         if currentScreen == .dialogue {
             placeDialogueButtons(in: box)
+            placeReplyButtons()
             return
         }
 
@@ -1670,7 +1693,9 @@ final class GameControlsOverlay: UIView {
 
         for (index, button) in aimButtons.enumerated() {
             let chance = open ? Int(fallout_ios_aim_chance(Int32(index))) : -1
-            button.chance = chance
+            button.title = chance > 0 ? "\(chance)%" : "X"
+            button.isOff = chance <= 0
+            button.isEnabled = chance > 0
 
             let shown = chance >= 0
             if button.isHidden == shown {
@@ -1686,18 +1711,40 @@ final class GameControlsOverlay: UIView {
         }
     }
 
-    /// Four slots down each side of the panel, on the line the game prints for
-    /// the body part they take. Where the screen is too narrow for a column
-    /// beside the panel, the button covers its own line instead.
-    private func placeAimButtons(in panel: CGRect, side: CGFloat) {
+    /// The reply options the game has on screen, numbered as its own keys take
+    /// them, so an answer is a tap on the row's number.
+    private func refreshReplyButtons() {
+        let count = currentScreen == .dialogue ? Int(fallout_ios_dialogue_option_count()) : 0
+        var changed = false
+
+        for (index, button) in replyButtons.enumerated() {
+            var x: Int32 = 0
+            var y: Int32 = 0
+            var width: Int32 = 0
+            var height: Int32 = 0
+
+            let shown = index < count
+                && fallout_ios_dialogue_option_rect(Int32(index), &x, &y, &width, &height) != 0
+            if button.isHidden == shown {
+                button.isHidden = !shown
+                changed = true
+            }
+        }
+
+        if changed {
+            setNeedsLayout()
+        }
+    }
+
+    /// Four slots down each side of the panel, each centred on the chance the
+    /// game prints for the body part they take.
+    private func placeAimButtons() {
         guard aimButtons.count == GameControlsOverlay.aimSlotNames.count else {
             return
         }
 
-        let gap: CGFloat = 6
-        let width = max(30, min(side * 1.05, 76))
-        let beside = panel.minX - gap - width >= 8
-            && panel.maxX + gap + width <= bounds.width - 8
+        let unit = gameRect(CGRect(x: 0, y: 0, width: 1, height: 1)).width
+        let width = max(42, min(84, 34 * unit))
 
         for (index, button) in aimButtons.enumerated() where !button.isHidden {
             var x: Int32 = 0
@@ -1708,14 +1755,37 @@ final class GameControlsOverlay: UIView {
                 continue
             }
 
+            let readout = gameRect(CGRect(x: CGFloat(x), y: CGFloat(y),
+                                          width: CGFloat(rowWidth), height: CGFloat(rowHeight)))
+            let height = max(28, min(84, readout.height * 1.5))
+            let centreX = min(max(readout.midX, 8 + width / 2),
+                              max(8 + width / 2, bounds.width - width / 2 - 8))
+            let top = min(max(readout.midY - height / 2, 8), max(8, bounds.height - height - 8))
+            button.frame = CGRect(x: centreX - width / 2, y: top, width: width, height: height)
+        }
+    }
+
+    /// One numbered plate per reply row, in a column beside the options window
+    /// and level with the row whose number it takes.
+    private func placeReplyButtons() {
+        let unit = gameRect(CGRect(x: 0, y: 0, width: 1, height: 1)).width
+
+        for (index, button) in replyButtons.enumerated() where !button.isHidden {
+            var x: Int32 = 0
+            var y: Int32 = 0
+            var rowWidth: Int32 = 0
+            var rowHeight: Int32 = 0
+            guard fallout_ios_dialogue_option_rect(Int32(index), &x, &y, &rowWidth, &rowHeight) != 0 else {
+                continue
+            }
+
             let row = gameRect(CGRect(x: CGFloat(x), y: CGFloat(y),
                                       width: CGFloat(rowWidth), height: CGFloat(rowHeight)))
-            let height = max(28, min(side, row.height * 1.3))
-            let top = min(max(row.midY - height / 2, 8), max(8, bounds.height - height - 8))
-            let onLeft = index < 4
-            let column = onLeft ? panel.minX - gap - width : panel.maxX + gap
-            let over = onLeft ? panel.minX + 4 : panel.maxX - width - 4
-            button.frame = CGRect(x: beside ? column : over, y: top, width: width, height: height)
+            let height = max(16, min(row.height - 2, 40 * unit))
+            let width = max(30, min(44 * unit, height * 1.2))
+            let left = min(max(row.minX - 6 - width, 8), max(8, bounds.width - width - 8))
+            let top = min(max(row.minY + 1, 8), max(8, bounds.height - height - 8))
+            button.frame = CGRect(x: left, y: top, width: width, height: height)
         }
     }
 
@@ -1855,6 +1925,9 @@ final class GameControlsOverlay: UIView {
     /// one: the order the game prints them in.
     private static let aimSlotNames = ["Head", "Eyes", "Right arm", "Right leg",
                                        "Torso", "Groin", "Left arm", "Left leg"]
+
+    /// The reply options the game will take from a number key.
+    static let replyOptionLimit = 9
 
     /// The three things the game itself never says out loud.
     private static var tutorialTips: [(String, String)] {
@@ -2009,8 +2082,6 @@ final class GameControlsOverlay: UIView {
         // it back into movement, or into combat targeting during a fight.
         if currentScreen == .game && fallout_ios_cursor_mode() == 3 {
             fallout_ios_press_action(fallout_ios_action_available(5) != 0 ? 12 : 13)
-        } else if currentScreen == .game && hoverAction {
-            fallout_ios_act_at_pointer()
         } else {
             fallout_ios_right_click()
         }
@@ -2026,12 +2097,24 @@ final class GameControlsOverlay: UIView {
 
     /// One row of the called shot panel: the slot the game would otherwise take
     /// from its own line, a tap away.
-    @objc private func aimSlotPressed(_ sender: AimSlotButton) {
+    @objc private func aimSlotPressed(_ sender: OverlayPlateButton) {
         guard sender.tag >= 0, sender.tag < GameControlsOverlay.aimSlotNames.count else {
             return
         }
 
+        aimChosen = true
         fallout_ios_aim_press(Int32(sender.tag))
+        refreshControls()
+        selectionFeedback()
+    }
+
+    /// One reply option, taken as its own number key would take it.
+    @objc private func replyPressed(_ sender: OverlayPlateButton) {
+        guard sender.tag >= 0, sender.tag < GameControlsOverlay.replyOptionLimit else {
+            return
+        }
+
+        fallout_ios_dialogue_option_press(Int32(sender.tag))
         refreshControls()
         selectionFeedback()
     }
@@ -2276,8 +2359,9 @@ final class GameControlsOverlay: UIView {
         super.touchesBegan(touches, with: event)
     }
 
-    /// Pushes the player's opacity into every control; buttons combine it with
-    /// their enabled state themselves.
+    /// Pushes the player's opacity into the controls they place. The plates laid
+    /// over the game's own buttons stay solid, so they keep hiding what the game
+    /// draws underneath them at any setting.
     private func applyControlOpacity(_ value: CGFloat) {
         joystick.controlOpacity = value
         actionButton.controlOpacity = value
@@ -2294,18 +2378,11 @@ final class GameControlsOverlay: UIView {
         quickSaveButton.controlOpacity = value
         trayButton.controlOpacity = value
         lookButton.controlOpacity = value
-        barterButton.controlOpacity = value
-        tellAboutButton.controlOpacity = value
-        offerButton.controlOpacity = value
-        talkButton.controlOpacity = value
         amountAllButton.controlOpacity = value
         amountDoneButton.controlOpacity = value
         amountPlusButton.controlOpacity = value
         amountMinusButton.controlOpacity = value
         for button in sideButtons {
-            button.controlOpacity = value
-        }
-        for button in aimButtons {
             button.controlOpacity = value
         }
     }
@@ -2322,6 +2399,12 @@ final class GameControlsOverlay: UIView {
         if keyboardIsUp {
             for control in controls {
                 control.isHidden = true
+            }
+            for button in aimButtons {
+                button.isHidden = true
+            }
+            for button in replyButtons {
+                button.isHidden = true
             }
             helpCard.isHidden = true
             helpBackdrop.isHidden = true
@@ -2346,6 +2429,9 @@ final class GameControlsOverlay: UIView {
             offerButton.isHidden = true
             talkButton.isHidden = true
             for button in aimButtons {
+                button.isHidden = true
+            }
+            for button in replyButtons {
                 button.isHidden = true
             }
             helpCard.isHidden = true
@@ -2376,7 +2462,18 @@ final class GameControlsOverlay: UIView {
         loadButton.isHidden = !trayOpen
         savesButton.isHidden = !trayOpen
 
-        let screen = ScreenMode(rawValue: Int(fallout_ios_screen())) ?? .game
+        var screen = ScreenMode(rawValue: Int(fallout_ios_screen())) ?? .game
+        if aimChosen {
+            // The panel closes on the engine's next frame, behind the attack the
+            // press started: the game's controls come back now, so the player is
+            // not left without them while the attack plays out.
+            if screen == .calledShot {
+                screen = .game
+            } else {
+                aimChosen = false
+            }
+        }
+
         if screen != currentScreen {
             currentScreen = screen
             setTray(open: false)
@@ -2390,6 +2487,7 @@ final class GameControlsOverlay: UIView {
         }
 
         refreshAimButtons()
+        refreshReplyButtons()
 
         if screen == .death || screen == .menu {
             for control in controls {
@@ -2402,6 +2500,9 @@ final class GameControlsOverlay: UIView {
             offerButton.isHidden = true
             talkButton.isHidden = true
             for button in aimButtons {
+                button.isHidden = true
+            }
+            for button in replyButtons {
                 button.isHidden = true
             }
             helpCard.isHidden = true
@@ -2536,28 +2637,14 @@ final class GameControlsOverlay: UIView {
             showQuickSaveResult(saved: true)
         }
 
-        // Outside combat the walk cursor is the pointer, and the game opens a
-        // thing by clicking it with the action cursor: where that click would do
-        // something the button offers it, so the press acts instead of walking.
-        hoverAction = currentScreen == .game
-            && !inCombat
-            && mode == 0
-            && fallout_ios_action_at_pointer() != 0
-
         let symbol: String
         let title: String
         let accessibilityTitle: String
         switch mode {
         case 0:
-            if hoverAction {
-                symbol = "hand.tap"
-                title = "ACTION"
-                accessibilityTitle = "Act on what the pointer is over"
-            } else {
-                symbol = "arrow.up.and.down.and.arrow.left.and.right"
-                title = "MOVE"
-                accessibilityTitle = "Move cursor"
-            }
+            symbol = "arrow.up.and.down.and.arrow.left.and.right"
+            title = "MOVE"
+            accessibilityTitle = "Move cursor"
         case 2:
             symbol = "scope"
             title = "TARGET"
@@ -2720,27 +2807,27 @@ final class GameControlsOverlay: UIView {
     }
 }
 
-/// One body part of the called shot panel: the chance the game prints for it, in
-/// a plate big enough to land a finger on, standing beside the line it belongs
-/// to. A part the attack cannot reach shows an X and takes no press.
-private final class AimSlotButton: UIControl {
+/// A plate the overlay lays over one of the game's own buttons: the chance the
+/// called shot panel prints for a body part, or the number the dialogue takes for
+/// a reply. It has to hide what it lands on, so it is solid whatever the
+/// controls' opacity is.
+private final class OverlayPlateButton: UIControl {
     private let plate = VaultPanelView()
     private let pressWash = UIView()
-    private let chanceLabel = UILabel()
+    private let titleLabel = UILabel()
 
-    /// -1 for a slot the panel is not offering.
-    var chance: Int = -1 {
+    var title: String = "" {
         didSet {
-            guard chance != oldValue else {
+            guard title != oldValue else {
                 return
             }
 
-            chanceLabel.text = chance > 0 ? "\(chance)%" : "X"
-            isEnabled = chance > 0
+            titleLabel.text = title
         }
     }
 
-    var controlOpacity: CGFloat = 1 {
+    /// A row the game offers nothing for: drawn faint and taking no press.
+    var isOff: Bool = false {
         didSet {
             updateAlpha()
         }
@@ -2751,7 +2838,7 @@ private final class AimSlotButton: UIControl {
 
         backgroundColor = .clear
 
-        plate.fill = ControlTheme.panel
+        plate.fill = ControlTheme.solidPanel
         plate.edge = ControlTheme.border
         plate.lineWidth = 1.25
         plate.innerEdge = ControlTheme.innerEdge
@@ -2765,17 +2852,16 @@ private final class AimSlotButton: UIControl {
         pressWash.isHidden = true
         insertSubview(pressWash, aboveSubview: plate)
 
-        chanceLabel.font = VaultUI.label(15, weight: .bold)
-        chanceLabel.textAlignment = .center
-        chanceLabel.adjustsFontSizeToFitWidth = true
-        chanceLabel.minimumScaleFactor = 0.6
-        chanceLabel.textColor = ControlTheme.control
-        chanceLabel.isUserInteractionEnabled = false
-        addSubview(chanceLabel)
+        titleLabel.font = VaultUI.label(15, weight: .bold)
+        titleLabel.textAlignment = .center
+        titleLabel.adjustsFontSizeToFitWidth = true
+        titleLabel.minimumScaleFactor = 0.6
+        titleLabel.textColor = ControlTheme.control
+        titleLabel.isUserInteractionEnabled = false
+        addSubview(titleLabel)
 
         isAccessibilityElement = true
         accessibilityTraits = .button
-        updateAlpha()
     }
 
     required init?(coder: NSCoder) {
@@ -2790,15 +2876,14 @@ private final class AimSlotButton: UIControl {
 
     override var isHighlighted: Bool {
         didSet {
-            plate.fill = isHighlighted ? ControlTheme.pressed : ControlTheme.panel
+            plate.fill = isHighlighted ? ControlTheme.pressed : ControlTheme.solidPanel
             plate.edge = isHighlighted ? ControlTheme.pressedEdge : ControlTheme.border
             pressWash.isHidden = !isHighlighted
         }
     }
 
     private func updateAlpha() {
-        let opacity = min(max(controlOpacity, 0.1), 1)
-        alpha = isEnabled ? opacity : min(0.35, opacity)
+        alpha = isEnabled && !isOff ? 1 : 0.35
     }
 
     override func layoutSubviews() {
@@ -2812,8 +2897,8 @@ private final class AimSlotButton: UIControl {
         pressWash.layer.cornerRadius = radius
 
         let fontSize = max(11, min(20, min(bounds.height * 0.52, bounds.width * 0.38)))
-        chanceLabel.font = VaultUI.label(fontSize, weight: .bold)
-        chanceLabel.frame = bounds.insetBy(dx: 1, dy: 1)
+        titleLabel.font = VaultUI.label(fontSize, weight: .bold)
+        titleLabel.frame = bounds.insetBy(dx: 1, dy: 1)
     }
 }
 
