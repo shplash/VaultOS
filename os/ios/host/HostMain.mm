@@ -13,6 +13,11 @@
 
 #import <Foundation/Foundation.h>
 
+#include <execinfo.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <stdio.h>
+#include <string.h>
 #include <unistd.h>
 
 #include "host/host.h"
@@ -26,6 +31,45 @@ extern "C" void fallout_ios_present_launcher(void);
 // and the launcher comes back for the next Play.
 extern "C" void fallout_ios_game_ended(void);
 
+// A crash leaves nothing behind that can be read back on the device, and the
+// report iOS keeps for Analytics cannot be opened here. This writes the signal,
+// the address that faulted and the call stack into a file beside the engine's
+// own log, so the failing function is named in a log the player can send.
+static void ios_crash_handler(int signal, siginfo_t* info, void* context)
+{
+    void* frames[64];
+    const int count = backtrace(frames, 64);
+
+    const int fd = open("fallout1-crash.txt", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd != -1) {
+        char line[128];
+        const int length = snprintf(line, sizeof(line),
+            "signal %d, faulting address %p\n",
+            signal,
+            info != NULL ? info->si_addr : NULL);
+        write(fd, line, (size_t)length);
+        backtrace_symbols_fd(frames, count, fd);
+        close(fd);
+    }
+
+    _exit(128 + signal);
+}
+
+static void ios_install_crash_handler(void)
+{
+    struct sigaction action;
+    memset(&action, 0, sizeof(action));
+    action.sa_sigaction = ios_crash_handler;
+    action.sa_flags = SA_SIGINFO;
+    sigemptyset(&action.sa_mask);
+
+    sigaction(SIGSEGV, &action, NULL);
+    sigaction(SIGBUS, &action, NULL);
+    sigaction(SIGILL, &action, NULL);
+    sigaction(SIGFPE, &action, NULL);
+    sigaction(SIGABRT, &action, NULL);
+}
+
 extern "C" int SDL_main(int argc, char** argv)
 {
     SDL_SetHint(SDL_HINT_MOUSE_TOUCH_EVENTS, "0");
@@ -36,6 +80,8 @@ extern "C" int SDL_main(int argc, char** argv)
         if ([paths count] > 0) {
             chdir([[paths objectAtIndex:0] fileSystemRepresentation]);
         }
+
+        ios_install_crash_handler();
 
         // The launcher comes first, then the game it starts. When the game ends
         // its engine has already shut itself down, so the launcher is shown

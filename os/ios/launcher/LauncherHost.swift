@@ -1063,10 +1063,12 @@ final class GameControlsOverlay: UIView {
     static func install() {
         ControlLayout.migrateIfNeeded()
 
-        // The overlay is not built here: this runs while the engine is creating
-        // its window (Fallout 1 calls it from svga_init) or before that window
-        // exists at all (Fallout 2 never calls back), and attaching there is the
-        // re-entrancy that crashed. The engine's own refresh builds it instead.
+        // Fallout 1 calls this from svga_init, once its SDL window exists, so
+        // the overlay can be built at once. Fallout 2 calls it before its
+        // window exists, and the engine's first refresh builds it there.
+        if installedOverlay == nil, let window = sdlWindow() {
+            attach(to: window)
+        }
     }
 
     /// The game has ended: the overlay goes with it, so nothing is left reading
