@@ -1349,6 +1349,74 @@ int main()
         CHECK(!fs::exists(install / "escaped.dat"));
     }
 
+    // A second install replaces the game data and keeps the player's saves, the
+    // backups they made and the language pack they added.
+    {
+        const fs::path install = root / "Fallout reinstalled";
+        LauncherOptions options = options_for(LAUNCHER_GAME_FALLOUT1);
+
+        const fs::path first = root / "Fallout first.iso";
+        write_file(first, build_iso({
+            { "master.dat", "old-master" },
+            { "critter.dat", "old-critter" },
+            { "data/art/tiles.trx", "old-tiles" },
+        }, {}));
+        CHECK(launcher_install_zip(first.string().c_str(), install.string().c_str(), &options)
+            == LAUNCHER_OK);
+
+        write_file(install / "data" / "SAVEGAME" / "SLOT01" / "SAVE.DAT", "kept-save");
+        write_file(install / "data" / "text" / "FRANCAIS" / "game.msg", "kept-pack");
+        write_file(install / "Backups" / "one.zip", "kept-backup");
+
+        const fs::path second = root / "Fallout second.iso";
+        write_file(second, build_iso({
+            { "master.dat", "new-master" },
+            { "critter.dat", "new-critter" },
+            { "data/art/tiles.trx", "new-tiles" },
+        }, {}));
+        CHECK(launcher_install_zip(second.string().c_str(), install.string().c_str(), &options)
+            == LAUNCHER_OK);
+
+        CHECK(file_contains(install / "master.dat", "new-master"));
+        CHECK(file_contains(install / "data" / "art" / "tiles.trx", "new-tiles"));
+        CHECK(file_contains(install / "data" / "SAVEGAME" / "SLOT01" / "SAVE.DAT", "kept-save"));
+        CHECK(file_contains(install / "data" / "text" / "FRANCAIS" / "game.msg", "kept-pack"));
+        CHECK(file_contains(install / "Backups" / "one.zip", "kept-backup"));
+        CHECK(!fs::exists(fs::path(install.string() + ".installing")));
+        CHECK(!fs::exists(fs::path(install.string() + ".previous")));
+    }
+
+    // An import of the other game is refused and leaves the installation it
+    // pointed at, with the saves in it, exactly as it was.
+    {
+        const fs::path install = root / "Fallout not replaced";
+        LauncherOptions options = options_for(LAUNCHER_GAME_FALLOUT1);
+
+        const fs::path first = root / "Fallout kept.iso";
+        write_file(first, build_iso({
+            { "master.dat", "kept-master" },
+            { "critter.dat", "kept-critter" },
+            { "data/art/tiles.trx", "kept-tiles" },
+        }, {}));
+        CHECK(launcher_install_zip(first.string().c_str(), install.string().c_str(), &options)
+            == LAUNCHER_OK);
+        write_file(install / "data" / "SAVEGAME" / "SLOT01" / "SAVE.DAT", "kept-save");
+
+        const fs::path wrong = root / "Fallout 2 over Fallout.iso";
+        write_file(wrong, build_iso({
+            { "master.dat", "wrong-master" },
+            { "critter.dat", "wrong-critter" },
+            { "patch000.dat", "wrong-patch" },
+            { "data/art/tiles.trx", "wrong-tiles" },
+        }, {}));
+        CHECK(launcher_install_zip(wrong.string().c_str(), install.string().c_str(), &options)
+            == LAUNCHER_ERROR);
+
+        CHECK(file_contains(install / "master.dat", "kept-master"));
+        CHECK(file_contains(install / "data" / "SAVEGAME" / "SLOT01" / "SAVE.DAT", "kept-save"));
+        CHECK(!fs::exists(fs::path(install.string() + ".installing")));
+    }
+
     // An image with no filesystem, and a sheet pointing outside its own folder,
     // are both refused with a reason and nothing is installed.
     {

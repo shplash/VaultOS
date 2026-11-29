@@ -16,6 +16,7 @@
 #include <limits>
 #include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <zlib.h>
@@ -724,6 +725,22 @@ bool has_save_files(const fs::path& install_dir)
     return folder_has_saves(savegame_root(install_dir));
 }
 
+// Moves one folder where it is asked to go, and says whether it got there. A
+// folder that is not there is nothing to move.
+bool move_folder(const fs::path& from, const fs::path& to)
+{
+    std::error_code ec;
+    if (!fs::exists(from, ec)) {
+        return true;
+    }
+
+    ec.clear();
+    fs::create_directories(to.parent_path(), ec);
+    ec.clear();
+    fs::rename(from, to, ec);
+    return !ec;
+}
+
 // Fallout 1 needs master.dat, critter.dat and the data folder. Fallout 2 also
 // needs patch000.dat: upstream's installation notes list it as required data, and
 // the engine loads it as its patch archive.
@@ -1261,6 +1278,38 @@ int install_source(Source& source, const fs::path& destination, const LauncherOp
     g_progress_done.store(0);
     g_progress_total.store(std::max<uint64_t>(total_bytes, 1));
 
+    // The new installation is built beside the one the player has and swapped in
+    // when it is complete, so an import that fails half way leaves the
+    // installation it would have replaced exactly as it was.
+    const fs::path staging = destination.parent_path()
+        / (destination.filename().string() + ".installing");
+    const fs::path previous = destination.parent_path()
+        / (destination.filename().string() + ".previous");
+
+    std::error_code ec;
+    fs::remove_all(staging, ec);
+    ec.clear();
+    fs::remove_all(previous, ec);
+    ec.clear();
+    fs::create_directories(staging, ec);
+    if (ec) {
+        fail("Cannot create " + staging.string() + ". The device may be out of storage.");
+        return LAUNCHER_ERROR;
+    }
+
+    // The player's data moved into the new installation so far, as the folder it
+    // came from and the folder it went to, both relative to their installation:
+    // a failure from here on puts it back where it was.
+    std::vector<std::pair<fs::path, fs::path>> carried;
+
+    auto abandon = [&carried, &staging, &destination, &ec]() {
+        for (const auto& moved : carried) {
+            move_folder(staging / moved.second, destination / moved.first);
+        }
+        fs::remove_all(staging, ec);
+        ec.clear();
+    };
+
     uint32_t extracted = 0;
     for (const SourceFile& file : source.files) {
         const std::string name = lower_ascii(file.name);
@@ -1283,7 +1332,8 @@ int install_source(Source& source, const fs::path& destination, const LauncherOp
 
         set_status("Installing " + relative + "...");
 
-        if (!read_source_file(source, file, destination / fs::path(relative))) {
+        if (!read_source_file(source, file, staging / fs::path(relative))) {
+            abandon();
             return LAUNCHER_ERROR;
         }
 
@@ -1293,21 +1343,80 @@ int install_source(Source& source, const fs::path& destination, const LauncherOp
     source.archive.close();
 
     if (extracted == 0) {
+        abandon();
         fail(std::string("The ") + kind + " didn't contain any game files to install.");
         return LAUNCHER_ERROR;
     }
 
     set_status("Checking game data...");
-    InstallLayout layout = detect_layout(destination);
+    InstallLayout layout = detect_layout(staging);
     if (!layout_is_complete(layout, options.game)) {
+        abandon();
         fail("Some game files are missing after extraction: " + describe_missing(layout, options.game) + ".");
         return LAUNCHER_ERROR;
     }
 
-    ensure_save_directories(destination);
+    // The player's saves, and the backups they made, are carried into the new
+    // installation rather than replaced with it. The saves go to the folder the
+    // new installation keeps them in, which an older one may have named
+    // differently.
+    const bool had_install = fs::exists(destination, ec);
+    ec.clear();
+
+    auto carry = [&carried, &staging, &destination, &abandon, &ec](
+                     const fs::path& from, const fs::path& to) {
+        if (!fs::exists(from, ec)) {
+            ec.clear();
+            return true;
+        }
+        ec.clear();
+        if (!move_folder(from, to)) {
+            abandon();
+            fail("Cannot keep " + from.string() + ".");
+            return false;
+        }
+        carried.push_back({ from.lexically_relative(destination), to.lexically_relative(staging) });
+        return true;
+    };
+
+    if (!carry(savegame_root(destination), savegame_root(staging))) {
+        return LAUNCHER_ERROR;
+    }
+    if (!carry(destination / "Backups", staging / "Backups")) {
+        return LAUNCHER_ERROR;
+    }
+
+    // A language pack the player installed is theirs too: a folder under
+    // `data/text` that the new installation does not carry is moved across
+    // rather than dropped with the old one.
+    if (had_install) {
+        const InstallLayout old_layout = detect_layout(destination);
+        const std::string old_data = old_layout.data_folder.empty() ? "data" : old_layout.data_folder;
+        const std::string new_data = layout.data_folder.empty() ? "data" : layout.data_folder;
+
+        fs::directory_iterator child(destination / old_data / "text", ec);
+        const fs::directory_iterator last;
+        while (!ec && child != last) {
+            const fs::path folder = child->path();
+            child.increment(ec);
+            if (!fs::is_directory(folder)) {
+                continue;
+            }
+            if (fs::exists(staging / new_data / "text" / folder.filename())) {
+                continue;
+            }
+            if (!carry(folder, staging / new_data / "text" / folder.filename())) {
+                return LAUNCHER_ERROR;
+            }
+        }
+        ec.clear();
+    }
+
+    ensure_save_directories(staging);
 
     set_status("Writing configuration...");
-    if (!write_configs(destination, layout, options)) {
+    if (!write_configs(staging, layout, options)) {
+        abandon();
         return LAUNCHER_ERROR;
     }
 
@@ -1315,7 +1424,33 @@ int install_source(Source& source, const fs::path& destination, const LauncherOp
     // earlier import: the engine reads it as game data and crashes.
     if (!is_fallout2(options)) {
         std::error_code remove_ec;
-        fs::remove(destination / "patch000.dat", remove_ec);
+        fs::remove(staging / "patch000.dat", remove_ec);
+    }
+
+    // The old installation is kept until the new one is in place: a rename that
+    // fails leaves it, with the player's data, where it was.
+    if (had_install) {
+        fs::rename(destination, previous, ec);
+        if (ec) {
+            abandon();
+            fail("Cannot replace " + destination.string() + ".");
+            return LAUNCHER_ERROR;
+        }
+    }
+
+    fs::rename(staging, destination, ec);
+    if (ec) {
+        if (had_install) {
+            std::error_code restore_ec;
+            fs::rename(previous, destination, restore_ec);
+        }
+        abandon();
+        fail("Cannot replace " + destination.string() + ".");
+        return LAUNCHER_ERROR;
+    }
+
+    if (had_install) {
+        fs::remove_all(previous, ec);
     }
 
     g_progress_done.store(g_progress_total.load());
