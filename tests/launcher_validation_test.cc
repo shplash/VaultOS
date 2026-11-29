@@ -1120,6 +1120,17 @@ int main()
         CHECK(file_contains(fallout1 / "data" / "SAVEGAME" / "SLOT01" / "save.dat", "save-data"));
     }
 
+    // A backup whose folder is not one of the game's slots holds saves the game
+    // cannot read, so it is refused and the saves stay put.
+    {
+        const fs::path wrong = root / "a backup of another folder.zip";
+        write_zip(wrong, { { "SAVEGAME/SLOT2147483648/SAVE.DAT", "not a slot" } });
+
+        CHECK(launcher_import_saves(wrong.string().c_str(), fallout1.string().c_str())
+            == LAUNCHER_ERROR);
+        CHECK(file_contains(fallout1 / "data" / "SAVEGAME" / "SLOT01" / "save.dat", "save-data"));
+    }
+
     // A game ZIP offered as a language pack is refused before anything is
     // written, so its text tree can never land over the game's own data.
     {
@@ -1322,6 +1333,20 @@ int main()
         CHECK(std::string(launcher_last_error()).find("critter.dat") != std::string::npos);
         CHECK(std::string(launcher_last_error()).find("one disc of a set")
             != std::string::npos);
+    }
+
+    // A disc that names a file outside the install folder is refused, and
+    // nothing outside it is written.
+    {
+        const fs::path iso = root / "Fallout escaped.iso";
+        write_file(iso, build_iso({ { "../escaped.dat", "escaped" } }, {}));
+
+        const fs::path install = root / "Fallout from an escaped CD";
+        LauncherOptions options = options_for(LAUNCHER_GAME_FALLOUT1);
+        CHECK(launcher_install_zip(iso.string().c_str(), install.string().c_str(), &options)
+            == LAUNCHER_ERROR);
+        CHECK(!fs::exists(root / "escaped.dat"));
+        CHECK(!fs::exists(install / "escaped.dat"));
     }
 
     // An image with no filesystem, and a sheet pointing outside its own folder,

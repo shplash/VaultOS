@@ -1071,6 +1071,10 @@ final class LauncherModel: ObservableObject {
         return formatter
     }()
 
+    /// The slots the game writes. A folder named for another number is not a
+    /// save, and converting one the engine cannot hold would trap.
+    private static let saveSlots = 1...10
+
     private static func readSaves(folder: URL?) -> [LauncherSave] {
         guard let root = folder,
               let entries = try? FileManager.default.contentsOfDirectory(
@@ -1083,9 +1087,12 @@ final class LauncherModel: ObservableObject {
         var result: [LauncherSave] = []
         for entry in entries {
             let folder = entry.lastPathComponent.uppercased()
-            guard folder.hasPrefix("SLOT"), let slot = Int(folder.dropFirst(4)) else {
+            guard folder.hasPrefix("SLOT"),
+                  let number = Int(folder.dropFirst(4)),
+                  LauncherModel.saveSlots.contains(number) else {
                 continue
             }
+            let slot = number
 
             let file = (try? FileManager.default.contentsOfDirectory(at: entry, includingPropertiesForKeys: nil))?.first {
                 $0.lastPathComponent.uppercased() == "SAVE.DAT"
@@ -1097,7 +1104,7 @@ final class LauncherModel: ObservableObject {
                 continue
             }
 
-            let data = (try? Data(contentsOf: saveFile)) ?? Data()
+            let data = LauncherModel.readHead(of: saveFile, length: 91)
 
             // The character's name is written beside the save's; the player's own
             // name for the save wins, with the character's when it has none.
@@ -1139,6 +1146,16 @@ final class LauncherModel: ObservableObject {
         }
 
         return result.sorted { $0.modified > $1.modified }
+    }
+
+    /// The part of SAVE.DAT the launcher reads, rather than the whole save: a
+    /// full save is megabytes the launcher never needs.
+    private static func readHead(of file: URL, length: Int) -> Data {
+        guard let handle = try? FileHandle(forReadingFrom: file) else {
+            return Data()
+        }
+        defer { try? handle.close() }
+        return (try? handle.read(upToCount: length)) ?? Data()
     }
 
     private static func readString(_ data: Data, at offset: Int, length: Int) -> String {

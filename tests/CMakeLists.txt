@@ -22,6 +22,17 @@ add_executable(launcher-tests
 )
 target_include_directories(launcher-tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../src")
 target_compile_options(launcher-tests PRIVATE -Wall -Wextra)
+
+# A sanitizer the application is built with extends to the tests, so a failure
+# the release build would report is caught by the same run.
+if(ASAN)
+    target_compile_options(launcher-tests PRIVATE "-fsanitize=address;-fsanitize-recover=address")
+    target_link_options(launcher-tests PRIVATE "-fsanitize=address;-fsanitize-recover=address")
+endif()
+if(UBSAN)
+    target_compile_options(launcher-tests PRIVATE "-fsanitize=undefined")
+    target_link_options(launcher-tests PRIVATE "-fsanitize=undefined")
+endif()
 target_link_libraries(launcher-tests archive::archive z)
 
 add_executable(movie-subtitle-tests movie_subtitle_test.cc)

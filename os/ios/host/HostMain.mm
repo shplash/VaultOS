@@ -39,8 +39,11 @@ static void ios_crash_handler(int signal, siginfo_t* info, void* context)
 {
     const int fd = open(fallout_ios_crash_path(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd != -1) {
-        // Only async-signal-safe calls from here on. The path was prepared by
-        // the launcher before the engine started.
+        // The path was prepared by the launcher before the engine started. The
+        // signal and the address are written with async-signal-safe calls only;
+        // the walk below is best effort, since backtrace and
+        // backtrace_symbols_fd are not async-signal-safe and can fail or stall
+        // on a process that is already damaged.
         char line[128];
         char* cursor = line;
         static const char prefix[] = "signal ";

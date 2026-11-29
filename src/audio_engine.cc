@@ -22,6 +22,7 @@ struct AudioEngineSoundBuffer {
     bool looping;
     unsigned int pos;
     SDL_AudioStream* stream;
+    bool locked;
     std::recursive_mutex mutex;
 };
 
@@ -31,12 +32,14 @@ static bool soundBufferIsValid(int soundBufferIndex);
 static void audioEngineMixin(void* userData, Uint8* stream, int length);
 
 static SDL_AudioSpec gAudioEngineSpec;
-static SDL_AudioDeviceID gAudioEngineDeviceId = -1;
+// SDL names no device with 0, not with -1: a failed opening has to be told
+// apart from a device with a low number.
+static SDL_AudioDeviceID gAudioEngineDeviceId = 0;
 static AudioEngineSoundBuffer gAudioEngineSoundBuffers[AUDIO_ENGINE_SOUND_BUFFERS];
 
 static bool audioEngineIsInitialized()
 {
-    return gAudioEngineDeviceId != -1;
+    return gAudioEngineDeviceId != 0;
 }
 
 static bool soundBufferIsValid(int soundBufferIndex)
@@ -68,6 +71,16 @@ static void audioEngineMixin(void* userData, Uint8* stream, int length)
                 }
 
                 // TODO: Make something better than frame-by-frame convertion.
+                // A frame that would run past the end starts over only when the
+                // buffer loops; otherwise it is never read outside its size.
+                if (soundBuffer->pos + (unsigned int)srcFrameSize > soundBuffer->size) {
+                    if (!soundBuffer->looping) {
+                        soundBuffer->playing = false;
+                        break;
+                    }
+                    soundBuffer->pos = 0;
+                }
+
                 SDL_AudioStreamPut(soundBuffer->stream, (unsigned char*)soundBuffer->data + soundBuffer->pos, srcFrameSize);
                 soundBuffer->pos += srcFrameSize;
 
@@ -107,7 +120,7 @@ bool audioEngineInit()
     desiredSpec.callback = audioEngineMixin;
 
     gAudioEngineDeviceId = SDL_OpenAudioDevice(NULL, 0, &desiredSpec, &gAudioEngineSpec, SDL_AUDIO_ALLOW_ANY_CHANGE);
-    if (gAudioEngineDeviceId == -1) {
+    if (gAudioEngineDeviceId == 0) {
         return false;
     }
 
@@ -118,9 +131,19 @@ bool audioEngineInit()
 
 void audioEngineExit()
 {
+    // A range the game left locked would block the mixer thread on a mutex
+    // nothing releases any more.
+    for (int index = 0; index < AUDIO_ENGINE_SOUND_BUFFERS; index++) {
+        AudioEngineSoundBuffer* soundBuffer = &(gAudioEngineSoundBuffers[index]);
+        if (soundBuffer->locked) {
+            soundBuffer->locked = false;
+            soundBuffer->mutex.unlock();
+        }
+    }
+
     if (audioEngineIsInitialized()) {
         SDL_CloseAudioDevice(gAudioEngineDeviceId);
-        gAudioEngineDeviceId = -1;
+        gAudioEngineDeviceId = 0;
     }
 
     if (SDL_WasInit(SDL_INIT_AUDIO)) {
@@ -144,7 +167,7 @@ void audioEngineResume()
 
 int audioEngineCreateSoundBuffer(unsigned int size, int bitsPerSample, int channels, int rate)
 {
-    if (!audioEngineIsInitialized()) {
+    if (!audioEngineIsInitialized() || size == 0) {
         return -1;
     }
 
@@ -162,8 +185,26 @@ int audioEngineCreateSoundBuffer(unsigned int size, int bitsPerSample, int chann
             soundBuffer->playing = false;
             soundBuffer->looping = false;
             soundBuffer->pos = 0;
+            soundBuffer->locked = false;
             soundBuffer->data = malloc(size);
             soundBuffer->stream = SDL_NewAudioStream(bitsPerSample == 16 ? AUDIO_S16 : AUDIO_S8, channels, rate, gAudioEngineSpec.format, gAudioEngineSpec.channels, gAudioEngineSpec.freq);
+
+            // A buffer with no memory or no stream is not a buffer the mixer
+            // can read: it is handed back as a failure rather than returned
+            // active and read through a null pointer.
+            if (soundBuffer->data == NULL || soundBuffer->stream == NULL) {
+                free(soundBuffer->data);
+                soundBuffer->data = NULL;
+
+                if (soundBuffer->stream != NULL) {
+                    SDL_FreeAudioStream(soundBuffer->stream);
+                    soundBuffer->stream = NULL;
+                }
+
+                soundBuffer->active = false;
+                return -1;
+            }
+
             return index;
         }
     }
@@ -182,6 +223,14 @@ bool audioEngineSoundBufferRelease(int soundBufferIndex)
     }
 
     AudioEngineSoundBuffer* soundBuffer = &(gAudioEngineSoundBuffers[soundBufferIndex]);
+
+    // A buffer released while its range was still locked would leave the mixer
+    // waiting for a lock nothing releases any more.
+    if (soundBuffer->locked) {
+        soundBuffer->locked = false;
+        soundBuffer->mutex.unlock();
+    }
+
     std::lock_guard<std::recursive_mutex> lock(soundBuffer->mutex);
 
     if (!soundBuffer->active) {
@@ -285,9 +334,9 @@ bool audioEngineSoundBufferPlay(int soundBufferIndex, unsigned int flags)
 
     soundBuffer->playing = true;
 
-    if ((flags & AUDIO_ENGINE_SOUND_BUFFER_PLAY_LOOPING) != 0) {
-        soundBuffer->looping = true;
-    }
+    // Every Play says whether it loops, rather than only ever setting the flag:
+    // a buffer played again without it must stop at the end this time.
+    soundBuffer->looping = (flags & AUDIO_ENGINE_SOUND_BUFFER_PLAY_LOOPING) != 0;
 
     return true;
 }
@@ -339,9 +388,11 @@ bool audioEngineSoundBufferGetCurrentPosition(int soundBufferIndex, unsigned int
         *writePosPtr = soundBuffer->pos;
 
         if (soundBuffer->playing) {
-            // 15 ms lead
+            // 15 ms lead, converted to the bytes the position is counted in
+            // rather than added as frames: the game writes whole frames.
             // See: https://docs.microsoft.com/en-us/previous-versions/windows/desktop/mt708925(v=vs.85)#remarks
-            *writePosPtr += soundBuffer->rate / 150;
+            const unsigned int frameSize = soundBuffer->bitsPerSample / 8 * soundBuffer->channels;
+            *writePosPtr += soundBuffer->rate / 150 * frameSize;
             *writePosPtr %= soundBuffer->size;
         }
     }
@@ -382,24 +433,41 @@ bool audioEngineSoundBufferLock(int soundBufferIndex, unsigned int writePos, uns
     }
 
     AudioEngineSoundBuffer* soundBuffer = &(gAudioEngineSoundBuffers[soundBufferIndex]);
-    std::lock_guard<std::recursive_mutex> lock(soundBuffer->mutex);
-
-    if (!soundBuffer->active) {
-        return false;
-    }
 
     if (audioBytes1 == NULL) {
         return false;
     }
 
+    // The range stays locked until Unlock: the game writes through the returned
+    // pointers, so releasing the mutex here would let the mixer read the bytes
+    // while they are being written.
+    soundBuffer->mutex.lock();
+
+    if (!soundBuffer->active || soundBuffer->locked) {
+        soundBuffer->mutex.unlock();
+        return false;
+    }
+
+    soundBuffer->locked = true;
+
     if ((flags & AUDIO_ENGINE_SOUND_BUFFER_LOCK_FROM_WRITE_POS) != 0) {
         if (!audioEngineSoundBufferGetCurrentPosition(soundBufferIndex, NULL, &writePos)) {
+            soundBuffer->locked = false;
+            soundBuffer->mutex.unlock();
             return false;
         }
     }
 
     if ((flags & AUDIO_ENGINE_SOUND_BUFFER_LOCK_ENTIRE_BUFFER) != 0) {
         writeBytes = soundBuffer->size;
+    }
+
+    // A range outside the buffer would hand the game a pointer to memory that is
+    // not the buffer's.
+    if (writePos >= soundBuffer->size || writeBytes > soundBuffer->size) {
+        soundBuffer->locked = false;
+        soundBuffer->mutex.unlock();
+        return false;
     }
 
     if (writePos + writeBytes <= soundBuffer->size) {
@@ -427,8 +495,7 @@ bool audioEngineSoundBufferLock(int soundBufferIndex, unsigned int writePos, uns
         }
     }
 
-    // TODO: Mark range as locked.
-
+    // The range stays locked until the caller says it is done with it.
     return true;
 }
 
@@ -443,13 +510,13 @@ bool audioEngineSoundBufferUnlock(int soundBufferIndex, void* audioPtr1, unsigne
     }
 
     AudioEngineSoundBuffer* soundBuffer = &(gAudioEngineSoundBuffers[soundBufferIndex]);
-    std::lock_guard<std::recursive_mutex> lock(soundBuffer->mutex);
 
-    if (!soundBuffer->active) {
+    if (!soundBuffer->active || !soundBuffer->locked) {
         return false;
     }
 
-    // TODO: Mark range as unlocked.
+    soundBuffer->locked = false;
+    soundBuffer->mutex.unlock();
 
     return true;
 }

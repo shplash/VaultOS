@@ -16,6 +16,7 @@ namespace {
 // before the game data is even looked at.
 const size_t kMaxFiles = 50000;
 const uint64_t kMaxTotalBytes = 8ull * 1024ull * 1024ull * 1024ull;
+const uint64_t kMaxFileBytes = 4ull * 1024ull * 1024ull * 1024ull;
 const size_t kBlockSize = 64 * 1024;
 
 std::string message_of(struct archive* reader)
@@ -196,6 +197,15 @@ bool launcher_archive_open(const char* path, std::vector<LauncherArchiveEntry>* 
         const la_int64_t size = archive_entry_size(entry);
         const uint64_t bytes = size > 0 ? static_cast<uint64_t>(size) : 0;
 
+        if (bytes > kMaxFileBytes) {
+            reason = "A file in this archive is too large to unpack.";
+            archive_read_free(reader);
+            if (error != nullptr) {
+                *error = reason;
+            }
+            return false;
+        }
+
         if (entries->size() >= kMaxFiles) {
             reason = "This archive holds too many files.";
             archive_read_free(reader);
@@ -301,6 +311,13 @@ bool launcher_archive_extract(const char* path, const char* destination,
         }
         files++;
 
+        // The archive's own size is a claim, not a limit: the output is bounded
+        // while it is written, and a file that grows past what it declared is
+        // stopped rather than allowed to fill the device.
+        const la_int64_t declared = archive_entry_size(entry);
+        const uint64_t limit = declared > 0 ? static_cast<uint64_t>(declared) : kMaxFileBytes;
+        uint64_t entry_bytes = 0;
+
         const fs::path target = root / fs::path(name);
         fs::create_directories(target.parent_path(), ec);
         if (ec) {
@@ -334,6 +351,15 @@ bool launcher_archive_extract(const char* path, const char* destination,
             }
 
             const size_t bytes = static_cast<size_t>(read);
+
+            const uint64_t grown = entry_bytes + static_cast<uint64_t>(bytes);
+            if (grown > limit || grown > kMaxFileBytes) {
+                reason = "This archive unpacks to more than it says it does.";
+                ok = false;
+                break;
+            }
+            entry_bytes = grown;
+
             if (std::fwrite(block.data(), 1, bytes, output) != bytes) {
                 reason = "Cannot write " + target.string() + ". The device may be out of storage.";
                 ok = false;

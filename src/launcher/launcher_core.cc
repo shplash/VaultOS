@@ -77,6 +77,14 @@ std::string lower_ascii(std::string value)
     return value;
 }
 
+std::string upper_ascii(std::string value)
+{
+    std::transform(value.begin(), value.end(), value.begin(), [](unsigned char c) {
+        return static_cast<char>(std::toupper(c));
+    });
+    return value;
+}
+
 std::string quote(const std::string& value)
 {
     return "'" + value + "'";
@@ -195,6 +203,11 @@ bool sanitize_entry_name(const std::string& name, std::string& result)
     return true;
 }
 
+// The most a ZIP is allowed to hold and produce. The sizes it declares are
+// checked against this before anything is unpacked, and again while the data is
+// written, so a crafted archive cannot fill the device.
+const uint64_t kMaxArchiveBytes = 8ull * 1024ull * 1024ull * 1024ull;
+
 bool load_archive(const char* path, std::ifstream& archive, std::vector<ZipEntry>& entries)
 {
     archive.open(path, std::ios::binary);
@@ -259,6 +272,7 @@ bool load_archive(const char* path, std::ifstream& archive, std::vector<ZipEntry
         return fail("Cannot read the ZIP archive directory.");
     }
 
+    uint64_t total_uncompressed = 0;
     entries.reserve(entry_count);
 
     size_t cursor = 0;
@@ -324,6 +338,11 @@ bool load_archive(const char* path, std::ifstream& archive, std::vector<ZipEntry
         entry.uncompressed_size = uncompressed_size;
         entry.local_header_offset = local_offset;
         entries.push_back(std::move(entry));
+
+        total_uncompressed += uncompressed_size;
+        if (total_uncompressed > kMaxArchiveBytes) {
+            return fail("This ZIP archive holds too much data to unpack.");
+        }
     }
 
     if (entries.empty()) {
@@ -425,6 +444,11 @@ bool extract_entry(std::ifstream& archive, const ZipEntry& entry, const fs::path
         return fail("Cannot read " + quote(entry.name) + " from the archive.");
     }
 
+    // The declared size is the bound while the entry is written, not a value to
+    // compare against afterwards: a crafted entry cannot produce more than it
+    // says it does, however its stream is laid out.
+    const uint64_t limit = entry.uncompressed_size;
+
     std::error_code ec;
     fs::create_directories(destination.parent_path(), ec);
     if (ec) {
@@ -453,6 +477,10 @@ bool extract_entry(std::ifstream& archive, const ZipEntry& entry, const fs::path
         uint64_t remaining = entry.compressed_size;
         while (remaining > 0) {
             size_t chunk = static_cast<size_t>(std::min<uint64_t>(remaining, buffer_size));
+            if (static_cast<uint64_t>(chunk) > limit - written) {
+                ok = fail("The ZIP entry " + quote(entry.name) + " unpacks to more than it says it does.");
+                break;
+            }
             archive.read(reinterpret_cast<char*>(input.data()), static_cast<std::streamsize>(chunk));
             if (archive.gcount() != static_cast<std::streamsize>(chunk)) {
                 ok = fail("The ZIP entry " + quote(entry.name) + " is truncated.");
@@ -498,6 +526,10 @@ bool extract_entry(std::ifstream& archive, const ZipEntry& entry, const fs::path
             }
 
             size_t produced = output_buffer.size() - stream.avail_out;
+            if (static_cast<uint64_t>(produced) > limit - written) {
+                ok = fail("The ZIP entry " + quote(entry.name) + " unpacks to more than it says it does.");
+                break;
+            }
             if (produced > 0 && !write_streamed(output, output_buffer.data(), produced, crc, written)) {
                 ok = fail("Cannot write " + destination.string() + ". The device may be out of storage.");
                 break;
@@ -2181,6 +2213,21 @@ int launcher_backup_saves(const char* install_dir, int32_t game, char* out_path,
     return LAUNCHER_OK;
 }
 
+// The slots the game writes, SLOT01 to SLOT10. A backup naming another folder
+// holds saves the engine cannot read, so it is not restored.
+bool is_save_slot(const std::string& name)
+{
+    const std::string upper = upper_ascii(name);
+    if (upper.size() != 6 || upper.compare(0, 4, "SLOT") != 0) {
+        return false;
+    }
+    if (upper[4] < '0' || upper[4] > '9' || upper[5] < '0' || upper[5] > '9') {
+        return false;
+    }
+    const int number = (upper[4] - '0') * 10 + (upper[5] - '0');
+    return number >= 1 && number <= 10;
+}
+
 int launcher_import_saves(const char* zip_path, const char* install_dir)
 {
     clear_messages();
@@ -2258,6 +2305,8 @@ int launcher_import_saves(const char* zip_path, const char* install_dir)
     g_progress_total.store(std::max<uint64_t>(total_bytes, 1));
     set_status("Restoring saves...");
 
+    size_t restored = 0;
+
     for (const SaveFile& file : files) {
         const size_t slash = file.relative.find('/');
         if (slash == std::string::npos) {
@@ -2269,14 +2318,29 @@ int launcher_import_saves(const char* zip_path, const char* install_dir)
             continue;
         }
 
+        const size_t slot_end = name.find('/');
+        if (!is_save_slot(slot_end == std::string::npos ? name : name.substr(0, slot_end))) {
+            continue;
+        }
+
         if (!extract_entry(archive, *file.entry, staging / fs::path(name))) {
             archive.close();
             fs::remove_all(staging, ec);
             return LAUNCHER_ERROR;
         }
+
+        restored++;
     }
 
     archive.close();
+
+    // Nothing was restored, so the archive holds no save the game can read: the
+    // saves it would have replaced are left exactly as they were.
+    if (restored == 0) {
+        fs::remove_all(staging, ec);
+        fail("This archive has no saves the game can read.");
+        return LAUNCHER_ERROR;
+    }
 
     // The import replaces rather than merges: a slot left behind by newer saves
     // would look like part of the backup. The launcher warns first, and the saves

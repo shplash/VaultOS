@@ -357,6 +357,25 @@ std::string iso_name(const unsigned char* data, size_t length)
     return name;
 }
 
+// A name is one path part, never a path. A separator, a dot part or a control
+// character would let a disc image name a file outside the folder it is
+// installed into, so such a name is not one the launcher follows.
+bool safe_component(const std::string& name)
+{
+    if (name.empty() || name == "." || name == "..") {
+        return false;
+    }
+
+    for (char character : name) {
+        const unsigned char value = static_cast<unsigned char>(character);
+        if (value < 0x20 || value == 0x7F || character == '/' || character == '\\') {
+            return false;
+        }
+    }
+
+    return true;
+}
+
 bool parse_record(const unsigned char* data, size_t length, bool joliet, Record& record)
 {
     if (length < 34) {
@@ -388,7 +407,7 @@ bool parse_record(const unsigned char* data, size_t length, bool joliet, Record&
     if (version != std::string::npos) {
         record.name.erase(version);
     }
-    return !record.name.empty();
+    return safe_component(record.name);
 }
 
 struct Pending {
