@@ -1510,6 +1510,15 @@ final class GameControlsOverlay: UIView {
             || currentScreen == .options
             || currentScreen == .calledShot
 
+        // The map has no way out of its own, so BACK is its TOWN/WORLD button
+        // instead: a magnifier that opens the town view.
+        let mapView = currentScreen == .worldmap
+        if backButton.glyphName != (mapView ? "magnifyingglass" : "chevron.backward") {
+            backButton.set(symbol: mapView ? "magnifyingglass" : "chevron.backward",
+                           title: mapView ? "VIEW" : "BACK",
+                           accessibilityLabel: mapView ? "Town map" : "Back")
+        }
+
         if currentScreen.isMenu {
             layoutMenuControls()
         }
@@ -2078,7 +2087,13 @@ final class GameControlsOverlay: UIView {
     }
 
     @objc private func goBack() {
-        fallout_ios_back()
+        if currentScreen == .worldmap {
+            // The map's own TOWN/WORLD button is the way between its views,
+            // and BACK has nothing of its own to do here.
+            fallout_ios_map_view()
+        } else {
+            fallout_ios_back()
+        }
         refreshControls()
         impactFeedback()
     }

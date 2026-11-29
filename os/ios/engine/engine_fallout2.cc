@@ -20,6 +20,7 @@
 #include "game_mouse.h"
 #include "game_sound.h"
 #include "interface.h"
+#include "input.h"
 #include "item.h"
 #include "loadsave.h"
 
@@ -204,6 +205,11 @@ void fire_mode_next()
 void center_cursor()
 {
     fallout::_mouse_set_position(fallout::screenGetWidth() / 2, fallout::screenGetHeight() / 2);
+}
+
+void map_view_toggle()
+{
+    fallout::enqueueInputEvent(512);
 }
 
 int in_game()
@@ -919,6 +925,7 @@ const FalloutEngineAPI g_api = {
     fire_mode,
     fire_mode_next,
     center_cursor,
+    map_view_toggle,
     in_game,
     movie_state,
     screen,

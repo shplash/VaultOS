@@ -159,6 +159,7 @@ void KillWorldWin();
 int worldmap_script_jump(int city, int a2);
 int xlate_mapidx_to_town(int map_idx);
 int PlayCityMapMusic();
+void ios_worldmap_toggle();
 
 } // namespace fallout
 

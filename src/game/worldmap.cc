@@ -3771,4 +3771,11 @@ static void BlackOut()
     memset(world_buf, colorTable[0], WM_WINDOW_WIDTH * WM_WINDOW_HEIGHT);
 }
 
+// The map's own TOWN/WORLD button posts this code, and both of its views read
+// it: the town map goes back to the world and the world map opens the town map.
+void ios_worldmap_toggle()
+{
+    GNW_add_input_buffer(512);
+}
+
 } // namespace fallout

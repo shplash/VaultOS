@@ -21,7 +21,7 @@
 extern "C" {
 #endif
 
-#define FALLOUT_ENGINE_ABI_VERSION 15
+#define FALLOUT_ENGINE_ABI_VERSION 16
 
 // Callbacks the engine may use to talk back to the launcher application.
 // They are implemented by the application and passed to the engine before run()
@@ -90,6 +90,10 @@ typedef struct FalloutEngineAPI {
 
     // Puts the pointer in the middle of the game screen.
     void (*center_cursor)(void);
+
+    // Takes the map's own TOWN/WORLD button: the town map and the world map
+    // look at each other through it.
+    void (*map_view_toggle)(void);
 
     int (*in_game)(void);
 

@@ -402,6 +402,13 @@ extern "C" void fallout_ios_center_cursor(void)
     }
 }
 
+extern "C" void fallout_ios_map_view(void)
+{
+    if (g_engine != NULL && g_engine->map_view_toggle != NULL) {
+        g_engine->map_view_toggle();
+    }
+}
+
 extern "C" int fallout_ios_in_game(void)
 {
     return g_engine != NULL && g_engine->in_game != NULL

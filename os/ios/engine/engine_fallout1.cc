@@ -29,6 +29,7 @@
 #include "game/map.h"
 #include "game/object.h"
 #include "game/object_types.h"
+#include "game/worldmap.h"
 #include "int/movie.h"
 #include "launcher/launcher.h"
 #include "plib/gnw/debug.h"
@@ -543,6 +544,11 @@ void center_cursor()
     fallout::mouse_set_position(fallout::screenGetWidth() / 2, fallout::screenGetHeight() / 2);
 }
 
+void map_view_toggle()
+{
+    fallout::ios_worldmap_toggle();
+}
+
 int in_game()
 {
     if (fallout::moviePlaying()) {
@@ -740,6 +746,7 @@ const FalloutEngineAPI g_api = {
     fire_mode,
     fire_mode_next,
     center_cursor,
+    map_view_toggle,
     in_game,
     movie_state,
     screen,

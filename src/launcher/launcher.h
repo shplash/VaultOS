@@ -175,9 +175,11 @@ int fallout_ios_action_available(int action);
 void fallout_ios_press_action(int action);
 int fallout_ios_fire_mode(void);
 // Steps the attack mode on, past the reload mode the reload button covers, and
-// puts the pointer in the middle of the game screen.
+// puts the pointer in the middle of the game screen. The map's own TOWN/WORLD
+// button is taken too, for the button that replaces BACK on the map.
 void fallout_ios_fire_mode_next(void);
 void fallout_ios_center_cursor(void);
+void fallout_ios_map_view(void);
 int fallout_ios_in_game(void);
 int fallout_ios_movie_state(void);
 int fallout_ios_screen(void);
