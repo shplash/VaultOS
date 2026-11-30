@@ -486,12 +486,6 @@ static bool gmouse_glow_wants(Object* object)
         return false;
     }
 
-    // Only what the player has come near. A room nobody has entered has no seen
-    // tiles, so its objects are not the player's to be pointed at.
-    if ((object->flags & OBJECT_SEEN) == 0) {
-        return false;
-    }
-
     // An outline the game already set is left alone: the combat outline says a
     // critter is in the fight, and nothing here overrides it.
     if ((object->outline & OUTLINE_TYPE_MASK) != 0) {
