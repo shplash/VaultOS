@@ -1204,10 +1204,11 @@ bool read_source_file(Source& source, const SourceFile& file, const fs::path& de
 // ---------------------------------------------------------------------------
 // Installation transaction
 //
-// The installation folder is never renamed. A marked journal folder beside it
-// holds the new files and the old top-level entries while they are swapped in,
-// so a Fallout 1 installation at the root of Documents cannot move or delete
-// the Fallout 2 folder, VaultOS data or any other file that shares it.
+// The installation folder is never renamed. A marked journal folder holds the
+// new files and the old top-level entries while they are swapped in, so a
+// Fallout 1 installation at the root of Documents cannot move or delete the
+// Fallout 2 folder, VaultOS data or any other file that shares it. It is made
+// beside the installation where that can be written, and inside it otherwise.
 //
 // States: `staging` while files are written, `commit` once the journal lists
 // what will be replaced, `restoring` while an old installation is put back,
@@ -1231,6 +1232,7 @@ struct InstallTransaction {
 
 const char* const kTransactionMarker = "VaultOS install transaction";
 const char* const kTransactionSuffix = ".vaultos-install";
+const char* const kTransactionFolder = ".vaultos-install";
 
 fs::path normalize_install_root(const fs::path& root)
 {
@@ -1740,7 +1742,27 @@ bool begin_transaction(const fs::path& root, InstallTransaction& txn)
     }
 
     ec.clear();
-    if (!fs::create_directory(txn.dir, ec)) {
+    bool created = fs::create_directory(txn.dir, ec);
+    if (!created && ec) {
+        txn.dir = txn.root / kTransactionFolder;
+        txn.staging = txn.dir / "staging";
+        txn.previous = txn.dir / "previous";
+
+        ec.clear();
+        const bool inner = fs::exists(txn.dir, ec);
+        if (ec) {
+            return fail("Cannot inspect " + txn.dir.string() + ": " + ec.message());
+        }
+
+        if (inner && !recover_transaction(txn)) {
+            return false;
+        }
+
+        ec.clear();
+        created = fs::create_directory(txn.dir, ec);
+    }
+
+    if (!created) {
         return fail("Cannot create " + txn.dir.string() + ": "
             + (ec ? ec.message() : std::string("the folder already exists")) + ".");
     }
@@ -1780,11 +1802,16 @@ bool prepare_entries(InstallTransaction& txn, int32_t game)
 
     // Names the launcher never replaces: the other game, the app's own folder
     // and the player's backups stay where they are, so a Fallout 1 install does
-    // not move or copy a Fallout 2 installation that shares Documents.
-    auto reserved = [](const std::string& name) {
+    // not move or copy a Fallout 2 installation that shares Documents. A journal
+    // inside the installation is never one of its entries.
+    const std::string journal = txn.dir.parent_path() == txn.root
+        ? lower_ascii(txn.dir.filename().string())
+        : std::string();
+    auto reserved = [journal](const std::string& name) {
         const std::string lower = lower_ascii(name);
         return lower == "vaultos" || lower == "backups" || lower == "savegame"
-            || lower == "fallout1" || lower == "fallout2";
+            || lower == "fallout1" || lower == "fallout2"
+            || (!journal.empty() && lower == journal);
     };
 
     // What the installation already spells, by lower case name: a CD-era `Data`
@@ -2031,12 +2058,25 @@ bool recover_install(const fs::path& root)
     txn.previous = txn.dir / "previous";
 
     std::error_code ec;
-    const bool exists = fs::exists(txn.dir, ec);
+    bool exists = fs::exists(txn.dir, ec);
     if (ec) {
         return fail("Cannot inspect " + txn.dir.string() + ": " + ec.message());
     }
+
     if (!exists) {
-        return true;
+        txn.dir = normalized / kTransactionFolder;
+        txn.staging = txn.dir / "staging";
+        txn.previous = txn.dir / "previous";
+
+        ec.clear();
+        exists = fs::exists(txn.dir, ec);
+        if (ec) {
+            return fail("Cannot inspect " + txn.dir.string() + ": " + ec.message());
+        }
+
+        if (!exists) {
+            return true;
+        }
     }
 
     return recover_transaction(txn);
@@ -2116,9 +2156,9 @@ int install_source(Source& source, const fs::path& destination, const LauncherOp
     g_progress_done.store(0);
     g_progress_total.store(std::max<uint64_t>(total_bytes, 1));
 
-    // The new files are written into a journal folder beside the installation
-    // and swapped in when they are complete, so a failed or interrupted import
-    // leaves the installation the player has exactly as it was.
+    // The new files are written into a journal folder of its own and swapped in
+    // when they are complete, so a failed or interrupted import leaves the
+    // installation the player has exactly as it was.
     InstallTransaction txn;
     if (!begin_transaction(destination, txn)) {
         return LAUNCHER_ERROR;

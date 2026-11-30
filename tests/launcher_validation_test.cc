@@ -1667,6 +1667,22 @@ int main()
         CHECK(!fs::exists(journal));
     }
 
+    // A journal kept inside the installation is found too, for a container that
+    // cannot be written beside it.
+    {
+        const fs::path install = root / "Fallout with an inner journal";
+        write_file(install / "master.dat", "new-master");
+
+        const fs::path journal = install / ".vaultos-install";
+        write_file(journal / "marker", "VaultOS install transaction\n");
+        write_file(journal / "state", "committed\n");
+        write_file(journal / "entries", "entries 1\n1 \"master.dat\" \"\" \"\"\n");
+
+        CHECK(launcher_recover_install(install.string().c_str()) == LAUNCHER_OK);
+        CHECK(file_contains(install / "master.dat", "new-master"));
+        CHECK(!fs::exists(journal));
+    }
+
     // A journal left in the middle of a rollback is resumable: the next
     // recovery finishes it from the copy the journal still holds.
     {
