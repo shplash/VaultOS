@@ -940,6 +940,16 @@ struct LauncherView: View {
         let titleKerning: CGFloat = 1.6
 
         return Button {
+            // The button starts the game from Home only: on a settings page it
+            // takes the player there first, so a stray tap beside a setting
+            // cannot launch the game.
+            guard page == .home else {
+                withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) {
+                    page = .home
+                }
+                return
+            }
+
             // An empty slot starts the game rather than loading a save that is
             // not there.
             if !picksEmptySlot, let save = activeSave {
@@ -2482,13 +2492,19 @@ struct LauncherView: View {
         GeometryReader { area in
             // Short landscape screens take the same layout with its gaps shrunk.
             let compact = min(1, max(0.62, area.size.height / 430))
+            // The plate is built at its full size and scaled down as one, so a
+            // phone keeps every gap, type size and button where it was.
+            let shrink = min(0.9, max(0.6, area.size.height / 470))
             let inset: CGFloat = 24 // inner padding
             let gap: CGFloat = 16 * compact // subtitle divider and row padding
             let headerGap: CGFloat = 6 * compact
 
             ZStack {
+                // The backdrop swallows every tap, so nothing on the page
+                // behind the plate can be pressed while it is up.
                 Color.black.opacity(0.62)
                     .ignoresSafeArea()
+                    .contentShape(Rectangle())
                     .onTapGesture {}
 
                 VStack(alignment: .leading, spacing: 0) {
@@ -2559,10 +2575,12 @@ struct LauncherView: View {
                 .padding(inset)
                 .frame(width: 560)
                 .warningPlate()
+                // Scaled as a whole, so the plate fits a short screen whole
+                // rather than being clipped, and every placement inside holds.
+                .scaleEffect(shrink * (difficultyShown ? 1 : 0.96))
                 .opacity(difficultyShown ? 1 : 0)
-                .scaleEffect(difficultyShown ? 1 : 0.96)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .frame(maxWidth: .infinity, maxHeight: .infinity) // centred on screen
             .padding(.bottom, screenInsets.bottom)
         }
         .accessibilityElement(children: .contain)
@@ -3070,51 +3088,64 @@ private struct WarningPlate<Actions: View>: View {
     }
 
     var body: some View {
-        ZStack {
-            Color.black.opacity(0.62)
-                .ignoresSafeArea()
-                .onTapGesture {}
+        GeometryReader { area in
+            // A plate taller than a short landscape screen is scaled down as a
+            // whole, so it is never clipped at the top.
+            let fit = min(1, max(0.62, area.size.height / 430))
 
-            VStack(alignment: .leading, spacing: 14) {
-                Text(L.t(title).uppercased())
-                    .font(Vault.display(20))
-                    .kerning(0.8)
-                    .foregroundColor(Theme.text)
+            ZStack {
+                // The backdrop swallows every tap, so nothing behind the plate
+                // can be pressed while it is up.
+                Color.black.opacity(0.62)
+                    .ignoresSafeArea()
+                    .contentShape(Rectangle())
+                    .onTapGesture {}
 
-                Text(L.t(message))
-                    .font(Vault.body(12))
-                    .foregroundColor(messageColour ?? (destructive ? Vault.destructive : Theme.dim))
-                    .fixedSize(horizontal: false, vertical: true)
+                VStack(alignment: .leading, spacing: 14) {
+                    Text(L.t(title).uppercased())
+                        .font(Vault.display(20))
+                        .kerning(0.8)
+                        .foregroundColor(Theme.text)
 
-                if let note = note {
-                    Text(L.t(note))
+                    Text(L.t(message))
                         .font(Vault.body(12))
-                        .foregroundColor(Theme.dim)
+                        .foregroundColor(messageColour ?? (destructive ? Vault.destructive : Theme.dim))
                         .fixedSize(horizontal: false, vertical: true)
-                }
 
-                if let notes = notes, !notes.isEmpty {
-                    ScrollView(.vertical, showsIndicators: true) {
-                        Text(notes)
+                    if let note = note {
+                        Text(L.t(note))
                             .font(Vault.body(12))
                             .foregroundColor(Theme.dim)
-                            .frame(maxWidth: .infinity, alignment: .leading)
                             .fixedSize(horizontal: false, vertical: true)
                     }
-                    .frame(maxHeight: 200)
-                }
 
-                HStack(spacing: 10) {
-                    Spacer(minLength: 0)
-                    actions
+                    if let notes = notes, !notes.isEmpty {
+                        ScrollView(.vertical, showsIndicators: true) {
+                            Text(notes)
+                                .font(Vault.body(12))
+                                .foregroundColor(Theme.dim)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .frame(maxHeight: 200)
+                    }
+
+                    HStack(spacing: 10) {
+                        Spacer(minLength: 0)
+                        actions
+                    }
                 }
+                .padding(22)
+                .frame(maxWidth: 440)
+                .warningPlate()
+                .scaleEffect(fit)
+                .padding(24)
+                // Centred both ways in the whole screen, whatever the parent
+                // view's alignment is.
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+                .accessibilityElement(children: .contain)
+                .accessibilityAddTraits(.isModal)
             }
-            .padding(22)
-            .frame(maxWidth: 440)
-            .warningPlate()
-            .padding(24)
-            .accessibilityElement(children: .contain)
-            .accessibilityAddTraits(.isModal)
         }
     }
 }

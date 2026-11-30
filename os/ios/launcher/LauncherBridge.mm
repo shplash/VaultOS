@@ -25,7 +25,11 @@
 
 // Set by the Swift launcher when Play is tapped. `SDL_main` checks it after the
 // launcher closes, so keeping it false lets the app return without booting.
-static bool g_should_launch_game = true;
+static bool g_should_launch_game = false;
+
+// Set only by fallout_launcher_finish: the one way the launcher hands control
+// back to the engine, with or without a game to start.
+static bool g_launcher_finished = false;
 
 // The engine selected for this run. Null until Play is tapped.
 static const FalloutEngineAPI* g_engine = NULL;
@@ -48,12 +52,24 @@ extern "C" const char* fallout_ios_crash_path(void)
 
 extern "C" void fallout_ios_run_launcher_loop(void)
 {
-    CFRunLoopRun();
+    // A launcher session starts undecided: a Play from an earlier session must
+    // never leave the engine booting behind a launcher that is still on screen.
+    g_launcher_finished = false;
+    g_should_launch_game = false;
+
+    // CFRunLoopRun returns for reasons of its own - a nested UIKit loop can
+    // leave a stop behind - and the engine takes that as the handover and boots
+    // behind the visible launcher. Only the launcher itself ends this wait, so
+    // a touch in a settings sheet can never start the game.
+    while (!g_launcher_finished) {
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.1, true);
+    }
 }
 
 extern "C" void fallout_launcher_finish(int launch_game)
 {
     g_should_launch_game = launch_game != 0;
+    g_launcher_finished = true;
     CFRunLoopStop(CFRunLoopGetMain());
 }
 
