@@ -812,7 +812,7 @@ struct LauncherView: View {
             // Same tenths of an hour as the play clock, with AGO at the end.
             let hours = Int(elapsed / 3600)
             let tenths = Int(elapsed) * 10 / 3600 % 10
-            return L.t("{n} HR AGO")
+            return L.t("{n} HRS AGO")
                 .replacingOccurrences(of: "{n}", with: String(format: "%d.%d", hours, tenths))
         }
 

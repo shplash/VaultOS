@@ -8,6 +8,7 @@
 #include "game/actions.h"
 #include "game/automap.h"
 #include "game/combat.h"
+#include "game/combatai.h"
 #include "game/critter.h"
 #include "game/elevator.h"
 #include "game/endgame.h"
@@ -744,6 +745,23 @@ int script_q_process(Object* obj, void* data)
     return 0;
 }
 
+// A queued attack can name an object from the map just left. Comparing pointers
+// is safe even for a removed object; reading its fields is not.
+static bool script_combat_actor_present(Object* object)
+{
+    if (object == NULL) {
+        return false;
+    }
+
+    for (Object* current = obj_find_first(); current != NULL; current = obj_find_next()) {
+        if (current == object) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
 // 0x492220
 int scripts_clear_state()
 {
@@ -773,7 +791,21 @@ int scripts_check_state()
         scriptState.requests &= ~SCRIPT_REQUEST_COMBAT;
         memcpy(&scriptState.combatState2, &scriptState.combatState1, sizeof(scriptState.combatState2));
 
-        if ((scriptState.requests & SCRIPT_REQUEST_NO_INITIAL_COMBAT_STATE) != 0) {
+        // A random encounter leaves its scripts and critters behind when the
+        // player moves on. Their queued attack can be applied in the new map,
+        // where the attacker is far away or no longer on the map at all. Only
+        // start a fight the attacker can actually take part in.
+        if ((scriptState.requests & SCRIPT_REQUEST_NO_INITIAL_COMBAT_STATE) == 0
+            && (!script_combat_actor_present(scriptState.combatState2.attacker)
+                || !script_combat_actor_present(scriptState.combatState2.defender)
+                || scriptState.combatState2.attacker->elevation != map_elevation
+                || scriptState.combatState2.defender->elevation != map_elevation
+                || !is_within_perception(scriptState.combatState2.attacker,
+                                         scriptState.combatState2.defender))) {
+            debug_printf("[scripts] dropped a combat request from an attacker who cannot see the target\n");
+            memset(&scriptState.combatState2, 0, sizeof(scriptState.combatState2));
+            scriptState.requests &= ~SCRIPT_REQUEST_NO_INITIAL_COMBAT_STATE;
+        } else if ((scriptState.requests & SCRIPT_REQUEST_NO_INITIAL_COMBAT_STATE) != 0) {
             scriptState.requests &= ~SCRIPT_REQUEST_NO_INITIAL_COMBAT_STATE;
             combat(NULL);
         } else {

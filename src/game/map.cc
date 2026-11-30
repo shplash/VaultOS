@@ -945,6 +945,10 @@ int map_load_file(DB_FILE* stream)
         if (map_data.version != 19) break;
 
         obj_remove_all();
+        // A queued script action names critters from the map just left. Combat
+        // requests in particular would start a fight with those far-away
+        // critters in the new map, so drop all pending actions with the map.
+        scripts_clear_state();
 
         if (map_data.globalVariablesCount < 0) {
             map_data.globalVariablesCount = 0;
