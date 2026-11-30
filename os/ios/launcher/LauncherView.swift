@@ -2548,7 +2548,7 @@ struct LauncherView: View {
                                   selection: $pendingGameDifficulty)
 
                     difficultyRow(title: "Combat",
-                                  detail: "How hard enemies fight",
+                                  detail: "Affects enemies damage and targeting",
                                   choices: ["Wimpy", "Normal", "Rough"],
                                   section: L.t("Combat difficulty"),
                                   spacing: gap,
