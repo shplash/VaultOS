@@ -148,7 +148,7 @@ int64_t launcher_language_pack_largest(void);
 // Zips the installation's SAVEGAME folder into a new archive in the game's
 // Backups folder and writes its full path into `out_path`, NUL terminated.
 // `game` is one of LAUNCHER_GAME_* and names the backup
-// (d(day)-m(month)-(time)-fo(1/2)-bkup-(year)-#(number).zip). A backup that
+// (day-month-(time)-fo(1/2)-bkup-(year)-#(number).zip). A backup that
 // is already there is never replaced: a new one takes the next number. Returns
 // LAUNCHER_ERROR when there is nothing to back up or the file cannot be
 // written.

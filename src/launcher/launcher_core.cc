@@ -2878,8 +2878,8 @@ static void write_u32(std::string& out, uint32_t value)
     out.push_back(static_cast<char>((value >> 24) & 0xff));
 }
 
-// d(day)-m(month)-(time)-fo(1/2)-bkup-(year)-#(number): the newest backup
-// sorts by name, and no two backups ever share one.
+// day-month-(time)-fo(1/2)-bkup-(year)-#(number): the newest backup sorts by
+// name, and no two backups ever share one.
 static std::string backup_name(int game, int number)
 {
     const std::time_t now = std::time(nullptr);
@@ -2891,7 +2891,7 @@ static std::string backup_name(int game, int number)
 #endif
 
     char name[64];
-    if (std::snprintf(name, sizeof(name), "d%02d-m%02d-%02d%02d-%s-bkup-%04d-#%d",
+    if (std::snprintf(name, sizeof(name), "%02d-%02d-%02d%02d-%s-bkup-%04d-#%d",
             parts.tm_mday,
             parts.tm_mon + 1,
             parts.tm_hour,

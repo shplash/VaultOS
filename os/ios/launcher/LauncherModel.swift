@@ -578,10 +578,6 @@ final class LauncherModel: ObservableObject {
     // MARK: - Installation
 
     func refreshInstall() {
-        var info = LauncherInstallInfo()
-        launcher_scan(installDirectory.path, Int32(selectedGame == .fallout2 ? LAUNCHER_GAME_FALLOUT2 : LAUNCHER_GAME_FALLOUT1), &info)
-        install = info
-
         var ready: Set<FalloutGame> = []
         var snapshots: [FalloutGame: LauncherInstallInfo] = [:]
         for game in FalloutGame.allCases {
@@ -596,6 +592,7 @@ final class LauncherModel: ObservableObject {
         }
         installInfos = snapshots
         installedGames = ready
+        install = snapshots[selectedGame] ?? LauncherInstallInfo()
     }
 
     var installRows: [(String, Bool)] {

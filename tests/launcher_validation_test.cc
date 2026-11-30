@@ -1116,6 +1116,8 @@ int main()
         CHECK(backup[0] != '\0');
         CHECK(fs::path(backup).filename().string().find("-fo1-bkup-") != std::string::npos);
         CHECK(fs::path(backup).filename().string().find("-#1.zip") != std::string::npos);
+        CHECK(fs::path(backup).filename().string().size() > 1);
+        CHECK(fs::path(backup).filename().string()[0] >= '0' && fs::path(backup).filename().string()[0] <= '9');
         CHECK(fs::path(backup).parent_path().filename().string() == "Backups");
         CHECK(fs::exists(fs::path(backup)));
 
