@@ -1520,6 +1520,17 @@ bool merge_missing(const fs::path& source, const fs::path& target)
         if (ec) {
             return fail("Cannot create " + target.string() + ": " + ec.message());
         }
+    } else {
+        ec.clear();
+        const fs::file_status target_status = fs::symlink_status(target, ec);
+        if (ec) {
+            return fail("Cannot inspect " + target.string() + ": " + ec.message());
+        }
+        // The new installation carries a file where the old one had a folder:
+        // its file wins, and there is nothing to merge into.
+        if (fs::is_symlink(target_status) || !fs::is_directory(target_status)) {
+            return true;
+        }
     }
 
     fs::directory_iterator child(source, ec);

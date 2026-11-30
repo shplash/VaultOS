@@ -1533,6 +1533,28 @@ int main()
         CHECK(!fs::exists(fs::path(documents.string() + ".vaultos-install")));
     }
 
+    // A folder the old installation had, and the new one ships as a file, is
+    // replaced by the file rather than failing the install.
+    {
+        const fs::path install = root / "Fallout folder to file";
+        write_file(install / "readme.txt" / "inside.txt", "old-folder");
+        write_file(install / "master.dat", "old-master");
+        write_file(install / "critter.dat", "old-critter");
+
+        const fs::path archive = root / "Fallout folder to file.zip";
+        write_zip(archive, {
+            { "master.dat", "new-master" },
+            { "critter.dat", "new-critter" },
+            { "data/art/tiles.trx", "new-tiles" },
+            { "readme.txt", "new-readme" },
+        });
+
+        LauncherOptions options = options_for(LAUNCHER_GAME_FALLOUT1);
+        CHECK(launcher_install_zip(archive.string().c_str(), install.string().c_str(), &options)
+            == LAUNCHER_OK);
+        CHECK(file_contains(install / "readme.txt", "new-readme"));
+    }
+
     // A file whose name differs from the new installation's only in case is
     // replaced by the new one rather than restored over it.
     {
