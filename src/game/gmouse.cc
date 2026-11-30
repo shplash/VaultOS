@@ -486,9 +486,12 @@ static bool gmouse_glow_wants(Object* object)
         return false;
     }
 
-    // An outline the game already set is left alone: the combat outline says a
-    // critter is in the fight, and nothing here overrides it.
-    if ((object->outline & OUTLINE_TYPE_MASK) != 0) {
+    // An outline the game set is left alone: a combat outline says the critter
+    // is in the fight. The glow's own white outline is not a game outline, so
+    // it is allowed - rejecting it made the glow add and remove the same outline
+    // every refresh, which looked like a flicker.
+    const int existingOutline = object->outline & OUTLINE_TYPE_MASK;
+    if (existingOutline != 0 && existingOutline != OUTLINE_TYPE_ITEM) {
         return false;
     }
 
@@ -597,32 +600,31 @@ static void gmouse_glow_items()
 
     for (int index = 0; index < wantedCount; index++) {
         Object* object = wanted[index];
-        if ((object->outline & OUTLINE_TYPE_MASK) != 0) {
-            continue;
+        // Refresh the candidates that carry the glow's outline: it is not a
+        // game outline, so it is deliberately allowed through the whitelist.
+        if ((object->outline & OUTLINE_TYPE_MASK) == 0) {
+            Rect rect;
+            if (obj_outline_object(object, OUTLINE_TYPE_ITEM, &rect) == 0) {
+                tile_refresh_rect(&rect, object->elevation);
+                continue;
+            }
         }
 
-        Rect rect;
-        if (obj_outline_object(object, OUTLINE_TYPE_ITEM, &rect) == 0) {
-            tile_refresh_rect(&rect, object->elevation);
-            continue;
-        }
-
-        // The outline call refuses a corpse, because the game flags a body as
-        // never highlighted. A dead critter with nothing hiding it and no
-        // outline of its own is the only refusal the glow overrules: every other
-        // refusal stands, so a hidden object or one the game is already
-        // outlining keeps the state the game gave it.
+        // A corpse the game overrides for its own reasons is left alone, but a
+        // static body merely inherits OBJECT_NO_HIGHLIGHT from its prototype and
+        // would otherwise never glow. Only that default is overruled, and only
+        // for a visible dead critter that has no outline of its own.
         if (FID_TYPE(object->fid) != OBJ_TYPE_CRITTER
             || (object->data.critter.combat.results & DAM_DEAD) == 0
-            || (object->flags & OBJECT_HIDDEN) != 0
-            || (object->flags & OBJECT_NO_HIGHLIGHT) == 0) {
+            || (object->flags & OBJECT_HIDDEN) != 0) {
             continue;
         }
 
         object->outline = OUTLINE_TYPE_ITEM;
 
-        obj_bound(object, &rect);
-        tile_refresh_rect(&rect, object->elevation);
+        Rect corpseRect;
+        obj_bound(object, &corpseRect);
+        tile_refresh_rect(&corpseRect, object->elevation);
     }
 
     for (int typeIndex = 0; typeIndex < 3; typeIndex++) {

@@ -34,6 +34,8 @@ struct LauncherView: View {
     @State private var showNewGameWarning = false
     @State private var newGameCountdown = 0
     @State private var showDifficultyPicker = false
+    @State private var difficultyShown = false
+    @State private var difficultyClosing = false
     @State private var pendingGameDifficulty: Int?
     @State private var pendingCombatDifficulty: Int?
     /// How many dots follow INSTALLING while an import is going.
@@ -110,6 +112,12 @@ struct LauncherView: View {
                 }
                 if showDifficultyPicker {
                     difficultyPicker
+                        // 200 ms in, 150 ms out.
+                        .onAppear {
+                            difficultyShown = false
+                            difficultyClosing = false
+                            withAnimation(.easeOut(duration: 0.2)) { difficultyShown = true }
+                        }
                 }
                 if showResetAllWarning {
                     resetAllWarning
@@ -801,7 +809,11 @@ struct LauncherView: View {
             return LauncherView.saveAgeCount("{n} MIN AGO", count: Int(elapsed / 60))
         }
         if elapsed < 86400 {
-            return LauncherView.saveAgeCount("{n} HR AGO", count: Int(elapsed / 3600))
+            // Same tenths of an hour as the play clock, with AGO at the end.
+            let hours = Int(elapsed / 3600)
+            let tenths = Int(elapsed) * 10 / 3600 % 10
+            return L.t("{n} HR AGO")
+                .replacingOccurrences(of: "{n}", with: String(format: "%d.%d", hours, tenths))
         }
 
         // Days, not hours: the day it was written is counted, so a save 25
@@ -1930,7 +1942,7 @@ struct LauncherView: View {
             switch self {
             case .touch:
                 return [
-                    ("Cursor", "One finger moves it, a tap clicks. Two-finger tap or ACTION switches between move, action and target."),
+                    ("Cursor", L.t("Cursor") + ": " + L.t("One finger moves it, tap to click. Two-finger tap or ACTION switches mode. Tap and hold to pick something up; drag that finger to scroll a list.")),
                     ("Inventory", L.t("Hold and drag an item to equip or move it.") + " " + L.t("Tap an item while INSPECT is toggled on to see its characteristics.") + " " + L.t("Hold an item with INSPECT on to open its extra actions: use, look, unload and drop.")),
                     ("Dialogue", "In Fallout 2, BARTER on the right trades with whoever you are talking to."),
                     ("Combat", "The START COMBAT button changes to SKIP TURN when combat starts."),
@@ -2033,11 +2045,31 @@ struct LauncherView: View {
                       detail: "Lifts muted colours without washing out the strong ones",
                       isOn: $model.shaderVibrant)
 
-            row("Glow", detail: "White outline on nearby items, bodies and usable things. Higher reaches further; OFF hides it.", divider: false) {
+            row("Outline distance", detail: "Change the distance white outlines on nearby items, bodies and usable things is shown.", divider: false) {
+                // Same stepper as AUTO SAVE: - value TILES +, 48pt text box.
                 HStack(spacing: 8) {
-                    ForEach(0..<7, id: \.self) { value in
-                        glowPill(value)
+                    Button {
+                        model.glowDistance = max(0, model.glowDistance - 1)
+                    } label: {
+                        Image(systemName: "minus")
                     }
+                    .buttonStyle(SmallButtonStyle(accent: accent, square: true))
+                    .disabled(model.glowDistance == 0)
+
+                    Text(verbatim: model.glowDistance == 0
+                            ? L.t("OFF")
+                            : "\(model.glowDistance) " + L.t("TILES"))
+                        .font(Vault.label(10))
+                        .foregroundColor(model.glowDistance == 0 ? Theme.faint : accent)
+                        .frame(width: 48)
+
+                    Button {
+                        model.glowDistance = min(6, model.glowDistance + 1)
+                    } label: {
+                        Image(systemName: "plus")
+                    }
+                    .buttonStyle(SmallButtonStyle(accent: accent, square: true))
+                    .disabled(model.glowDistance == 6)
                 }
             }
         }
@@ -2056,19 +2088,6 @@ struct LauncherView: View {
         }
         .buttonStyle(ChipStyle(accent: accent, look: selected ? .selected : .unselected))
         .accessibilityLabel("\(rate) " + L.t("frames per second"))
-    }
-
-    private func glowPill(_ value: Int) -> some View {
-        let selected = model.glowDistance == value
-
-        return Button {
-            model.glowDistance = value
-        } label: {
-            Text(value == 0 ? L.t("OFF") : "\(value)")
-                .kerning(0.8)
-        }
-        .buttonStyle(ChipStyle(accent: accent, look: selected ? .selected : .unselected))
-        .accessibilityLabel(value == 0 ? L.t("OFF") : "\(value)")
     }
 
     private func scalingPill(_ index: Int) -> some View {
@@ -2460,114 +2479,163 @@ struct LauncherView: View {
     }
 
     private var difficultyPicker: some View {
-        let ready = pendingGameDifficulty != nil && pendingCombatDifficulty != nil
+        GeometryReader { area in
+            // Short landscape screens take the same layout with its gaps shrunk.
+            let compact = min(1, max(0.62, area.size.height / 430))
+            let inset: CGFloat = 24 // inner padding
+            let gap: CGFloat = 16 * compact // subtitle divider and row padding
+            let headerGap: CGFloat = 6 * compact
 
-        return ZStack {
-            Color.black.opacity(0.62)
-                .ignoresSafeArea()
-                .onTapGesture {}
+            ZStack {
+                Color.black.opacity(0.62)
+                    .ignoresSafeArea()
+                    .onTapGesture {}
 
-            VStack(spacing: 12) {
-                VStack(spacing: 3) {
-                    Text(L.t("Difficulty").uppercased())
-                        .font(Vault.display(20))
-                        .kerning(0.8)
-                        .foregroundColor(Theme.text)
+                VStack(alignment: .leading, spacing: 0) {
+                    HStack(alignment: .top, spacing: 12) {
+                        VStack(alignment: .leading, spacing: headerGap) {
+                            Text(L.t("Difficulty").uppercased())
+                                .font(Vault.display(26))
+                                .foregroundColor(Theme.text)
 
-                    Text(L.t("These can be changed during gameplay in preferences"))
-                        .font(Vault.label(9))
-                        .kerning(0.2)
-                        .foregroundColor(Theme.dim)
-                        .multilineTextAlignment(.center)
-                }
+                            Text(L.t("These can be changed during gameplay in preferences"))
+                                .font(Vault.label(13))
+                                .foregroundColor(Theme.dim)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .padding(.trailing, 40) // clear of the 44pt close button
 
-                difficultyRow(title: "Game",
-                              detail: "How quickly you learn skills",
-                              choices: ["Easy", "Normal", "Hard"],
-                              selection: $pendingGameDifficulty)
+                        Spacer(minLength: 0)
 
-                difficultyRow(title: "Combat",
-                              detail: "How hard enemies fight",
-                              choices: ["Wimpy", "Normal", "Rough"],
-                              selection: $pendingCombatDifficulty)
-
-                Button {
-                    showDifficultyPicker = false
-                } label: {
-                    Text(L.t("CANCEL"))
-                        .font(Vault.label(9, weight: .regular))
-                        .underline()
-                }
-                .buttonStyle(.plain)
-                .foregroundColor(Theme.dim)
-
-                Button {
-                    guard let game = pendingGameDifficulty, let combat = pendingCombatDifficulty else {
-                        return
+                        Button {
+                            closeDifficulty()
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 16, weight: .semibold))
+                                .foregroundColor(Theme.text.opacity(0.7))
+                        }
+                        .buttonStyle(DifficultyCloseStyle())
+                        .frame(width: 44, height: 44) // 44pt tap area
+                        .accessibilityLabel("Close")
                     }
-                    showDifficultyPicker = false
-                    model.gameDifficulty = game
-                    model.combatDifficulty = combat
-                    LauncherMusic.shared.stop()
-                    model.play(onPlay: onPlay, loadSlot: nil)
-                } label: {
-                    Text(L.t("CONTINUE"))
-                        .font(Vault.label(12, weight: .bold))
-                        .kerning(1.2)
-                        .frame(maxWidth: .infinity, minHeight: 40)
+
+                    Rectangle()
+                        .fill(Theme.hairline)
+                        .frame(height: 1)
+                        .padding(.top, gap)
+
+                    difficultyRow(title: "Game",
+                                  detail: "How quickly you learn skills",
+                                  choices: ["Easy", "Normal", "Hard"],
+                                  section: L.t("Game difficulty"),
+                                  spacing: gap,
+                                  selection: $pendingGameDifficulty)
+
+                    difficultyRow(title: "Combat",
+                                  detail: "How hard enemies fight",
+                                  choices: ["Wimpy", "Normal", "Rough"],
+                                  section: L.t("Combat difficulty"),
+                                  spacing: gap,
+                                  selection: $pendingCombatDifficulty)
+
+                    Button {
+                        guard let game = pendingGameDifficulty, let combat = pendingCombatDifficulty else {
+                            return
+                        }
+                        closeDifficulty()
+                        model.gameDifficulty = game
+                        model.combatDifficulty = combat
+                        LauncherMusic.shared.stop()
+                        model.play(onPlay: onPlay, loadSlot: nil)
+                    } label: {
+                        Text(L.t("CONTINUE"))
+                            .font(Vault.label(17, weight: .bold))
+                            .kerning(2)
+                            .frame(maxWidth: .infinity, minHeight: 48)
+                    }
+                    .buttonStyle(DifficultyContinueStyle(accent: accent))
+                    .padding(.top, 20) // footer gap
                 }
-                .buttonStyle(DifficultyContinueStyle(accent: accent, enabled: ready))
-                .disabled(!ready)
+                .padding(inset)
+                .frame(width: 560)
+                .warningPlate()
+                .opacity(difficultyShown ? 1 : 0)
+                .scaleEffect(difficultyShown ? 1 : 0.96)
             }
-            .padding(22)
-            .frame(width: 400)
-            .warningPlate()
-            .padding(24)
-            .accessibilityElement(children: .contain)
-            .accessibilityAddTraits(.isModal)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .padding(.bottom, screenInsets.bottom)
         }
+        .accessibilityElement(children: .contain)
+        .accessibilityAddTraits(.isModal)
     }
 
     private func difficultyRow(title: String,
                                detail: String,
                                choices: [String],
+                               section: String,
+                               spacing: CGFloat,
                                selection: Binding<Int?>) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Text(L.t(title))
-                    .font(Vault.body(12, weight: .semibold))
-                    .foregroundColor(Theme.text)
+        VStack(spacing: 0) {
+            HStack(alignment: .center, spacing: 16) { // 16pt between columns
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(L.t(title))
+                        .font(Vault.body(20, weight: .semibold))
+                        .foregroundColor(Theme.text)
 
-                Text(L.t(detail))
-                    .font(Vault.label(9))
-                    .foregroundColor(Theme.faint)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.8)
-            }
-
-            HStack(spacing: 8) {
-                ForEach(0..<choices.count, id: \.self) { index in
-                    Button {
-                        selection.wrappedValue = index
-                    } label: {
-                        Text(L.t(choices[index]))
-                            .font(Vault.label(10, weight: .semibold))
-                            .frame(maxWidth: .infinity, minHeight: 34)
-                    }
-                    .buttonStyle(ChipStyle(accent: accent,
-                                           look: selection.wrappedValue == index ? .selected : .unselected,
-                                           minHeight: 34))
-                    .accessibilityLabel(L.t(title) + " " + L.t(choices[index]))
+                    Text(L.t(detail))
+                        .font(Vault.label(12))
+                        .foregroundColor(Theme.dim)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
+                .frame(width: 190, alignment: .leading) // fixed left column
+
+                HStack(spacing: 8) {
+                    ForEach(0..<choices.count, id: \.self) { index in
+                        Button {
+                            guard selection.wrappedValue != index else {
+                                return
+                            }
+                            UISelectionFeedbackGenerator().selectionChanged()
+                            withAnimation(.easeInOut(duration: 0.15)) {
+                                selection.wrappedValue = index
+                            }
+                        } label: {
+                            Text(L.t(choices[index]))
+                                .frame(maxWidth: .infinity, minHeight: 48)
+                        }
+                        .buttonStyle(DifficultyOptionStyle(accent: accent,
+                                                           selected: selection.wrappedValue == index))
+                        .accessibilityLabel(section + ": " + L.t(choices[index]))
+                        .accessibilityAddTraits(selection.wrappedValue == index ? .isSelected : [])
+                    }
+                }
+                .frame(maxWidth: .infinity)
             }
+            .padding(.vertical, spacing) // 16pt above and below the row
+
+            Rectangle()
+                .fill(Theme.hairline)
+                .frame(height: 1)
         }
-        .frame(maxWidth: .infinity)
+        .accessibilityElement(children: .contain)
     }
 
     private func askDifficulty() {
-        pendingGameDifficulty = nil
-        pendingCombatDifficulty = nil
+        pendingGameDifficulty = 1
+        pendingCombatDifficulty = 1
         showDifficultyPicker = true
+    }
+
+    private func closeDifficulty() {
+        guard !difficultyClosing else {
+            return
+        }
+        difficultyClosing = true
+        withAnimation(.easeIn(duration: 0.15)) { difficultyShown = false }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+            showDifficultyPicker = false
+            difficultyClosing = false
+        }
     }
 
     private var resetAllWarning: some View {
@@ -3119,27 +3187,47 @@ private struct SmallButtonStyle: ButtonStyle {
     }
 }
 
-private struct DifficultyContinueStyle: ButtonStyle {
+private struct DifficultyOptionStyle: ButtonStyle {
     let accent: Color
-    let enabled: Bool
+    let selected: Bool
 
     func makeBody(configuration: Configuration) -> some View {
-        let shape = RoundedRectangle(cornerRadius: VaultShape.control, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: VaultShape.button, style: .continuous)
+
+        return configuration.label
+            // State logic: the existing selected effect, recoloured white.
+            .foregroundColor(selected ? .white : Theme.faint)
+            .font(Vault.label(16, weight: .bold))
+            .background(shape.fill(selected ? Color.white.opacity(0.12) : Color.white.opacity(0.04)))
+            .overlay(shape.stroke(selected ? Color.white : Theme.hairline,
+                                  lineWidth: selected ? VaultShape.selected : 1))
+            .animation(.easeInOut(duration: 0.15), value: selected)
+            .scaleEffect(configuration.isPressed ? 0.97 : 1)
+            .opacity(configuration.isPressed ? 0.82 : 1)
+            .contentShape(Rectangle())
+    }
+}
+
+private struct DifficultyCloseStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .opacity(configuration.isPressed ? 0.5 : 1)
+            .contentShape(Rectangle())
+    }
+}
+
+private struct DifficultyContinueStyle: ButtonStyle {
+    let accent: Color
+
+    func makeBody(configuration: Configuration) -> some View {
+        let shape = RoundedRectangle(cornerRadius: VaultShape.button, style: .continuous)
 
         return configuration.label
             .foregroundColor(Vault.ink)
-            .background(
-                Group {
-                    if #available(iOS 15.0, *) {
-                        shape.fill(.regularMaterial)
-                    } else {
-                        shape.fill(Color(white: enabled ? 0.72 : 0.44))
-                    }
-                }
-                .environment(\.colorScheme, .light)
-            )
+            .scaleEffect(configuration.isPressed ? 0.98 : 1)
+            .background(shape.fill(accent))
             .overlay(shape.stroke(Vault.edgeLight, lineWidth: 1))
-            .opacity(enabled ? (configuration.isPressed ? 0.82 : 1) : 0.62)
+            .opacity(configuration.isPressed ? 0.9 : 1)
     }
 }
 

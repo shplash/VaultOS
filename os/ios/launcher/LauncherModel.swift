@@ -1217,17 +1217,16 @@ final class LauncherModel: ObservableObject {
         let seconds = number(in: text, key: "playSeconds")
         let level = number(in: text, key: "level")
 
-        // Minutes alone until the first hour, then whole hours: `59` must not
-        // turn into `1h 04m`.
+        // Minutes alone until the first hour, then tenths of an hour: 20.6 HRS
+        // at 37 minutes past the twentieth hour, never a rounded 21.
         let hours = seconds / 3600
         let minutes = seconds / 60 % 60
         let played: String
         if hours == 0 {
             played = "\(minutes) " + L.t("MIN")
-        } else if hours == 1 {
-            played = "1 " + L.t("HR")
         } else {
-            played = "\(hours) " + L.t("HRS")
+            let tenths = (seconds % 3600) * 10 / 3600
+            played = String(format: "%d.%d ", hours, tenths) + L.t("HRS")
         }
 
         return (played, level)
