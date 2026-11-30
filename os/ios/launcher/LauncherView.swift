@@ -2502,7 +2502,7 @@ struct LauncherView: View {
             ZStack {
                 // The backdrop swallows every tap, so nothing on the page
                 // behind the plate can be pressed while it is up.
-                Color.black.opacity(0.62)
+                Color.black.opacity(0.72)
                     .ignoresSafeArea()
                     .contentShape(Rectangle())
                     .onTapGesture {}
@@ -2532,7 +2532,7 @@ struct LauncherView: View {
                         }
                         .buttonStyle(DifficultyCloseStyle())
                         .frame(width: 44, height: 44) // 44pt tap area
-                        .accessibilityLabel("Close")
+                        .accessibilityLabel(L.t("Close"))
                     }
 
                     Rectangle()
@@ -3096,7 +3096,7 @@ private struct WarningPlate<Actions: View>: View {
             ZStack {
                 // The backdrop swallows every tap, so nothing behind the plate
                 // can be pressed while it is up.
-                Color.black.opacity(0.62)
+                Color.black.opacity(0.72)
                     .ignoresSafeArea()
                     .contentShape(Rectangle())
                     .onTapGesture {}
