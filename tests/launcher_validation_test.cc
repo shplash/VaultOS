@@ -1443,6 +1443,50 @@ int main()
         CHECK(!fs::exists(fs::path(documents.string() + ".vaultos-install")));
     }
 
+    // Fallout 2's patch archive does not survive a Fallout 1 installation: the
+    // engine reads it as game data and crashes on the first map.
+    {
+        const fs::path install = root / "Fallout over a patch archive";
+        write_file(install / "patch000.dat", "second-game-patch");
+        write_file(install / "master.dat", "old-master");
+        write_file(install / "critter.dat", "old-critter");
+
+        const fs::path iso = root / "Fallout over a patch archive.iso";
+        write_file(iso, build_iso({
+            { "master.dat", "clean-master" },
+            { "critter.dat", "clean-critter" },
+            { "data/art/tiles.trx", "clean-tiles" },
+        }, {}));
+
+        LauncherOptions options = options_for(LAUNCHER_GAME_FALLOUT1);
+        CHECK(launcher_install_zip(iso.string().c_str(), install.string().c_str(), &options)
+            == LAUNCHER_OK);
+        CHECK(!fs::exists(install / "patch000.dat"));
+        CHECK(file_contains(install / "master.dat", "clean-master"));
+    }
+
+    // A save in an older root-level SAVEGAME folder is moved into the data
+    // folder the current layout reads, rather than left behind.
+    {
+        const fs::path install = root / "Fallout old layout";
+        write_file(install / "SAVEGAME" / "SLOT01" / "SAVE.DAT", "root-save");
+        write_file(install / "master.dat", "old-master");
+        write_file(install / "critter.dat", "old-critter");
+
+        const fs::path iso = root / "Fallout new layout.iso";
+        write_file(iso, build_iso({
+            { "master.dat", "new-master" },
+            { "critter.dat", "new-critter" },
+            { "data/art/tiles.trx", "new-tiles" },
+        }, {}));
+
+        LauncherOptions options = options_for(LAUNCHER_GAME_FALLOUT1);
+        CHECK(launcher_install_zip(iso.string().c_str(), install.string().c_str(), &options)
+            == LAUNCHER_OK);
+        CHECK(file_contains(install / "data" / "SAVEGAME" / "SLOT01" / "SAVE.DAT", "root-save"));
+        CHECK(!fs::exists(install / "SAVEGAME"));
+    }
+
     // A CD-era `Data` folder and a new `data` are the same installation: the
     // save inside the old spelling is carried into the new one.
     {

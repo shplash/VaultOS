@@ -1295,6 +1295,13 @@ bool is_plain_name(const std::string& name)
     });
 }
 
+// A name no installation keeps, whichever game is installed: Fallout 2's patch
+// archive makes a Fallout 1 game crash, so it is never carried back.
+bool is_dropped_name(const std::string& name)
+{
+    return lower_ascii(name) == "patch000.dat";
+}
+
 // A journal target is a path inside the installation folder, never above it.
 bool is_plain_target(const std::string& target)
 {
@@ -1948,7 +1955,7 @@ CommitResult commit_transaction(InstallTransaction& txn, int32_t game)
             // A file the new installation does not carry - a note or anything
             // else the player keeps beside the game - is put back rather than
             // dropped with the old copy.
-            if (entry.staged.empty()) {
+            if (entry.staged.empty() && !is_dropped_name(entry.name)) {
                 if (!move_entry(txn.previous / entry.name, txn.root / entry.name, "restore")) {
                     return rollback_after_failure(txn, last_error_text());
                 }
