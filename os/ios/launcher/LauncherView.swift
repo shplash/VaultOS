@@ -2553,7 +2553,7 @@ struct LauncherView: View {
                             .kerning(2)
                             .frame(maxWidth: .infinity, minHeight: 48)
                     }
-                    .buttonStyle(DifficultyContinueStyle(accent: accent))
+                    .buttonStyle(DifficultyContinueStyle())
                     .padding(.top, 20) // footer gap
                 }
                 .padding(inset)
@@ -3217,15 +3217,22 @@ private struct DifficultyCloseStyle: ButtonStyle {
 }
 
 private struct DifficultyContinueStyle: ButtonStyle {
-    let accent: Color
-
     func makeBody(configuration: Configuration) -> some View {
         let shape = RoundedRectangle(cornerRadius: VaultShape.button, style: .continuous)
 
         return configuration.label
             .foregroundColor(Vault.ink)
             .scaleEffect(configuration.isPressed ? 0.98 : 1)
-            .background(shape.fill(accent))
+            .background(
+                Group {
+                    if #available(iOS 15.0, *) {
+                        shape.fill(.regularMaterial)
+                    } else {
+                        shape.fill(Color(white: 0.72))
+                    }
+                }
+                .environment(\.colorScheme, .light)
+            )
             .overlay(shape.stroke(Vault.edgeLight, lineWidth: 1))
             .opacity(configuration.isPressed ? 0.9 : 1)
     }
