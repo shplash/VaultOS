@@ -143,6 +143,19 @@ int fallout_engine_auto_save_minutes(void)
     return minutes < 0 ? 0 : minutes;
 }
 
+int fallout_engine_glow_distance(void)
+{
+    if (g_host == nullptr || g_host->glow_distance == nullptr) {
+        return 4;
+    }
+
+    const int distance = g_host->glow_distance();
+    if (distance < 0) {
+        return 0;
+    }
+    return distance > 6 ? 6 : distance;
+}
+
 void fallout_engine_note_mode_request(void)
 {
     g_mode_requests++;

@@ -119,6 +119,31 @@ static void host_auto_save_failed(void)
     fallout_ios_auto_save_failed();
 }
 
+// How far around the player the white item glow reaches, in hexes, read from the
+// launcher's settings for the game that is running. Zero is off.
+static int32_t host_glow_distance(void)
+{
+    NSUserDefaults* defaults = [NSUserDefaults standardUserDefaults];
+    NSString* game = [defaults stringForKey:@"launcher.game"];
+    if (![game isEqualToString:@"fallout2"]) {
+        game = @"fallout1";
+    }
+
+    NSString* key = [NSString stringWithFormat:@"launcher.%@.glowDistance", game];
+    if ([defaults objectForKey:key] == nil) {
+        return 4;
+    }
+
+    NSInteger distance = [defaults integerForKey:key];
+    if (distance < 0) {
+        distance = 0;
+    } else if (distance > 6) {
+        distance = 6;
+    }
+
+    return (int32_t)distance;
+}
+
 static const FalloutEngineHost g_host = {
     FALLOUT_ENGINE_ABI_VERSION,
     host_install_controls,
@@ -128,6 +153,7 @@ static const FalloutEngineHost g_host = {
     host_hide_keyboard,
     host_auto_save_minutes,
     host_auto_save_failed,
+    host_glow_distance,
 };
 
 void fallout_ios_hide_keyboard(void)

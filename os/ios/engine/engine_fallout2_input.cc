@@ -2,6 +2,7 @@
 
 #include <SDL.h>
 
+#include "animation.h"
 #include "audio_engine.h"
 #include "color.h"
 #include "delay.h"
@@ -13,6 +14,7 @@
 #include "memory.h"
 #include "mouse.h"
 #include "object.h"
+#include "proto.h"
 #include "svga.h"
 #include "text_font.h"
 #include "tile.h"
@@ -191,19 +193,52 @@ static bool glowWants(Object* object)
         return false;
     }
 
+    // Never what the game is hiding: map script holders, spatial triggers,
+    // undetected traps and mines, and every object flagged invisible.
+    if ((object->flags & OBJECT_HIDDEN) != 0) {
+        return false;
+    }
+
+    // Only what the player has come near. A room nobody has entered has no seen
+    // tiles, so its objects are not the player's to be pointed at.
+    if ((object->flags & OBJECT_SEEN) == 0) {
+        return false;
+    }
+
+    // An outline the game already set is left alone: the combat outline says a
+    // critter is in the fight, and nothing here overrides it.
+    if ((object->outline & OUTLINE_TYPE_MASK) != 0) {
+        return false;
+    }
+
     switch (FID_TYPE(object->fid)) {
     case OBJ_TYPE_ITEM:
+        // Loose items on the ground and containers, which the game itself
+        // offers when the pointer is over them.
         return true;
     case OBJ_TYPE_CRITTER:
         return (object->data.critter.combat.results & DAM_DEAD) != 0;
-    case OBJ_TYPE_SCENERY:
+    case OBJ_TYPE_SCENERY: {
+        // Doors, and the levers and switches placed as generic scenery. Stairs,
+        // elevators and ladders travel rather than sit there, and a proto the
+        // game cannot use is scenery only.
+        Proto* proto;
+        if (protoGetProto(object->pid, &proto) == -1) {
+            return false;
+        }
+
+        if (proto->scenery.type != SCENERY_TYPE_DOOR
+            && proto->scenery.type != SCENERY_TYPE_GENERIC) {
+            return false;
+        }
+
         return _obj_action_can_use(object);
+    }
     default:
         return false;
     }
 }
 
-#define GLOW_ITEM_RADIUS 4
 #define GLOW_ITEM_MAX 6
 #define GLOW_ITEM_PERIOD 120
 
@@ -231,7 +266,11 @@ static void glowNearbyItems()
     int wantedDistance[GLOW_ITEM_MAX];
     int wantedCount = 0;
 
-    for (int typeIndex = 0; typeIndex < 3; typeIndex++) {
+    // How far the glow reaches, in hexes, from the launcher's settings. Zero
+    // collects nothing, and the pass below still clears what is lit already.
+    const int radius = fallout_engine_glow_distance();
+
+    for (int typeIndex = 0; radius > 0 && typeIndex < 3; typeIndex++) {
         Object** objects;
         int objectsCount = objectListCreate(-1, gDude->elevation, gGlowTypes[typeIndex], &objects);
 
@@ -242,7 +281,13 @@ static void glowNearbyItems()
             }
 
             int distance = objectGetDistanceBetween(object, gDude);
-            if (distance > GLOW_ITEM_RADIUS) {
+            if (distance > radius) {
+                continue;
+            }
+
+            // Not through a wall: the game's own sight blocking, from the
+            // player's tile to the object's.
+            if (pathfinderFindPath(gDude, gDude->tile, object->tile, nullptr, 0, _obj_sight_blocking_at) == 0) {
                 continue;
             }
             if (wantedCount == GLOW_ITEM_MAX && distance >= wantedDistance[GLOW_ITEM_MAX - 1]) {
@@ -301,29 +346,32 @@ static void glowNearbyItems()
 
     for (int index = 0; index < wantedCount; index++) {
         Object* object = wanted[index];
-        if ((object->outline & OUTLINE_TYPE_ITEM) != 0) {
+        if ((object->outline & OUTLINE_TYPE_MASK) != 0) {
             continue;
         }
 
-        // A body that fell in a fight still wears the combat outline, and a
-        // corpse is often flagged never to be highlighted, so a new outline is
-        // refused while either holds. Set it directly instead, so the body turns
-        // white as it falls rather than when the fight ends.
-        Rect oldRect = { 0, 0, 0, 0 };
-        bool hadOutline = (object->outline & OUTLINE_TYPE_MASK) != 0;
-        if (hadOutline) {
-            objectClearOutline(object, &oldRect);
+        Rect rect;
+        if (objectSetOutline(object, OUTLINE_TYPE_ITEM, &rect) == 0) {
+            tileWindowRefreshRect(&rect, object->elevation);
+            continue;
+        }
+
+        // The outline call refuses a corpse, because the game flags a body as
+        // never highlighted. A dead critter with nothing hiding it and no
+        // outline of its own is the only refusal the glow overrules: every other
+        // refusal stands, so a hidden object or one the game is already
+        // outlining keeps the state the game gave it.
+        if (FID_TYPE(object->fid) != OBJ_TYPE_CRITTER
+            || (object->data.critter.combat.results & DAM_DEAD) == 0
+            || (object->flags & OBJECT_HIDDEN) != 0
+            || (object->flags & OBJECT_NO_HIGHLIGHT) == 0) {
+            continue;
         }
 
         object->outline = OUTLINE_TYPE_ITEM;
-        objectEnableOutline(object, nullptr);
 
-        Rect rect;
         objectGetRect(object, &rect);
         tileWindowRefreshRect(&rect, object->elevation);
-        if (hadOutline) {
-            tileWindowRefreshRect(&oldRect, object->elevation);
-        }
     }
 }
 

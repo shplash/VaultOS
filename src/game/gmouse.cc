@@ -480,19 +480,52 @@ static bool gmouse_glow_wants(Object* object)
         return false;
     }
 
+    // Never what the game is hiding: map script holders, spatial triggers,
+    // undetected traps and mines, and every object flagged invisible.
+    if ((object->flags & OBJECT_HIDDEN) != 0) {
+        return false;
+    }
+
+    // Only what the player has come near. A room nobody has entered has no seen
+    // tiles, so its objects are not the player's to be pointed at.
+    if ((object->flags & OBJECT_SEEN) == 0) {
+        return false;
+    }
+
+    // An outline the game already set is left alone: the combat outline says a
+    // critter is in the fight, and nothing here overrides it.
+    if ((object->outline & OUTLINE_TYPE_MASK) != 0) {
+        return false;
+    }
+
     switch (FID_TYPE(object->fid)) {
     case OBJ_TYPE_ITEM:
+        // Loose items on the ground and containers, which the game itself
+        // offers when the pointer is over them.
         return true;
     case OBJ_TYPE_CRITTER:
         return (object->data.critter.combat.results & DAM_DEAD) != 0;
-    case OBJ_TYPE_SCENERY:
+    case OBJ_TYPE_SCENERY: {
+        // Doors, and the levers and switches placed as generic scenery. Stairs,
+        // elevators and ladders travel rather than sit there, and a proto the
+        // game cannot use is scenery only.
+        Proto* proto;
+        if (proto_ptr(object->pid, &proto) == -1) {
+            return false;
+        }
+
+        if (proto->scenery.type != SCENERY_TYPE_DOOR
+            && proto->scenery.type != SCENERY_TYPE_GENERIC) {
+            return false;
+        }
+
         return proto_action_can_use(object->pid);
+    }
     default:
         return false;
     }
 }
 
-#define GMOUSE_GLOW_ITEM_RADIUS 4
 #define GMOUSE_GLOW_ITEM_MAX 6
 #define GMOUSE_GLOW_ITEM_PERIOD 120
 
@@ -518,7 +551,11 @@ static void gmouse_glow_items()
     int wantedDistance[GMOUSE_GLOW_ITEM_MAX];
     int wantedCount = 0;
 
-    for (int typeIndex = 0; typeIndex < 3; typeIndex++) {
+    // How far the glow reaches, in hexes, from the launcher's settings. Zero
+    // collects nothing, and the pass below still clears what is lit already.
+    const int radius = fallout_engine_glow_distance();
+
+    for (int typeIndex = 0; radius > 0 && typeIndex < 3; typeIndex++) {
         Object** objects;
         int objectsCount = obj_create_list(-1, obj_dude->elevation, gmouse_glow_types[typeIndex], &objects);
 
@@ -533,7 +570,13 @@ static void gmouse_glow_items()
             }
 
             int distance = obj_dist(object, obj_dude);
-            if (distance > GMOUSE_GLOW_ITEM_RADIUS) {
+            if (distance > radius) {
+                continue;
+            }
+
+            // Not through a wall: the game's own sight blocking, from the
+            // player's tile to the object's.
+            if (make_path_func(obj_dude, obj_dude->tile, object->tile, NULL, 0, obj_sight_blocking_at) == 0) {
                 continue;
             }
             if (wantedCount == GMOUSE_GLOW_ITEM_MAX && distance >= wantedDistance[GMOUSE_GLOW_ITEM_MAX - 1]) {
@@ -560,7 +603,7 @@ static void gmouse_glow_items()
 
     for (int index = 0; index < wantedCount; index++) {
         Object* object = wanted[index];
-        if ((object->outline & OUTLINE_TYPE_ITEM) != 0) {
+        if ((object->outline & OUTLINE_TYPE_MASK) != 0) {
             continue;
         }
 
@@ -570,14 +613,15 @@ static void gmouse_glow_items()
             continue;
         }
 
-        // A corpse is often flagged as never highlighted, and one that fell in
-        // combat still wears the combat outline's type, so the outline call is
-        // refused and the body only glows once something else clears it. What
-        // the glow wants takes the outline whatever its flags or type say.
-
-        Rect oldRect;
-        bool hadOutline = (object->outline & OUTLINE_TYPE_MASK) != 0;
-        if (hadOutline && obj_remove_outline(object, &oldRect) != 0) {
+        // The outline call refuses a corpse, because the game flags a body as
+        // never highlighted. A dead critter with nothing hiding it and no
+        // outline of its own is the only refusal the glow overrules: every other
+        // refusal stands, so a hidden object or one the game is already
+        // outlining keeps the state the game gave it.
+        if (FID_TYPE(object->fid) != OBJ_TYPE_CRITTER
+            || (object->data.critter.combat.results & DAM_DEAD) == 0
+            || (object->flags & OBJECT_HIDDEN) != 0
+            || (object->flags & OBJECT_NO_HIGHLIGHT) == 0) {
             continue;
         }
 
@@ -585,9 +629,6 @@ static void gmouse_glow_items()
 
         obj_bound(object, &rect);
         tile_refresh_rect(&rect, object->elevation);
-        if (hadOutline) {
-            tile_refresh_rect(&oldRect, object->elevation);
-        }
     }
 
     for (int typeIndex = 0; typeIndex < 3; typeIndex++) {

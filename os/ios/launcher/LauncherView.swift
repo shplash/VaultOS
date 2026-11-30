@@ -2030,8 +2030,15 @@ struct LauncherView: View {
 
             toggleRow("Vibrant",
                       detail: "Lifts muted colours without washing out the strong ones",
-                      divider: false,
                       isOn: $model.shaderVibrant)
+
+            row("Glow", detail: "White outline on nearby items, bodies and usable things. Higher reaches further; OFF hides it.", divider: false) {
+                HStack(spacing: 8) {
+                    ForEach(0..<7, id: \.self) { value in
+                        glowPill(value)
+                    }
+                }
+            }
         }
     }
 
@@ -2048,6 +2055,19 @@ struct LauncherView: View {
         }
         .buttonStyle(ChipStyle(accent: accent, look: selected ? .selected : .unselected))
         .accessibilityLabel("\(rate) " + L.t("frames per second"))
+    }
+
+    private func glowPill(_ value: Int) -> some View {
+        let selected = model.glowDistance == value
+
+        return Button {
+            model.glowDistance = value
+        } label: {
+            Text(value == 0 ? L.t("OFF") : "\(value)")
+                .kerning(0.8)
+        }
+        .buttonStyle(ChipStyle(accent: accent, look: selected ? .selected : .unselected))
+        .accessibilityLabel(value == 0 ? L.t("OFF") : "\(value)")
     }
 
     private func scalingPill(_ index: Int) -> some View {
@@ -2515,6 +2535,7 @@ struct LauncherView: View {
     private func resetDisplay() {
         model.apply(preset: model.startingPreset)
         model.imageScaling = 2
+        model.glowDistance = 4
         model.frameRate = 60
         model.shaderVibrant = false
     }

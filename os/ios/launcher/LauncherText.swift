@@ -473,6 +473,8 @@ enum L {
             "Frame rate": "Fréquence d'images",
             "30 saves battery, 60 is smoother": "30 économise la batterie, 60 est plus fluide",
             "frames per second": "images par seconde",
+            "Glow": "Halo",
+            "White outline on nearby items, bodies and usable things. Higher reaches further; OFF hides it.": "Contour blanc sur les objets, les corps et les choses utilisables à proximité. Plus haut porte plus loin ; OFF le masque.",
             "Vibrate when you press an on-screen button": "Vibre quand vous appuyez sur un bouton à l'écran",
         ],
 
@@ -567,6 +569,8 @@ enum L {
             "Frame rate": "Bildrate",
             "30 saves battery, 60 is smoother": "30 spart Akku, 60 läuft flüssiger",
             "frames per second": "Bilder pro Sekunde",
+            "Glow": "Leuchtrahmen",
+            "White outline on nearby items, bodies and usable things. Higher reaches further; OFF hides it.": "Weißer Umriss um nahe Gegenstände, Leichen und benutzbare Dinge. Höher reicht weiter; AUS blendet ihn aus.",
             "Vibrate when you press an on-screen button": "Vibriert beim Drücken einer Bildschirmtaste",
             "UPDATES": "UPDATES",
             "CHECKING": "PRÜFUNG",
@@ -1155,6 +1159,8 @@ enum L {
             "Frame rate": "Frequenza immagini",
             "30 saves battery, 60 is smoother": "30 risparmia batteria, 60 è più fluido",
             "frames per second": "fotogrammi al secondo",
+            "Glow": "Bagliore",
+            "White outline on nearby items, bodies and usable things. Higher reaches further; OFF hides it.": "Contorno bianco su oggetti, corpi e cose usabili vicini. Più alto arriva più lontano; OFF lo nasconde.",
             "Vibrate when you press an on-screen button": "Vibra quando premi un pulsante a schermo",
         ],
 
@@ -1496,6 +1502,8 @@ enum L {
             "Frame rate": "Frecuencia de imagen",
             "30 saves battery, 60 is smoother": "30 ahorra batería, 60 es más fluido",
             "frames per second": "fotogramas por segundo",
+            "Glow": "Brillo",
+            "White outline on nearby items, bodies and usable things. Higher reaches further; OFF hides it.": "Contorno blanco en objetos, cuerpos y cosas usables cercanas. Más alto llega más lejos; OFF lo oculta.",
             "Vibrate when you press an on-screen button": "Vibra al pulsar un botón en pantalla",
         ],
     ]
