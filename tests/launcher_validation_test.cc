@@ -1533,6 +1533,28 @@ int main()
         CHECK(!fs::exists(fs::path(documents.string() + ".vaultos-install")));
     }
 
+    // A file whose name differs from the new installation's only in case is
+    // replaced by the new one rather than restored over it.
+    {
+        const fs::path install = root / "Fallout case file";
+        write_file(install / "Notes.txt", "old-notes");
+        write_file(install / "master.dat", "old-master");
+        write_file(install / "critter.dat", "old-critter");
+
+        const fs::path archive = root / "Fallout case file.zip";
+        write_zip(archive, {
+            { "master.dat", "new-master" },
+            { "critter.dat", "new-critter" },
+            { "data/art/tiles.trx", "new-tiles" },
+            { "notes.txt", "new-notes" },
+        });
+
+        LauncherOptions options = options_for(LAUNCHER_GAME_FALLOUT1);
+        CHECK(launcher_install_zip(archive.string().c_str(), install.string().c_str(), &options)
+            == LAUNCHER_OK);
+        CHECK(file_contains(install / "notes.txt", "new-notes"));
+    }
+
     // A journal left by an installation that stopped in the middle is rolled
     // back when the launcher next starts, and the old game file comes back.
     {
@@ -1553,6 +1575,56 @@ int main()
         write_file(journal / "entries", "entries 1\n1 \"master.dat\" \"\" \"\"\n");
         write_file(journal / "previous" / "master.dat", "old-master");
         write_file(install / "master.dat", "half-master");
+
+        CHECK(launcher_recover_install(install.string().c_str()) == LAUNCHER_OK);
+        CHECK(file_contains(install / "master.dat", "old-master"));
+        CHECK(!fs::exists(journal));
+    }
+
+    // A journal left while the new files were still being written is dropped,
+    // and the installation it would have replaced is untouched.
+    {
+        const fs::path install = root / "Fallout staged only";
+        write_file(install / "master.dat", "kept-master");
+
+        const fs::path journal = fs::path(install.string() + ".vaultos-install");
+        write_file(journal / "marker", "VaultOS install transaction\n");
+        write_file(journal / "state", "staging\n");
+        write_file(journal / "staging" / "master.dat", "half-master");
+
+        CHECK(launcher_recover_install(install.string().c_str()) == LAUNCHER_OK);
+        CHECK(file_contains(install / "master.dat", "kept-master"));
+        CHECK(!fs::exists(journal));
+    }
+
+    // A journal left after the swap finished is finished by the next recovery:
+    // the new installation is kept and only the journal is removed.
+    {
+        const fs::path install = root / "Fallout committed";
+        write_file(install / "master.dat", "new-master");
+
+        const fs::path journal = fs::path(install.string() + ".vaultos-install");
+        write_file(journal / "marker", "VaultOS install transaction\n");
+        write_file(journal / "state", "committed\n");
+        write_file(journal / "entries", "entries 1\n1 \"master.dat\" \"\" \"\"\n");
+        write_file(journal / "previous" / "master.dat", "old-master");
+
+        CHECK(launcher_recover_install(install.string().c_str()) == LAUNCHER_OK);
+        CHECK(file_contains(install / "master.dat", "new-master"));
+        CHECK(!fs::exists(journal));
+    }
+
+    // A journal left in the middle of a rollback is resumable: the next
+    // recovery finishes it from the copy the journal still holds.
+    {
+        const fs::path install = root / "Fallout restoring";
+        write_file(install / "master.dat", "half-master");
+
+        const fs::path journal = fs::path(install.string() + ".vaultos-install");
+        write_file(journal / "marker", "VaultOS install transaction\n");
+        write_file(journal / "state", "restoring\n");
+        write_file(journal / "entries", "entries 1\n1 \"master.dat\" \"\" \"\"\n");
+        write_file(journal / "previous" / "master.dat", "old-master");
 
         CHECK(launcher_recover_install(install.string().c_str()) == LAUNCHER_OK);
         CHECK(file_contains(install / "master.dat", "old-master"));

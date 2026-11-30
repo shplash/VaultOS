@@ -1302,6 +1302,17 @@ bool is_dropped_name(const std::string& name)
     return lower_ascii(name) == "patch000.dat";
 }
 
+// Whether the new installation carries a file of this name. On a device that
+// ignores case an old `Notes.txt` and a new `notes.txt` are one file, and the
+// new one wins rather than being overwritten by the old.
+bool staged_entry_named(const std::vector<InstallEntry>& entries, const std::string& name)
+{
+    const std::string lower = lower_ascii(name);
+    return std::any_of(entries.begin(), entries.end(), [&lower](const InstallEntry& entry) {
+        return !entry.staged.empty() && lower_ascii(entry.name) == lower;
+    });
+}
+
 // A journal target is a path inside the installation folder, never above it.
 bool is_plain_target(const std::string& target)
 {
@@ -1955,7 +1966,8 @@ CommitResult commit_transaction(InstallTransaction& txn, int32_t game)
             // A file the new installation does not carry - a note or anything
             // else the player keeps beside the game - is put back rather than
             // dropped with the old copy.
-            if (entry.staged.empty() && !is_dropped_name(entry.name)) {
+            if (entry.staged.empty() && !is_dropped_name(entry.name)
+                && !staged_entry_named(txn.entries, entry.name)) {
                 if (!move_entry(txn.previous / entry.name, txn.root / entry.name, "restore")) {
                     return rollback_after_failure(txn, last_error_text());
                 }
