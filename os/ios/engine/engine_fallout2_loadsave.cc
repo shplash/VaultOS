@@ -68,6 +68,7 @@
 #include "trait.h"
 #include "version.h"
 #include "window_manager.h"
+#include "win32.h"
 #include "word_wrap.h"
 
 // The launcher's saves live beside the game's own files, so the notes they
@@ -998,7 +999,10 @@ void loadsave_play_time_tick(void)
 
     const unsigned int now = getTicks();
 
-    if (started) {
+    // UIKit stops the loop in the background, but the clock keeps running. Only
+    // the gap between two consecutive active frames is play time; after a return
+    // the stale interval is dropped instead of charged to the save.
+    if (started && gProgramIsActive && getTicksSince(last) < 1000) {
         _playTimeMs += getTicksSince(last);
     }
 

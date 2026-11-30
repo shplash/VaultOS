@@ -475,6 +475,8 @@ enum L {
             "frames per second": "images par seconde",
             "Glow": "Halo",
             "White outline on nearby items, bodies and usable things. Higher reaches further; OFF hides it.": "Contour blanc sur les objets, les corps et les choses utilisables à proximité. Plus haut porte plus loin ; OFF le masque.",
+            "Difficulty": "Difficulté",
+            "These can be changed during gameplay in preferences": "Ces réglages peuvent être changés pendant la partie dans les préférences",
             "Vibrate when you press an on-screen button": "Vibre quand vous appuyez sur un bouton à l'écran",
         ],
 
@@ -571,6 +573,8 @@ enum L {
             "frames per second": "Bilder pro Sekunde",
             "Glow": "Leuchtrahmen",
             "White outline on nearby items, bodies and usable things. Higher reaches further; OFF hides it.": "Weißer Umriss um nahe Gegenstände, Leichen und benutzbare Dinge. Höher reicht weiter; AUS blendet ihn aus.",
+            "Difficulty": "Schwierigkeit",
+            "These can be changed during gameplay in preferences": "Das lässt sich im Spiel in den Einstellungen ändern",
             "Vibrate when you press an on-screen button": "Vibriert beim Drücken einer Bildschirmtaste",
             "UPDATES": "UPDATES",
             "CHECKING": "PRÜFUNG",
@@ -1161,6 +1165,8 @@ enum L {
             "frames per second": "fotogrammi al secondo",
             "Glow": "Bagliore",
             "White outline on nearby items, bodies and usable things. Higher reaches further; OFF hides it.": "Contorno bianco su oggetti, corpi e cose usabili vicini. Più alto arriva più lontano; OFF lo nasconde.",
+            "Difficulty": "Difficoltà",
+            "These can be changed during gameplay in preferences": "Puoi cambiarli durante il gioco dalle preferenze",
             "Vibrate when you press an on-screen button": "Vibra quando premi un pulsante a schermo",
         ],
 
@@ -1504,6 +1510,8 @@ enum L {
             "frames per second": "fotogramas por segundo",
             "Glow": "Brillo",
             "White outline on nearby items, bodies and usable things. Higher reaches further; OFF hides it.": "Contorno blanco en objetos, cuerpos y cosas usables cercanas. Más alto llega más lejos; OFF lo oculta.",
+            "Difficulty": "Dificultad",
+            "These can be changed during gameplay in preferences": "Puedes cambiarlos durante la partida en las preferencias",
             "Vibrate when you press an on-screen button": "Vibra al pulsar un botón en pantalla",
         ],
     ]

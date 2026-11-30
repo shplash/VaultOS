@@ -108,6 +108,10 @@ final class LauncherModel: ObservableObject {
     /// the touch controls have no Shift to walk with, so running is the default.
     @Published var alwaysRun = true { didSet { store(alwaysRun, "alwaysRun") } }
     @Published var targetHighlight = 1 { didSet { store(targetHighlight, "targetHighlight") } }
+    /// The two preferences a new game is started with; the game can change them
+    /// later from its own preferences screen.
+    @Published var gameDifficulty = 1 { didSet { store(gameDifficulty, "gameDifficulty") } }
+    @Published var combatDifficulty = 1 { didSet { store(combatDifficulty, "combatDifficulty") } }
     /// Hexes around the player the white item glow reaches, 0 for off.
     @Published var glowDistance = 4 { didSet { store(glowDistance, "glowDistance") } }
     @Published var joystickScale: Double = 1 { didSet { store(joystickScale, "joystickScale") } }
@@ -511,6 +515,8 @@ final class LauncherModel: ObservableObject {
         subtitles = storedBool("subtitles", for: game, fallback: true)
         alwaysRun = storedBool("alwaysRun", for: game, fallback: true)
         targetHighlight = min(max(storedInt("targetHighlight", for: game, fallback: 1), 0), 2)
+        gameDifficulty = min(max(storedInt("gameDifficulty", for: game, fallback: 1), 0), 2)
+        combatDifficulty = min(max(storedInt("combatDifficulty", for: game, fallback: 1), 0), 2)
         glowDistance = min(max(storedInt("glowDistance", for: game, fallback: 4), 0), 6)
         joystickScale = storedDouble("joystickScale", for: game, fallback: 1)
         buttonScale = storedDouble("buttonScale", for: game, fallback: 1)
@@ -524,7 +530,6 @@ final class LauncherModel: ObservableObject {
         frameRate = storedInt("frameRate", for: game, fallback: 60) == 30 ? 30 : 60
         shaderVibrant = storedBool("shaderVibrant", for: game, fallback: false)
         buttonColour = storedInt("buttonColour", for: game, fallback: ControlColour.white.rawValue)
-        playedSeconds = defaults.integer(forKey: LauncherModel.playedKey("playedSeconds", for: game))
     }
 
     private func saveSettings(for game: FalloutGame) {
@@ -541,6 +546,8 @@ final class LauncherModel: ObservableObject {
         defaults.set(subtitles, forKey: LauncherModel.optionKey("subtitles", for: game))
         defaults.set(alwaysRun, forKey: LauncherModel.optionKey("alwaysRun", for: game))
         defaults.set(targetHighlight, forKey: LauncherModel.optionKey("targetHighlight", for: game))
+        defaults.set(gameDifficulty, forKey: LauncherModel.optionKey("gameDifficulty", for: game))
+        defaults.set(combatDifficulty, forKey: LauncherModel.optionKey("combatDifficulty", for: game))
         defaults.set(glowDistance, forKey: LauncherModel.optionKey("glowDistance", for: game))
         defaults.set(joystickScale, forKey: LauncherModel.optionKey("joystickScale", for: game))
         defaults.set(buttonScale, forKey: LauncherModel.optionKey("buttonScale", for: game))
@@ -919,6 +926,8 @@ final class LauncherModel: ObservableObject {
         raw.subtitles = subtitles ? 1 : 0
         raw.always_run = alwaysRun ? 1 : 0
         raw.target_highlight = Int32(targetHighlight)
+        raw.game_difficulty = Int32(gameDifficulty)
+        raw.combat_difficulty = Int32(combatDifficulty)
         raw.language = Int32(language)
         raw.game = Int32(selectedGame == .fallout2 ? LAUNCHER_GAME_FALLOUT2 : LAUNCHER_GAME_FALLOUT1)
         return raw
@@ -1249,64 +1258,6 @@ final class LauncherModel: ObservableObject {
         }
 
         return Int(digits) ?? 0
-    }
-
-    /// Seconds played in the game's world, counted from the moment the game is
-    /// handed the screen until it hands it back. One total per game rather than
-    /// one per save, so a save says how far the game had got and not how long
-    /// it was played.
-    @Published private(set) var playedSeconds = 0
-
-    private static func playedKey(_ name: String, for game: FalloutGame) -> String {
-        return "launcher.\(game.rawValue).\(name)"
-    }
-
-    /// The total as the CONTINUE line shows it, and nothing before the game has
-    /// been played once.
-    var playedText: String? {
-        guard playedSeconds > 0 else {
-            return nil
-        }
-
-        let hours = playedSeconds / 3600
-        let minutes = playedSeconds / 60 % 60
-        if hours == 0 {
-            return "\(minutes) " + L.t("MIN")
-        }
-        if hours == 1 {
-            return "1 " + L.t("HR")
-        }
-        return "\(hours) " + L.t("HRS")
-    }
-
-    /// Starts the game's clock as the game is handed the screen, so the time
-    /// spent loading into the world is counted too.
-    func beginPlaySession() {
-        let key = LauncherModel.playedKey("playStartedAt", for: selectedGame)
-        guard defaults.object(forKey: key) == nil else {
-            return
-        }
-
-        defaults.set(Date().timeIntervalSince1970, forKey: key)
-    }
-
-    /// Closes a running session into the game's total. Called whenever the
-    /// launcher is shown again, which also closes one the app was killed in.
-    func endPlaySession() {
-        let key = LauncherModel.playedKey("playStartedAt", for: selectedGame)
-        guard let started = defaults.object(forKey: key) as? Double else {
-            return
-        }
-
-        defaults.removeObject(forKey: key)
-
-        let elapsed = Int(Date().timeIntervalSince1970 - started)
-        guard elapsed > 0 else {
-            return
-        }
-
-        playedSeconds += elapsed
-        defaults.set(playedSeconds, forKey: LauncherModel.playedKey("playedSeconds", for: selectedGame))
     }
 
     func play(onPlay: () -> Void) {

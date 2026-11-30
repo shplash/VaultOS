@@ -59,6 +59,7 @@
 #include "plib/gnw/memory.h"
 #include "plib/gnw/svga.h"
 #include "plib/gnw/text.h"
+#include "plib/gnw/winmain.h"
 
 namespace fallout {
 
@@ -387,7 +388,10 @@ void loadsave_play_time_tick(void)
     static bool started;
 
     const unsigned int now = get_time();
-    if (started) {
+    // UIKit stops the loop in the background, but the clock keeps running. Only
+    // the gap between two consecutive active frames is play time; after a return
+    // the stale interval is dropped instead of charged to the save.
+    if (started && GNW95_isActive && now - last < 1000) {
         play_time_ms += elapsed_time(last);
     }
     last = now;

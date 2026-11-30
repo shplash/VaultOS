@@ -1535,13 +1535,11 @@ final class GameControlsOverlay: UIView {
         }
 
         if currentScreen == .options {
-            // The preferences window is the whole game screen, and the engine
-            // reports it as the ESC menu's panel, which used to put BACK on top
-            // of the preferences' own controls. It goes in the bottom right
-            // corner instead, clear of every panel and of the DEFAULT, DONE and
-            // CANCEL row, on a plate of its own so it covers what it lands on.
+            // The preference window covers the screen. Back keeps the left side,
+            // clear of the DEFAULT, DONE and CANCEL row at its bottom, on a plate
+            // of its own so it covers whatever it lands on.
             backButton.solidBackground = true
-            backButton.frame = clampFrame(CGRect(x: clampRight, y: clampBottom - side,
+            backButton.frame = clampFrame(CGRect(x: clampLeft, y: clampBottom - side,
                                                 width: side, height: side))
             return
         }

@@ -33,6 +33,9 @@ struct LauncherView: View {
     @State private var saveImportCountdown = 0
     @State private var showNewGameWarning = false
     @State private var newGameCountdown = 0
+    @State private var showDifficultyPicker = false
+    @State private var pendingGameDifficulty: Int?
+    @State private var pendingCombatDifficulty: Int?
     /// How many dots follow INSTALLING while an import is going.
     @State private var installingDots = 0
     @State private var showResetAllWarning = false
@@ -105,6 +108,9 @@ struct LauncherView: View {
                 if showNewGameWarning {
                     newGameWarning
                 }
+                if showDifficultyPicker {
+                    difficultyPicker
+                }
                 if showResetAllWarning {
                     resetAllWarning
                 }
@@ -147,9 +153,8 @@ struct LauncherView: View {
             }
         }
         .onAppear {
-            // Being shown is when a playing session ends: the game's total is
-            // brought up to date and its saves are read again.
-            model.endPlaySession()
+            // Being shown is when a playing session ends: its saves are read
+            // again.
             model.refreshInstall()
             model.refreshSaves()
             // The carousel opens on the save CONTINUE would open: the most
@@ -205,7 +210,6 @@ struct LauncherView: View {
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
             // The Documents folder is in the Files app, so files can be dropped
             // in while the launcher is in the background: look again on return.
-            model.endPlaySession()
             model.refreshInstall()
             model.refreshSaves()
 
@@ -928,13 +932,11 @@ struct LauncherView: View {
             // not there.
             if !picksEmptySlot, let save = activeSave {
                 LauncherMusic.shared.stop()
-                model.beginPlaySession()
                 model.play(onPlay: onPlay, loadSlot: save.slot)
             } else if model.saves.isEmpty {
-                // There is no save to lose: a new game starts without asking.
-                LauncherMusic.shared.stop()
-                model.beginPlaySession()
-                model.play(onPlay: onPlay, loadSlot: nil)
+                // There is no save to lose: ask for the new game's difficulty
+                // before it starts.
+                askDifficulty()
             } else {
                 // A new game shares this game's slots rather than making its
                 // own, so it asks first, with the music still playing.
@@ -1013,15 +1015,14 @@ struct LauncherView: View {
     }
 
     /// Time played and level, on a line each, in the place the save's name had.
-    /// The time is the game's own total, so only the level changes with the
-    /// save.
+    /// Both come from the save itself, so neither belongs to a different slot.
     private var continueLines: [String] {
         guard let save = continueSave else {
             return []
         }
 
         var lines: [String] = []
-        if let played = model.playedText {
+        if let played = save.played {
             lines.append(played)
         }
 
@@ -2451,13 +2452,122 @@ struct LauncherView: View {
                          Button(newGameCountdown > 0 ? "\(L.t("PLAY")) \(newGameCountdown)" : L.t("PLAY")) {
                              showNewGameWarning = false
                              newGameCountdown = 0
-                             LauncherMusic.shared.stop()
-                             model.beginPlaySession()
-                             model.play(onPlay: onPlay)
+                             askDifficulty()
                          }
                          .buttonStyle(ChipStyle(accent: accent, look: .destructive, minHeight: 36))
                          .disabled(newGameCountdown > 0)
                      })
+    }
+
+    private var difficultyPicker: some View {
+        let ready = pendingGameDifficulty != nil && pendingCombatDifficulty != nil
+
+        return ZStack {
+            Color.black.opacity(0.62)
+                .ignoresSafeArea()
+                .onTapGesture {}
+
+            VStack(spacing: 12) {
+                VStack(spacing: 3) {
+                    Text(L.t("Difficulty").uppercased())
+                        .font(Vault.display(20))
+                        .kerning(0.8)
+                        .foregroundColor(Theme.text)
+
+                    Text(L.t("These can be changed during gameplay in preferences"))
+                        .font(Vault.label(9))
+                        .kerning(0.2)
+                        .foregroundColor(Theme.dim)
+                        .multilineTextAlignment(.center)
+                }
+
+                difficultyRow(title: "Game",
+                              detail: "How quickly you learn skills",
+                              choices: ["Easy", "Normal", "Hard"],
+                              selection: $pendingGameDifficulty)
+
+                difficultyRow(title: "Combat",
+                              detail: "How hard enemies fight",
+                              choices: ["Wimpy", "Normal", "Rough"],
+                              selection: $pendingCombatDifficulty)
+
+                Button {
+                    showDifficultyPicker = false
+                } label: {
+                    Text(L.t("CANCEL"))
+                        .font(Vault.label(9, weight: .regular))
+                        .underline()
+                }
+                .buttonStyle(.plain)
+                .foregroundColor(Theme.dim)
+
+                Button {
+                    guard let game = pendingGameDifficulty, let combat = pendingCombatDifficulty else {
+                        return
+                    }
+                    showDifficultyPicker = false
+                    model.gameDifficulty = game
+                    model.combatDifficulty = combat
+                    LauncherMusic.shared.stop()
+                    model.play(onPlay: onPlay, loadSlot: nil)
+                } label: {
+                    Text(L.t("CONTINUE"))
+                        .font(Vault.label(12, weight: .bold))
+                        .kerning(1.2)
+                        .frame(maxWidth: .infinity, minHeight: 40)
+                }
+                .buttonStyle(DifficultyContinueStyle(accent: accent, enabled: ready))
+                .disabled(!ready)
+            }
+            .padding(22)
+            .frame(width: 400)
+            .warningPlate()
+            .padding(24)
+            .accessibilityElement(children: .contain)
+            .accessibilityAddTraits(.isModal)
+        }
+    }
+
+    private func difficultyRow(title: String,
+                               detail: String,
+                               choices: [String],
+                               selection: Binding<Int?>) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(L.t(title))
+                    .font(Vault.body(12, weight: .semibold))
+                    .foregroundColor(Theme.text)
+
+                Text(L.t(detail))
+                    .font(Vault.label(9))
+                    .foregroundColor(Theme.faint)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+            }
+
+            HStack(spacing: 8) {
+                ForEach(0..<choices.count, id: \.self) { index in
+                    Button {
+                        selection.wrappedValue = index
+                    } label: {
+                        Text(L.t(choices[index]))
+                            .font(Vault.label(10, weight: .semibold))
+                            .frame(maxWidth: .infinity, minHeight: 34)
+                    }
+                    .buttonStyle(ChipStyle(accent: accent,
+                                           look: selection.wrappedValue == index ? .selected : .unselected,
+                                           minHeight: 34))
+                    .accessibilityLabel(L.t(title) + " " + L.t(choices[index]))
+                }
+            }
+        }
+        .frame(maxWidth: .infinity)
+    }
+
+    private func askDifficulty() {
+        pendingGameDifficulty = nil
+        pendingCombatDifficulty = nil
+        showDifficultyPicker = true
     }
 
     private var resetAllWarning: some View {
@@ -3006,6 +3116,30 @@ private struct SmallButtonStyle: ButtonStyle {
         .overlay(shape.stroke(configuration.isPressed ? Vault.edgeLight : Theme.hairline, lineWidth: 1))
         .opacity(configuration.isPressed ? 0.9 : 1)
         .modifier(DisabledDim())
+    }
+}
+
+private struct DifficultyContinueStyle: ButtonStyle {
+    let accent: Color
+    let enabled: Bool
+
+    func makeBody(configuration: Configuration) -> some View {
+        let shape = RoundedRectangle(cornerRadius: VaultShape.control, style: .continuous)
+
+        return configuration.label
+            .foregroundColor(Vault.ink)
+            .background(
+                Group {
+                    if #available(iOS 15.0, *) {
+                        shape.fill(.regularMaterial)
+                    } else {
+                        shape.fill(Color(white: enabled ? 0.72 : 0.44))
+                    }
+                }
+                .environment(\.colorScheme, .light)
+            )
+            .overlay(shape.stroke(Vault.edgeLight, lineWidth: 1))
+            .opacity(enabled ? (configuration.isPressed ? 0.82 : 1) : 0.62)
     }
 }
 

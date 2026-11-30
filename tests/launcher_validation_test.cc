@@ -154,6 +154,28 @@ static LauncherOptions options_for(int game)
     return options;
 }
 
+static void check_difficulty(const fs::path& root, int game, int expected)
+{
+    const fs::path install = root / (game == LAUNCHER_GAME_FALLOUT1 ? "Difficulty F1" : "Difficulty F2");
+    std::error_code ec;
+    fs::remove_all(install, ec);
+    fs::create_directories(install / "data", ec);
+    write_file(install / "master.dat");
+    write_file(install / "critter.dat");
+    if (game == LAUNCHER_GAME_FALLOUT2) {
+        write_file(install / "patch000.dat");
+    }
+
+    LauncherOptions options = options_for(game);
+    options.game_difficulty = expected;
+    options.combat_difficulty = 2 - expected;
+    CHECK(launcher_write_options(install.string().c_str(), &options) == LAUNCHER_OK);
+
+    const fs::path config = install / (game == LAUNCHER_GAME_FALLOUT1 ? "fallout.cfg" : "fallout2.cfg");
+    CHECK(file_contains(config, "game_difficulty=" + std::to_string(expected)));
+    CHECK(file_contains(config, "combat_difficulty=" + std::to_string(2 - expected)));
+}
+
 // A minimal stored (uncompressed) ZIP, so the tests can hand the installer real
 // archives without a compression library or a fixture file.
 struct ZipItem {
@@ -895,6 +917,9 @@ int main()
     fs::create_directories(root, ec);
 
     check_log_trim(root);
+    check_difficulty(root, LAUNCHER_GAME_FALLOUT1, 0);
+    check_difficulty(root, LAUNCHER_GAME_FALLOUT1, 2);
+    check_difficulty(root, LAUNCHER_GAME_FALLOUT2, 2);
 
     // A Fallout 1 installation: master.dat, critter.dat and data, no patch.
     const fs::path fallout1 = root / "Fallout";
@@ -936,6 +961,8 @@ int main()
         CHECK(!fs::exists(fallout1 / "fallout2.cfg"));
         CHECK(!fs::exists(fallout1 / "f2_res.ini"));
         CHECK(file_contains(fallout1 / "fallout.cfg", "master_dat=master.dat"));
+        CHECK(file_contains(fallout1 / "fallout.cfg", "game_difficulty=1"));
+        CHECK(file_contains(fallout1 / "fallout.cfg", "combat_difficulty=1"));
         CHECK(file_contains(fallout1 / "f1_res.ini", "SCR_WIDTH=1280"));
     }
 
@@ -961,6 +988,8 @@ int main()
         CHECK(!fs::exists(fallout2 / "f1_res.ini"));
         CHECK(file_contains(fallout2 / "fallout2.cfg", "master_dat=master.dat"));
         CHECK(file_contains(fallout2 / "fallout2.cfg", "critter_dat=critter.dat"));
+        CHECK(file_contains(fallout2 / "fallout2.cfg", "game_difficulty=1"));
+        CHECK(file_contains(fallout2 / "fallout2.cfg", "combat_difficulty=1"));
         CHECK(file_contains(fallout2 / "f2_res.ini", "SCR_WIDTH=1280"));
     }
 

@@ -730,6 +730,12 @@ void mouse_info()
         case kLongPress:
         case kPan:
             if (gesture.state == kEnded) {
+                // The scroll ends the same way whether the finger stayed on the
+                // list or went on to pick something up. Restore the pointer in
+                // both cases, or it stays invisible after a scroll that turned
+                // into a drag.
+                ios_list_cursor_hidden = false;
+
                 // A dragged item is dropped where the finger is, so the cursor
                 // is put there before the button comes up.
                 if (ios_direct_touch_active() && gesture.numberOfTouches == 1) {

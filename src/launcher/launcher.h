@@ -67,6 +67,11 @@ typedef struct LauncherOptions {
     // 2 only while targeting.
     int32_t target_highlight;
 
+    // The two preferences a new game asks for, 0 easy/wimpy, 1 normal,
+    // 2 hard/rough.
+    int32_t game_difficulty;
+    int32_t combat_difficulty;
+
     // One of LAUNCHER_LANGUAGE_*.
     int32_t language;
 
