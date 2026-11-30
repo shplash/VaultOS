@@ -1443,6 +1443,52 @@ int main()
         CHECK(!fs::exists(fs::path(documents.string() + ".vaultos-install")));
     }
 
+    // A CD-era `Data` folder and a new `data` are the same installation: the
+    // save inside the old spelling is carried into the new one.
+    {
+        const fs::path install = root / "Fallout case";
+        write_file(install / "Data" / "SAVEGAME" / "SLOT01" / "SAVE.DAT", "old-save");
+        write_file(install / "master.dat", "old-master");
+
+        const fs::path iso = root / "Fallout case.iso";
+        write_file(iso, build_iso({
+            { "master.dat", "case-master" },
+            { "critter.dat", "case-critter" },
+            { "data/art/tiles.trx", "case-tiles" },
+        }, {}));
+
+        LauncherOptions options = options_for(LAUNCHER_GAME_FALLOUT1);
+        CHECK(launcher_install_zip(iso.string().c_str(), install.string().c_str(), &options)
+            == LAUNCHER_OK);
+        CHECK(file_contains(install / "data" / "art" / "tiles.trx", "case-tiles"));
+        CHECK(file_contains(install / "data" / "SAVEGAME" / "SLOT01" / "SAVE.DAT", "old-save"));
+    }
+
+    // The Fallout 2 folder beside the game is left alone, and an archive that
+    // carries the launcher's own folders does not install them beside it.
+    {
+        const fs::path documents = root / "documents beside the second game";
+        write_file(documents / "Fallout2" / "master.dat", "second-game");
+
+        const fs::path archive = root / "Fallout beside the second game.zip";
+        write_zip(archive, {
+            { "master.dat", "beside-master" },
+            { "critter.dat", "beside-critter" },
+            { "data/art/tiles.trx", "beside-tiles" },
+            { "Backups/junk.zip", "junk" },
+            { "VaultOS/junk.txt", "junk" },
+        });
+
+        LauncherOptions options = options_for(LAUNCHER_GAME_FALLOUT1);
+        CHECK(launcher_install_zip(archive.string().c_str(), documents.string().c_str(), &options)
+            == LAUNCHER_OK);
+        CHECK(file_contains(documents / "master.dat", "beside-master"));
+        CHECK(file_contains(documents / "Fallout2" / "master.dat", "second-game"));
+        CHECK(!fs::exists(documents / "Backups" / "junk.zip"));
+        CHECK(!fs::exists(documents / "VaultOS" / "junk.txt"));
+        CHECK(!fs::exists(fs::path(documents.string() + ".vaultos-install")));
+    }
+
     // A journal left by an installation that stopped in the middle is rolled
     // back when the launcher next starts, and the old game file comes back.
     {

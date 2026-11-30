@@ -1747,14 +1747,41 @@ bool prepare_entries(InstallTransaction& txn, int32_t game)
 {
     std::error_code ec;
 
-    fs::directory_iterator staged(txn.staging, ec);
+    // Names the launcher never replaces: the other game, the app's own folder
+    // and the player's backups stay where they are, so a Fallout 1 install does
+    // not move or copy a Fallout 2 installation that shares Documents.
+    auto reserved = [](const std::string& name) {
+        const std::string lower = lower_ascii(name);
+        return lower == "vaultos" || lower == "backups" || lower == "savegame"
+            || lower == "fallout1" || lower == "fallout2";
+    };
+
+    // What the installation already spells, by lower case name: a CD-era `Data`
+    // and a new `data` are one folder on a device that ignores case, and two on
+    // one that does not, so the old spelling is moved aside under its own name.
+    std::vector<std::pair<std::string, std::string>> existing_names;
+    fs::directory_iterator scan(txn.root, ec);
     const fs::directory_iterator last;
+    while (!ec && scan != last) {
+        const std::string actual = scan->path().filename().string();
+        scan.increment(ec);
+        existing_names.push_back({ lower_ascii(actual), actual });
+    }
+    if (ec) {
+        return fail("Cannot read " + txn.root.string() + ": " + ec.message());
+    }
+
+    ec.clear();
+    fs::directory_iterator staged(txn.staging, ec);
     while (!ec && staged != last) {
         const fs::path path = staged->path();
         staged.increment(ec);
         const std::string name = path.filename().string();
         if (!is_plain_name(name)) {
             return fail("The installation holds a name it cannot write down: " + name + ".");
+        }
+        if (reserved(name)) {
+            continue;
         }
 
         ec.clear();
@@ -1764,15 +1791,25 @@ bool prepare_entries(InstallTransaction& txn, int32_t game)
         }
         ec.clear();
 
-        // A staged name the installation already carries replaces it, so the
-        // old copy has to be moved aside like any other before it is written.
-        const bool old_existed = fs::exists(txn.root / name, ec);
-        if (ec) {
-            return fail("Cannot inspect " + (txn.root / name).string() + ": " + ec.message());
+        // A staged name the installation already carries replaces it, so the old
+        // copy has to be moved aside like any other before it is written.
+        std::string actual;
+        for (const auto& pair : existing_names) {
+            if (pair.first == lower_ascii(name)) {
+                actual = pair.second;
+                break;
+            }
         }
-        ec.clear();
 
-        txn.entries.push_back({ name, name, directory ? name : std::string(), old_existed });
+        if (!actual.empty() && actual != name) {
+            // The installation spells it another way: the old copy is moved
+            // aside under its own name and merged into the new one.
+            txn.entries.push_back({ actual, std::string(),
+                directory ? name : std::string(), true });
+        }
+
+        txn.entries.push_back({ name, name, directory ? name : std::string(),
+            !actual.empty() && actual == name });
     }
     if (ec) {
         return fail("Cannot read " + txn.staging.string() + ": " + ec.message());
@@ -1784,7 +1821,7 @@ bool prepare_entries(InstallTransaction& txn, int32_t game)
         const fs::path path = existing->path();
         existing.increment(ec);
         const std::string name = path.filename().string();
-        if (!is_plain_name(name) || transaction_has_entry(txn.entries, name)) {
+        if (!is_plain_name(name) || reserved(name) || transaction_has_entry(txn.entries, name)) {
             continue;
         }
 
