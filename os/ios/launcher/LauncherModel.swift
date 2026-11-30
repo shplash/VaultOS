@@ -224,7 +224,31 @@ final class LauncherModel: ObservableObject {
         selectedGame = FalloutGame(rawValue: UserDefaults.standard.string(forKey: "launcher.game") ?? "") ?? .fallout1
         loadSettings(for: selectedGame)
         settingsLoaded = true
+        if let failure = LauncherModel.recoverInstallations(documents: documentsDirectory) {
+            errorMessage = failure
+        }
         refreshInstall()
+    }
+
+    /// Finishes or rolls back an installation the app stopped before it ended,
+    /// before the first scan decides what is installed.
+    private static func recoverInstallations(documents: URL) -> String? {
+        var failure: String?
+
+        for game in FalloutGame.allCases {
+            let folder = game.installFolder.isEmpty
+                ? documents
+                : documents.appendingPathComponent(game.installFolder, isDirectory: true)
+
+            if launcher_recover_install(folder.path) != 0, failure == nil {
+                let message = String(cString: launcher_last_error())
+                failure = message.isEmpty
+                    ? "An interrupted installation could not be recovered."
+                    : message
+            }
+        }
+
+        return failure
     }
 
     /// Creates both installation folders with a note in each. iOS only lists an

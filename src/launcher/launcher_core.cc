@@ -10,12 +10,16 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <fcntl.h>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
 #include <iterator>
 #include <limits>
 #include <mutex>
+#include <sstream>
 #include <string>
+#include <unistd.h>
 #include <utility>
 #include <vector>
 
@@ -62,6 +66,13 @@ std::string copy_message(const std::string& message)
 {
     std::lock_guard<std::mutex> lock(g_message_mutex);
     return message;
+}
+
+// The message of the failure that just happened, for a report that adds to it.
+std::string last_error_text()
+{
+    std::lock_guard<std::mutex> lock(g_message_mutex);
+    return g_error;
 }
 
 bool fail(const std::string& error)
@@ -725,22 +736,6 @@ bool has_save_files(const fs::path& install_dir)
     return folder_has_saves(savegame_root(install_dir));
 }
 
-// Moves one folder where it is asked to go, and says whether it got there. A
-// folder that is not there is nothing to move.
-bool move_folder(const fs::path& from, const fs::path& to)
-{
-    std::error_code ec;
-    if (!fs::exists(from, ec)) {
-        return true;
-    }
-
-    ec.clear();
-    fs::create_directories(to.parent_path(), ec);
-    ec.clear();
-    fs::rename(from, to, ec);
-    return !ec;
-}
-
 // Fallout 1 needs master.dat, critter.dat and the data folder. Fallout 2 also
 // needs patch000.dat: upstream's installation notes list it as required data, and
 // the engine loads it as its patch archive.
@@ -1204,6 +1199,780 @@ bool read_source_file(Source& source, const SourceFile& file, const fs::path& de
     return true;
 }
 
+// ---------------------------------------------------------------------------
+// Installation transaction
+//
+// The installation folder is never renamed. A marked journal folder beside it
+// holds the new files and the old top-level entries while they are swapped in,
+// so a Fallout 1 installation at the root of Documents cannot move or delete
+// the Fallout 2 folder, VaultOS data or any other file that shares it.
+//
+// States: `staging` while files are written, `commit` once the journal lists
+// what will be replaced, `restoring` while an old installation is put back,
+// `rollback` once it is back, `committed` once the new one is in place.
+// ---------------------------------------------------------------------------
+
+struct InstallEntry {
+    std::string name;       // top-level name in the installation
+    std::string staged;     // name inside the journal's staging folder
+    std::string merge_into; // where the old folder's leftovers are merged
+    bool old_existed = false;
+};
+
+struct InstallTransaction {
+    fs::path root;
+    fs::path dir;
+    fs::path staging;
+    fs::path previous;
+    std::vector<InstallEntry> entries;
+};
+
+const char* const kTransactionMarker = "VaultOS install transaction";
+const char* const kTransactionSuffix = ".vaultos-install";
+
+fs::path normalize_install_root(const fs::path& root)
+{
+    fs::path result = root.lexically_normal();
+    while (result != result.root_path() && result.filename().empty()) {
+        result = result.parent_path();
+    }
+    return result;
+}
+
+fs::path transaction_path(const fs::path& root)
+{
+    return root.parent_path() / (root.filename().string() + kTransactionSuffix);
+}
+
+// Pushes a folder's own entries to the disk. A rename that follows a write is
+// only durable once the folder holding it is synced.
+void sync_directory(const fs::path& directory)
+{
+    const int fd = open(directory.string().c_str(), O_RDONLY);
+    if (fd != -1) {
+        fsync(fd);
+        close(fd);
+    }
+}
+
+std::string read_transaction_state(const fs::path& dir)
+{
+    std::ifstream stream((dir / "state").string());
+    if (!stream) {
+        return std::string();
+    }
+
+    std::string state;
+    std::getline(stream, state);
+    return state;
+}
+
+bool is_transaction_dir(const fs::path& dir)
+{
+    std::ifstream stream((dir / "marker").string());
+    if (!stream) {
+        return false;
+    }
+
+    std::string line;
+    std::getline(stream, line);
+    return line == kTransactionMarker;
+}
+
+// A journal name is one entry of the installation folder. Nothing that names a
+// deeper path, or the path above it, is something the launcher writes, and a
+// control character would break the line the entry is written on.
+bool is_plain_name(const std::string& name)
+{
+    if (name.empty() || name == "." || name == "..") {
+        return false;
+    }
+    if (name.find('/') != std::string::npos || name.find('\\') != std::string::npos) {
+        return false;
+    }
+    return std::none_of(name.begin(), name.end(), [](unsigned char character) {
+        return character < 0x20;
+    });
+}
+
+// A journal target is a path inside the installation folder, never above it.
+bool is_plain_target(const std::string& target)
+{
+    if (target.empty()) {
+        return true;
+    }
+
+    size_t start = 0;
+    while (true) {
+        const size_t slash = target.find('/', start);
+        const std::string part = slash == std::string::npos
+            ? target.substr(start)
+            : target.substr(start, slash - start);
+        if (part.empty() || part == "." || part == ".."
+            || part.find('\\') != std::string::npos) {
+            return false;
+        }
+        if (slash == std::string::npos) {
+            return true;
+        }
+        start = slash + 1;
+    }
+}
+
+bool write_entries(const fs::path& path, const std::vector<InstallEntry>& entries)
+{
+    std::ostringstream text;
+    text << "entries " << entries.size() << '\n';
+    for (const InstallEntry& entry : entries) {
+        text << (entry.old_existed ? 1 : 0) << ' '
+             << std::quoted(entry.name) << ' '
+             << std::quoted(entry.staged) << ' '
+             << std::quoted(entry.merge_into) << '\n';
+    }
+    return write_text_file(path, text.str());
+}
+
+bool read_entries(const fs::path& path, std::vector<InstallEntry>& entries)
+{
+    std::ifstream stream(path.string());
+    if (!stream) {
+        return false;
+    }
+
+    // The count is what lets a journal cut short by a damaged write tell itself
+    // apart from a complete one. Restoring only the entries that survived would
+    // drop the rest of the old installation when the folder is removed.
+    std::string header;
+    if (!std::getline(stream, header)) {
+        return false;
+    }
+
+    std::istringstream head(header);
+    std::string label;
+    size_t count = 0;
+    if (!(head >> label >> count) || label != "entries" || count == 0 || count > 4096) {
+        return false;
+    }
+
+    std::string line;
+    while (std::getline(stream, line)) {
+        std::istringstream reader(line);
+        int old_existed = 0;
+        InstallEntry entry;
+        if (!(reader >> old_existed >> std::quoted(entry.name)
+                >> std::quoted(entry.staged) >> std::quoted(entry.merge_into))) {
+            return false;
+        }
+        if (!is_plain_name(entry.name)
+            || (!entry.staged.empty() && !is_plain_name(entry.staged))
+            || !is_plain_target(entry.merge_into)) {
+            return false;
+        }
+        entry.old_existed = old_existed != 0;
+        // A new entry always has a staged copy; without one there is nothing to
+        // compare an old copy against before the installed path is cleared.
+        if (!entry.old_existed && entry.staged.empty()) {
+            return false;
+        }
+        entries.push_back(std::move(entry));
+        if (entries.size() > count) {
+            return false;
+        }
+    }
+
+    if (stream.bad()) {
+        return false;
+    }
+
+    return entries.size() == count;
+}
+
+// Removes a journal folder, its staging and its previous copies. The marker
+// goes last, so a process or a power loss that stops the removal early leaves a
+// folder the next recovery still recognises instead of one it must refuse.
+bool remove_transaction_dir(const fs::path& dir, std::string* error)
+{
+    std::error_code ec;
+
+    for (const char* name : { "staging", "previous", "entries", "entries.tmp",
+             "state", "state.tmp", "marker.tmp" }) {
+        ec.clear();
+        fs::remove_all(dir / name, ec);
+        if (ec) {
+            if (error != nullptr) {
+                *error = "Cannot remove " + (dir / name).string() + ": " + ec.message();
+            }
+            return false;
+        }
+    }
+
+    ec.clear();
+    fs::remove_all(dir / "marker", ec);
+    if (ec) {
+        if (error != nullptr) {
+            *error = "Cannot remove " + (dir / "marker").string() + ": " + ec.message();
+        }
+        return false;
+    }
+
+    ec.clear();
+    fs::remove(dir, ec);
+    if (ec) {
+        if (error != nullptr) {
+            *error = "Cannot remove " + dir.string() + ": " + ec.message();
+        }
+        return false;
+    }
+
+    return true;
+}
+
+bool move_entry(const fs::path& from, const fs::path& to, const std::string& action)
+{
+    std::error_code ec;
+    fs::rename(from, to, ec);
+    if (ec) {
+        return fail("Cannot " + action + " " + from.string() + ": " + ec.message());
+    }
+    return true;
+}
+
+// Copies what the new folder does not have from the old one: the saves, the
+// backups the player made and the language packs they installed. A link is
+// never followed, and a file the new installation carries keeps its version.
+bool merge_missing(const fs::path& source, const fs::path& target)
+{
+    std::error_code ec;
+    if (!fs::exists(source, ec)) {
+        if (ec) {
+            return fail("Cannot inspect " + source.string() + ": " + ec.message());
+        }
+        return true;
+    }
+
+    const fs::file_status source_status = fs::symlink_status(source, ec);
+    if (ec) {
+        return fail("Cannot inspect " + source.string() + ": " + ec.message());
+    }
+    if (fs::is_symlink(source_status)) {
+        return true;
+    }
+
+    if (!fs::is_directory(source_status)) {
+        if (fs::exists(target, ec)) {
+            ec.clear();
+            return true;
+        }
+        ec.clear();
+        fs::create_directories(target.parent_path(), ec);
+        ec.clear();
+
+        std::ifstream input(source.string(), std::ios::binary);
+        if (!input) {
+            return fail("Cannot read " + source.string() + ".");
+        }
+        std::ofstream output(target.string(), std::ios::binary | std::ios::trunc);
+        if (!output) {
+            return fail("Cannot write " + target.string() + ". The device may be out of storage.");
+        }
+
+        std::vector<char> block(64 * 1024);
+        while (input) {
+            input.read(block.data(), static_cast<std::streamsize>(block.size()));
+            const std::streamsize read = input.gcount();
+            if (read <= 0) {
+                break;
+            }
+            output.write(block.data(), read);
+            if (!output) {
+                return fail("Cannot write " + target.string() + ". The device may be out of storage.");
+            }
+        }
+
+        output.close();
+        if (!output) {
+            return fail("Cannot write " + target.string() + ". The device may be out of storage.");
+        }
+        return true;
+    }
+
+    if (!fs::exists(target, ec)) {
+        ec.clear();
+        fs::create_directories(target, ec);
+        if (ec) {
+            return fail("Cannot create " + target.string() + ": " + ec.message());
+        }
+    }
+
+    fs::directory_iterator child(source, ec);
+    const fs::directory_iterator last;
+    while (!ec && child != last) {
+        const fs::path path = child->path();
+        child.increment(ec);
+        if (!merge_missing(path, target / path.filename())) {
+            return false;
+        }
+    }
+    if (ec) {
+        return fail("Cannot read " + source.string() + ": " + ec.message());
+    }
+
+    return true;
+}
+
+// Puts the old installation back: the new entries that were moved in are
+// removed, then the old ones are moved out of the journal. `restoring` is
+// written once the new entries are gone, so a crash part way can resume without
+// clearing the same paths again.
+bool rollback_transaction(InstallTransaction& txn)
+{
+    std::error_code ec;
+    const std::string state = read_transaction_state(txn.dir);
+
+    if (state != "restoring") {
+        for (const InstallEntry& entry : txn.entries) {
+            if (entry.old_existed || entry.staged.empty()) {
+                continue;
+            }
+
+            ec.clear();
+            if (fs::exists(txn.staging / entry.staged, ec)) {
+                ec.clear();
+                continue; // still staged, so it was never moved in
+            }
+            ec.clear();
+
+            fs::remove_all(txn.root / entry.name, ec);
+            if (ec) {
+                return fail("Cannot clear " + (txn.root / entry.name).string() + ": " + ec.message());
+            }
+        }
+
+        if (!write_text_file(txn.dir / "state", "restoring\n")) {
+            return false;
+        }
+    }
+
+    for (const InstallEntry& entry : txn.entries) {
+        if (!entry.old_existed) {
+            continue;
+        }
+
+        const fs::path old_path = txn.previous / entry.name;
+        const fs::path current = txn.root / entry.name;
+
+        ec.clear();
+        if (!fs::exists(old_path, ec)) {
+            ec.clear();
+            continue; // restored by an earlier run
+        }
+        ec.clear();
+
+        fs::remove_all(current, ec);
+        if (ec) {
+            return fail("Cannot clear " + current.string() + ": " + ec.message());
+        }
+        if (!move_entry(old_path, current, "restore")) {
+            return false;
+        }
+    }
+
+    // The restored entries have to be on the disk before the state that says
+    // they are, or a power loss can report a finished rollback the folder does
+    // not hold.
+    sync_directory(txn.root);
+
+    if (!write_text_file(txn.dir / "state", "rollback\n")) {
+        return false;
+    }
+
+    std::string cleanup_error;
+    if (!remove_transaction_dir(txn.dir, &cleanup_error)) {
+        return fail(cleanup_error);
+    }
+
+    return true;
+}
+
+bool read_and_check_entries(InstallTransaction& txn)
+{
+    if (!read_entries(txn.dir / "entries", txn.entries)) {
+        return fail("The installation journal in " + txn.dir.string()
+            + " cannot be read, so the installation it holds was left untouched.");
+    }
+    return true;
+}
+
+// Finishes or rolls back an installation the app stopped before it ended,
+// decided by the state the journal last reached.
+bool recover_transaction(InstallTransaction& txn)
+{
+    std::error_code ec;
+
+    if (!is_transaction_dir(txn.dir)) {
+        const fs::file_status status = fs::symlink_status(txn.dir, ec);
+        if (ec) {
+            return fail("Cannot inspect " + txn.dir.string() + ": " + ec.message());
+        }
+
+        if (fs::is_directory(status) && !fs::is_symlink(status)) {
+            // A kill between creating the folder and writing its marker leaves
+            // an empty folder, which holds nothing of the player's.
+            ec.clear();
+            if (fs::is_empty(txn.dir, ec) && !ec) {
+                ec.clear();
+                fs::remove(txn.dir, ec);
+                if (ec) {
+                    return fail("Cannot remove " + txn.dir.string() + ": " + ec.message());
+                }
+                return true;
+            }
+        }
+
+        return fail(txn.dir.string()
+            + " is not an installation journal this launcher wrote. It was left untouched.");
+    }
+
+    const std::string state = read_transaction_state(txn.dir);
+
+    if (state == "committed") {
+        if (!fs::exists(txn.root, ec)) {
+            return fail("The installation journal in " + txn.dir.string()
+                + " says the installation finished, but " + txn.root.string()
+                + " is missing. Its files are kept at " + txn.dir.string() + ".");
+        }
+        ec.clear();
+
+        std::string cleanup_error;
+        if (!remove_transaction_dir(txn.dir, &cleanup_error)) {
+            return fail(cleanup_error);
+        }
+        return true;
+    }
+
+    if (state == "rollback") {
+        // The old installation was already restored; only the journal is left.
+        std::string cleanup_error;
+        if (!remove_transaction_dir(txn.dir, &cleanup_error)) {
+            return fail(cleanup_error);
+        }
+        return true;
+    }
+
+    if (state.empty() || state == "staging") {
+        if (fs::exists(txn.previous, ec)) {
+            return fail("The installation journal in " + txn.dir.string()
+                + " holds an old copy but does not say how to put it back. It was left untouched.");
+        }
+        ec.clear();
+
+        std::string cleanup_error;
+        if (!remove_transaction_dir(txn.dir, &cleanup_error)) {
+            return fail(cleanup_error);
+        }
+        return true;
+    }
+
+    if (state != "commit" && state != "restoring") {
+        return fail("The installation journal in " + txn.dir.string()
+            + " carries a state this launcher does not know. It was left untouched.");
+    }
+
+    if (!read_and_check_entries(txn)) {
+        return false;
+    }
+
+    if (!rollback_transaction(txn)) {
+        return fail(last_error_text() + " The old installation is kept at "
+            + txn.dir.string() + ".");
+    }
+
+    return true;
+}
+
+bool begin_transaction(const fs::path& root, InstallTransaction& txn)
+{
+    txn = InstallTransaction();
+    txn.root = normalize_install_root(root);
+    txn.dir = transaction_path(txn.root);
+    txn.staging = txn.dir / "staging";
+    txn.previous = txn.dir / "previous";
+
+    std::error_code ec;
+    const bool exists = fs::exists(txn.dir, ec);
+    if (ec) {
+        return fail("Cannot inspect " + txn.dir.string() + ": " + ec.message());
+    }
+
+    if (exists && !recover_transaction(txn)) {
+        return false;
+    }
+
+    ec.clear();
+    if (!fs::create_directory(txn.dir, ec)) {
+        return fail("Cannot create " + txn.dir.string() + ": "
+            + (ec ? ec.message() : std::string("the folder already exists")) + ".");
+    }
+
+    if (!write_text_file(txn.dir / "marker", std::string(kTransactionMarker) + "\n")
+        || !write_text_file(txn.dir / "state", "staging\n")) {
+        std::string cleanup_error;
+        remove_transaction_dir(txn.dir, &cleanup_error);
+        return false;
+    }
+
+    fs::create_directories(txn.staging, ec);
+    if (ec) {
+        fail("Cannot create " + txn.dir.string() + ": " + ec.message());
+        std::string cleanup_error;
+        remove_transaction_dir(txn.dir, &cleanup_error);
+        return false;
+    }
+
+    return true;
+}
+
+bool transaction_has_entry(const std::vector<InstallEntry>& entries, const std::string& name)
+{
+    return std::any_of(entries.begin(), entries.end(), [&name](const InstallEntry& entry) {
+        return lower_ascii(entry.name) == lower_ascii(name);
+    });
+}
+
+// Writes what the commit will replace: every staged top-level entry, and every
+// top-level entry of the installation that is not one of them. The old copies
+// are moved aside rather than deleted, and what the new file does not carry is
+// merged back from them afterwards.
+bool prepare_entries(InstallTransaction& txn, int32_t game)
+{
+    std::error_code ec;
+
+    fs::directory_iterator staged(txn.staging, ec);
+    const fs::directory_iterator last;
+    while (!ec && staged != last) {
+        const fs::path path = staged->path();
+        staged.increment(ec);
+        const std::string name = path.filename().string();
+        if (!is_plain_name(name)) {
+            return fail("The installation holds a name it cannot write down: " + name + ".");
+        }
+
+        ec.clear();
+        const bool directory = fs::is_directory(path, ec);
+        if (ec) {
+            return fail("Cannot inspect " + path.string() + ": " + ec.message());
+        }
+        ec.clear();
+
+        // A staged name the installation already carries replaces it, so the
+        // old copy has to be moved aside like any other before it is written.
+        const bool old_existed = fs::exists(txn.root / name, ec);
+        if (ec) {
+            return fail("Cannot inspect " + (txn.root / name).string() + ": " + ec.message());
+        }
+        ec.clear();
+
+        txn.entries.push_back({ name, name, directory ? name : std::string(), old_existed });
+    }
+    if (ec) {
+        return fail("Cannot read " + txn.staging.string() + ": " + ec.message());
+    }
+
+    ec.clear();
+    fs::directory_iterator existing(txn.root, ec);
+    while (!ec && existing != last) {
+        const fs::path path = existing->path();
+        existing.increment(ec);
+        const std::string name = path.filename().string();
+        if (!is_plain_name(name) || transaction_has_entry(txn.entries, name)) {
+            continue;
+        }
+
+        ec.clear();
+        const bool directory = fs::is_directory(path, ec);
+        if (ec) {
+            return fail("Cannot inspect " + path.string() + ": " + ec.message());
+        }
+        ec.clear();
+
+        txn.entries.push_back({ name, std::string(), directory ? name : std::string(), true });
+    }
+    if (ec) {
+        return fail("Cannot read " + txn.root.string() + ": " + ec.message());
+    }
+
+    // Fallout 2's patch archive must not survive in a Fallout 1 folder.
+    if (game == LAUNCHER_GAME_FALLOUT1 && !transaction_has_entry(txn.entries, "patch000.dat")) {
+        ec.clear();
+        if (fs::exists(txn.root / "patch000.dat", ec)) {
+            ec.clear();
+            for (const char* name : { "patch000.dat", "PATCH000.DAT" }) {
+                if (fs::exists(txn.root / name, ec)) {
+                    ec.clear();
+                    txn.entries.push_back({ name, std::string(), std::string(), true });
+                    break;
+                }
+            }
+        }
+    }
+
+    // An older layout kept SAVEGAME at the root. It is merged into the folder
+    // the new layout reads rather than left behind in the old one.
+    const std::string new_saves = savegame_root(txn.staging).lexically_relative(txn.staging).generic_string();
+    if (!new_saves.empty() && new_saves != "SAVEGAME") {
+        for (const char* name : { "SAVEGAME", "Savegame" }) {
+            ec.clear();
+            if (!fs::exists(txn.root / name, ec) || transaction_has_entry(txn.entries, name)) {
+                continue;
+            }
+            ec.clear();
+            txn.entries.push_back({ name, std::string(), new_saves, true });
+            break;
+        }
+    }
+
+    std::sort(txn.entries.begin(), txn.entries.end(),
+        [](const InstallEntry& left, const InstallEntry& right) {
+            return lower_ascii(left.name) < lower_ascii(right.name);
+        });
+
+    if (!write_entries(txn.dir / "entries", txn.entries)) {
+        return false;
+    }
+    return write_text_file(txn.dir / "state", "commit\n");
+}
+
+enum class CommitResult {
+    Ok,
+    Failed,
+};
+
+CommitResult rollback_after_failure(InstallTransaction& txn, const std::string& reason)
+{
+    const std::string message = reason.empty()
+        ? "The installation could not be completed."
+        : reason;
+
+    if (!rollback_transaction(txn)) {
+        fail(message + " The old installation is kept at " + txn.dir.string()
+            + " but could not be restored automatically.");
+    } else {
+        fail(message);
+    }
+
+    return CommitResult::Failed;
+}
+
+// Swaps the staged installation in: the old top-level entries go to the
+// journal, the new ones come out of it, what the new one does not carry is
+// merged back, and only then is the commit written. Any failure before that
+// point rolls the old installation back.
+CommitResult commit_transaction(InstallTransaction& txn, int32_t game)
+{
+    std::error_code ec;
+    fs::create_directories(txn.previous, ec);
+    if (ec) {
+        return rollback_after_failure(txn, "Cannot create " + txn.previous.string()
+                + ": " + ec.message());
+    }
+
+    for (const InstallEntry& entry : txn.entries) {
+        if (!entry.old_existed) {
+            continue;
+        }
+        if (!move_entry(txn.root / entry.name, txn.previous / entry.name, "keep")) {
+            return rollback_after_failure(txn, last_error_text());
+        }
+    }
+
+    for (const InstallEntry& entry : txn.entries) {
+        if (entry.staged.empty()) {
+            continue;
+        }
+        if (!move_entry(txn.staging / entry.staged, txn.root / entry.name, "install")) {
+            return rollback_after_failure(txn, last_error_text());
+        }
+    }
+
+    for (const InstallEntry& entry : txn.entries) {
+        if (!entry.old_existed) {
+            continue;
+        }
+
+        ec.clear();
+        const fs::path source = txn.previous / entry.name;
+        const fs::file_status status = fs::symlink_status(source, ec);
+        if (ec && ec != std::errc::no_such_file_or_directory) {
+            return rollback_after_failure(txn, "Cannot inspect " + source.string()
+                    + ": " + ec.message());
+        }
+        if (ec || !fs::is_directory(status)) {
+            ec.clear();
+            // A file the new installation does not carry - a note or anything
+            // else the player keeps beside the game - is put back rather than
+            // dropped with the old copy.
+            if (entry.staged.empty()) {
+                if (!move_entry(txn.previous / entry.name, txn.root / entry.name, "restore")) {
+                    return rollback_after_failure(txn, last_error_text());
+                }
+            }
+            continue;
+        }
+
+        const fs::path target = entry.merge_into.empty()
+            ? txn.root / entry.name
+            : txn.root / fs::path(entry.merge_into);
+        if (!merge_missing(source, target)) {
+            return rollback_after_failure(txn, last_error_text());
+        }
+    }
+
+    const InstallLayout layout = detect_layout(txn.root);
+    if (!layout_is_complete(layout, game)) {
+        return rollback_after_failure(txn, "Some game files are missing after installation: "
+                + describe_missing(layout, game) + ".");
+    }
+
+    ensure_save_directories(txn.root);
+
+    // The new files have to be on the disk before the journal says the commit
+    // happened, or recovery can finish an installation whose renames never
+    // reached it and delete the only old copy.
+    sync_directory(txn.root);
+
+    if (!write_text_file(txn.dir / "state", "committed\n")) {
+        return rollback_after_failure(txn, last_error_text());
+    }
+
+    // The installation is committed. If the cleanup cannot finish, the marker
+    // and the committed state stay behind and the next recovery removes them.
+    std::string cleanup_error;
+    remove_transaction_dir(txn.dir, &cleanup_error);
+
+    return CommitResult::Ok;
+}
+
+bool recover_install(const fs::path& root)
+{
+    const fs::path normalized = normalize_install_root(root);
+    InstallTransaction txn;
+    txn.root = normalized;
+    txn.dir = transaction_path(normalized);
+    txn.staging = txn.dir / "staging";
+    txn.previous = txn.dir / "previous";
+
+    std::error_code ec;
+    const bool exists = fs::exists(txn.dir, ec);
+    if (ec) {
+        return fail("Cannot inspect " + txn.dir.string() + ": " + ec.message());
+    }
+    if (!exists) {
+        return true;
+    }
+
+    return recover_transaction(txn);
+}
+
 // The one installation path for every container: the same game validation,
 // extraction and configuration, told what the files came from for its messages.
 int install_source(Source& source, const fs::path& destination, const LauncherOptions& options,
@@ -1278,36 +2047,19 @@ int install_source(Source& source, const fs::path& destination, const LauncherOp
     g_progress_done.store(0);
     g_progress_total.store(std::max<uint64_t>(total_bytes, 1));
 
-    // The new installation is built beside the one the player has and swapped in
-    // when it is complete, so an import that fails half way leaves the
-    // installation it would have replaced exactly as it was.
-    const fs::path staging = destination.parent_path()
-        / (destination.filename().string() + ".installing");
-    const fs::path previous = destination.parent_path()
-        / (destination.filename().string() + ".previous");
-
-    std::error_code ec;
-    fs::remove_all(staging, ec);
-    ec.clear();
-    fs::remove_all(previous, ec);
-    ec.clear();
-    fs::create_directories(staging, ec);
-    if (ec) {
-        fail("Cannot create " + staging.string() + ". The device may be out of storage.");
+    // The new files are written into a journal folder beside the installation
+    // and swapped in when they are complete, so a failed or interrupted import
+    // leaves the installation the player has exactly as it was.
+    InstallTransaction txn;
+    if (!begin_transaction(destination, txn)) {
         return LAUNCHER_ERROR;
     }
 
-    // The player's data moved into the new installation so far, as the folder it
-    // came from and the folder it went to, both relative to their installation:
-    // a failure from here on puts it back where it was.
-    std::vector<std::pair<fs::path, fs::path>> carried;
+    const fs::path staging = txn.staging;
 
-    auto abandon = [&carried, &staging, &destination, &ec]() {
-        for (const auto& moved : carried) {
-            move_folder(staging / moved.second, destination / moved.first);
-        }
-        fs::remove_all(staging, ec);
-        ec.clear();
+    auto discard = [&txn]() {
+        std::string cleanup_error;
+        remove_transaction_dir(txn.dir, &cleanup_error);
     };
 
     uint32_t extracted = 0;
@@ -1333,7 +2085,7 @@ int install_source(Source& source, const fs::path& destination, const LauncherOp
         set_status("Installing " + relative + "...");
 
         if (!read_source_file(source, file, staging / fs::path(relative))) {
-            abandon();
+            discard();
             return LAUNCHER_ERROR;
         }
 
@@ -1343,7 +2095,7 @@ int install_source(Source& source, const fs::path& destination, const LauncherOp
     source.archive.close();
 
     if (extracted == 0) {
-        abandon();
+        discard();
         fail(std::string("The ") + kind + " didn't contain any game files to install.");
         return LAUNCHER_ERROR;
     }
@@ -1351,72 +2103,20 @@ int install_source(Source& source, const fs::path& destination, const LauncherOp
     set_status("Checking game data...");
     InstallLayout layout = detect_layout(staging);
     if (!layout_is_complete(layout, options.game)) {
-        abandon();
+        discard();
         fail("Some game files are missing after extraction: " + describe_missing(layout, options.game) + ".");
         return LAUNCHER_ERROR;
     }
 
-    // The player's saves, and the backups they made, are carried into the new
-    // installation rather than replaced with it. The saves go to the folder the
-    // new installation keeps them in, which an older one may have named
-    // differently.
-    const bool had_install = fs::exists(destination, ec);
-    ec.clear();
-
-    auto carry = [&carried, &staging, &destination, &abandon, &ec](
-                     const fs::path& from, const fs::path& to) {
-        if (!fs::exists(from, ec)) {
-            ec.clear();
-            return true;
-        }
-        ec.clear();
-        if (!move_folder(from, to)) {
-            abandon();
-            fail("Cannot keep " + from.string() + ".");
-            return false;
-        }
-        carried.push_back({ from.lexically_relative(destination), to.lexically_relative(staging) });
-        return true;
-    };
-
-    if (!carry(savegame_root(destination), savegame_root(staging))) {
-        return LAUNCHER_ERROR;
-    }
-    if (!carry(destination / "Backups", staging / "Backups")) {
-        return LAUNCHER_ERROR;
-    }
-
-    // A language pack the player installed is theirs too: a folder under
-    // `data/text` that the new installation does not carry is moved across
-    // rather than dropped with the old one.
-    if (had_install) {
-        const InstallLayout old_layout = detect_layout(destination);
-        const std::string old_data = old_layout.data_folder.empty() ? "data" : old_layout.data_folder;
-        const std::string new_data = layout.data_folder.empty() ? "data" : layout.data_folder;
-
-        fs::directory_iterator child(destination / old_data / "text", ec);
-        const fs::directory_iterator last;
-        while (!ec && child != last) {
-            const fs::path folder = child->path();
-            child.increment(ec);
-            if (!fs::is_directory(folder)) {
-                continue;
-            }
-            if (fs::exists(staging / new_data / "text" / folder.filename())) {
-                continue;
-            }
-            if (!carry(folder, staging / new_data / "text" / folder.filename())) {
-                return LAUNCHER_ERROR;
-            }
-        }
-        ec.clear();
-    }
+    // The player's saves, the backups they made and the language packs they
+    // installed are merged back from the old installation at the commit, rather
+    // than carried here: the journal already holds the old copies.
 
     ensure_save_directories(staging);
 
     set_status("Writing configuration...");
     if (!write_configs(staging, layout, options)) {
-        abandon();
+        discard();
         return LAUNCHER_ERROR;
     }
 
@@ -1427,30 +2127,14 @@ int install_source(Source& source, const fs::path& destination, const LauncherOp
         fs::remove(staging / "patch000.dat", remove_ec);
     }
 
-    // The old installation is kept until the new one is in place: a rename that
-    // fails leaves it, with the player's data, where it was.
-    if (had_install) {
-        fs::rename(destination, previous, ec);
-        if (ec) {
-            abandon();
-            fail("Cannot replace " + destination.string() + ".");
-            return LAUNCHER_ERROR;
-        }
-    }
-
-    fs::rename(staging, destination, ec);
-    if (ec) {
-        if (had_install) {
-            std::error_code restore_ec;
-            fs::rename(previous, destination, restore_ec);
-        }
-        abandon();
-        fail("Cannot replace " + destination.string() + ".");
+    if (!prepare_entries(txn, options.game)) {
+        discard();
         return LAUNCHER_ERROR;
     }
 
-    if (had_install) {
-        fs::remove_all(previous, ec);
+    set_status("Finishing installation...");
+    if (commit_transaction(txn, options.game) != CommitResult::Ok) {
+        return LAUNCHER_ERROR;
     }
 
     g_progress_done.store(g_progress_total.load());
@@ -1824,6 +2508,22 @@ int32_t launcher_save_kind(const char* name)
         return LAUNCHER_SAVE_BACKGROUND;
     }
     return LAUNCHER_SAVE_MANUAL;
+}
+
+int launcher_recover_install(const char* install_dir)
+{
+    clear_messages();
+
+    if (install_dir == NULL || install_dir[0] == '\0') {
+        fail("No install folder was provided.");
+        return LAUNCHER_ERROR;
+    }
+
+    if (!recover_install(fs::path(install_dir))) {
+        return LAUNCHER_ERROR;
+    }
+
+    return LAUNCHER_OK;
 }
 
 int launcher_install_zip(const char* zip_path, const char* install_dir, const LauncherOptions* options)

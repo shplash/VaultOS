@@ -1382,7 +1382,7 @@ int main()
         CHECK(file_contains(install / "data" / "SAVEGAME" / "SLOT01" / "SAVE.DAT", "kept-save"));
         CHECK(file_contains(install / "data" / "text" / "FRANCAIS" / "game.msg", "kept-pack"));
         CHECK(file_contains(install / "Backups" / "one.zip", "kept-backup"));
-        CHECK(!fs::exists(fs::path(install.string() + ".installing")));
+        CHECK(!fs::exists(fs::path(install.string() + ".vaultos-install")));
         CHECK(!fs::exists(fs::path(install.string() + ".previous")));
     }
 
@@ -1414,7 +1414,75 @@ int main()
 
         CHECK(file_contains(install / "master.dat", "kept-master"));
         CHECK(file_contains(install / "data" / "SAVEGAME" / "SLOT01" / "SAVE.DAT", "kept-save"));
-        CHECK(!fs::exists(fs::path(install.string() + ".installing")));
+        CHECK(!fs::exists(fs::path(install.string() + ".vaultos-install")));
+    }
+
+    // An installation at the root of Documents replaces only the game's own
+    // top-level entries: the Fallout 2 folder, VaultOS data and unrelated files
+    // beside them stay where they are.
+    {
+        const fs::path documents = root / "shared documents";
+        write_file(documents / "Fallout2" / "master.dat", "second-game");
+        write_file(documents / "VaultOS" / "fallout1-log.txt", "log");
+        write_file(documents / "notes.txt", "notes");
+
+        const fs::path iso = root / "Fallout into shared documents.iso";
+        write_file(iso, build_iso({
+            { "master.dat", "shared-master" },
+            { "critter.dat", "shared-critter" },
+            { "data/art/tiles.trx", "shared-tiles" },
+        }, {}));
+
+        LauncherOptions options = options_for(LAUNCHER_GAME_FALLOUT1);
+        CHECK(launcher_install_zip(iso.string().c_str(), documents.string().c_str(), &options)
+            == LAUNCHER_OK);
+        CHECK(file_contains(documents / "master.dat", "shared-master"));
+        CHECK(file_contains(documents / "Fallout2" / "master.dat", "second-game"));
+        CHECK(file_contains(documents / "VaultOS" / "fallout1-log.txt", "log"));
+        CHECK(file_contains(documents / "notes.txt", "notes"));
+        CHECK(!fs::exists(fs::path(documents.string() + ".vaultos-install")));
+    }
+
+    // A journal left by an installation that stopped in the middle is rolled
+    // back when the launcher next starts, and the old game file comes back.
+    {
+        const fs::path install = root / "Fallout recovered";
+        LauncherOptions options = options_for(LAUNCHER_GAME_FALLOUT1);
+        const fs::path iso = root / "Fallout to recover.iso";
+        write_file(iso, build_iso({
+            { "master.dat", "old-master" },
+            { "critter.dat", "old-critter" },
+            { "data/art/tiles.trx", "old-tiles" },
+        }, {}));
+        CHECK(launcher_install_zip(iso.string().c_str(), install.string().c_str(), &options)
+            == LAUNCHER_OK);
+
+        const fs::path journal = fs::path(install.string() + ".vaultos-install");
+        write_file(journal / "marker", "VaultOS install transaction\n");
+        write_file(journal / "state", "commit\n");
+        write_file(journal / "entries", "entries 1\n1 \"master.dat\" \"\" \"\"\n");
+        write_file(journal / "previous" / "master.dat", "old-master");
+        write_file(install / "master.dat", "half-master");
+
+        CHECK(launcher_recover_install(install.string().c_str()) == LAUNCHER_OK);
+        CHECK(file_contains(install / "master.dat", "old-master"));
+        CHECK(!fs::exists(journal));
+    }
+
+    // A journal naming a folder outside the installation is refused and left
+    // untouched, rather than acted on.
+    {
+        const fs::path install = root / "Fallout with a bad journal";
+        write_file(install / "master.dat", "kept-master");
+
+        const fs::path journal = fs::path(install.string() + ".vaultos-install");
+        write_file(journal / "marker", "VaultOS install transaction\n");
+        write_file(journal / "state", "commit\n");
+        write_file(journal / "entries", "entries 1\n1 \"../outside\" \"\" \"\"\n");
+
+        CHECK(launcher_recover_install(install.string().c_str()) == LAUNCHER_ERROR);
+        CHECK(fs::exists(journal));
+        CHECK(file_contains(install / "master.dat", "kept-master"));
     }
 
     // An image with no filesystem, and a sheet pointing outside its own folder,

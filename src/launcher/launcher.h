@@ -119,6 +119,11 @@ int32_t launcher_save_kind(const char* name);
 // otherwise.
 int launcher_install_zip(const char* zip_path, const char* install_dir, const LauncherOptions* options);
 
+// Finishes or rolls back an installation the app stopped before it completed.
+// Safe to call when there is nothing to recover. Returns LAUNCHER_OK when the
+// installation is usable and LAUNCHER_ERROR when it could not be repaired.
+int launcher_recover_install(const char* install_dir);
+
 // Rewrites `fallout.cfg` and `f1_res.ini` for an existing installation.
 int launcher_write_options(const char* install_dir, const LauncherOptions* options);
 
