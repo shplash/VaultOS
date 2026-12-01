@@ -988,11 +988,16 @@ final class LauncherModel: ObservableObject {
     var launchSlot: Int?
 
     func refreshSaves() {
+        let known = saveFolders[selectedGame].flatMap {
+            LauncherModel.hasSlots(in: $0) ? $0 : nil
+        }
         let folder = LauncherModel.saveFolder(installDirectory: installDirectory,
                                               game: selectedGame,
-                                              known: saveFolders[selectedGame])
+                                              known: known)
         if let folder = folder {
             saveFolders[selectedGame] = folder
+        } else {
+            saveFolders.removeValue(forKey: selectedGame)
         }
 
         let found = LauncherModel.readSaves(folder: folder)
@@ -1000,11 +1005,11 @@ final class LauncherModel: ObservableObject {
         // A folder that cannot be listed for a moment is not an empty one: the
         // same game's list stands until it can be read again, and another
         // game's list is never left in its place.
-        if folder != nil && found.isEmpty && !saves.isEmpty && savesGame == selectedGame {
+        if found == nil && savesGame == selectedGame {
             return
         }
 
-        saves = found
+        saves = found ?? []
         savesGame = selectedGame
 
         let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].path
@@ -1016,7 +1021,13 @@ final class LauncherModel: ObservableObject {
                                                                             game: selectedGame,
                                                                             known: nil) {
             let folder = root.appendingPathComponent(String(format: "SLOT%02d", save.slot), isDirectory: true)
-            try? FileManager.default.removeItem(at: folder)
+
+            do {
+                try FileManager.default.removeItem(at: folder)
+            } catch {
+                errorMessage = "The save could not be removed."
+                return
+            }
         }
 
         // The save is gone from the list at once, so the row does not show it
@@ -1043,14 +1054,14 @@ final class LauncherModel: ObservableObject {
             return folder
         }
 
-        if let folder = candidates.first {
+        if let folder = folders(in: installDirectory, depth: 2).first(where: {
+            $0.lastPathComponent.caseInsensitiveCompare("SAVEGAME") == .orderedSame
+                && hasSlots(in: $0)
+        }) {
             return folder
         }
 
-        return folders(in: installDirectory, depth: 2).first {
-            $0.lastPathComponent.caseInsensitiveCompare("SAVEGAME") == .orderedSame
-                && hasSlots(in: $0)
-        }
+        return candidates.first
     }
 
     private static func hasSlots(in folder: URL) -> Bool {
@@ -1110,13 +1121,16 @@ final class LauncherModel: ObservableObject {
     /// save, and converting one the engine cannot hold would trap.
     private static let saveSlots = 1...10
 
-    private static func readSaves(folder: URL?) -> [LauncherSave] {
-        guard let root = folder,
-              let entries = try? FileManager.default.contentsOfDirectory(
-                at: root,
-                includingPropertiesForKeys: [.contentModificationDateKey],
-                options: [.skipsHiddenFiles]) else {
+    private static func readSaves(folder: URL?) -> [LauncherSave]? {
+        guard let root = folder else {
             return []
+        }
+
+        guard let entries = try? FileManager.default.contentsOfDirectory(
+            at: root,
+            includingPropertiesForKeys: [.contentModificationDateKey],
+            options: [.skipsHiddenFiles]) else {
+            return nil
         }
 
         var result: [LauncherSave] = []
