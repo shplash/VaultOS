@@ -5,6 +5,7 @@
 #include "animation.h"
 #include "audio_engine.h"
 #include "color.h"
+#include "critter.h"
 #include "delay.h"
 #include "dinput.h"
 #include "draw.h"
@@ -214,23 +215,11 @@ static bool glowWants(Object* object)
         // offers when the pointer is over them.
         return true;
     case OBJ_TYPE_CRITTER:
-        return (object->data.critter.combat.results & DAM_DEAD) != 0;
-    case OBJ_TYPE_SCENERY: {
-        // Doors, and the levers and switches placed as generic scenery. Stairs,
-        // elevators and ladders travel rather than sit there, and a proto the
-        // game cannot use is scenery only.
-        Proto* proto;
-        if (protoGetProto(object->pid, &proto) == -1) {
-            return false;
-        }
-
-        if (proto->scenery.type != SCENERY_TYPE_DOOR
-            && proto->scenery.type != SCENERY_TYPE_GENERIC) {
-            return false;
-        }
-
+        return critterIsDead(object);
+    case OBJ_TYPE_SCENERY:
+        // Every piece of scenery the game itself offers a use action on: doors,
+        // levers and switches, stairs, elevators and ladder hatches.
         return _obj_action_can_use(object);
-    }
     default:
         return false;
     }
@@ -345,29 +334,48 @@ static void glowNearbyItems()
         Object* object = wanted[index];
         // Refresh the candidates that carry the glow's outline: it is not a
         // game outline, so it is deliberately allowed through the whitelist.
-        if ((object->outline & OUTLINE_TYPE_MASK) == 0) {
-            Rect rect;
-            if (objectSetOutline(object, OUTLINE_TYPE_ITEM, &rect) == 0) {
-                tileWindowRefreshRect(&rect, object->elevation);
-                continue;
-            }
+        if ((object->outline & OUTLINE_TYPE_MASK) != 0) {
+            continue;
         }
 
-        // A corpse the game overrides for its own reasons is left alone, but a
-        // static body merely inherits OBJECT_NO_HIGHLIGHT from its prototype and
-        // would otherwise never glow. Only that default is overruled, and only
-        // for a visible dead critter that has no outline of its own.
-        if (FID_TYPE(object->fid) != OBJ_TYPE_CRITTER
-            || (object->data.critter.combat.results & DAM_DEAD) == 0
-            || (object->flags & OBJECT_HIDDEN) != 0) {
+        Rect rect;
+        if (objectSetOutline(object, OUTLINE_TYPE_ITEM, &rect) == 0) {
+            tileWindowRefreshRect(&rect, object->elevation);
+            continue;
+        }
+
+        // An object the game overrides for its own reasons is left alone, but a
+        // corpse or a container merely inherits OBJECT_NO_HIGHLIGHT from its
+        // prototype and would otherwise never glow. Only that default is
+        // overruled, and only for a visible one that has no outline of its own.
+        if ((object->flags & OBJECT_HIDDEN) != 0) {
+            continue;
+        }
+
+        bool forces;
+        switch (FID_TYPE(object->fid)) {
+        case OBJ_TYPE_CRITTER:
+            forces = critterIsDead(object);
+            break;
+        case OBJ_TYPE_ITEM: {
+            Proto* proto;
+            forces = protoGetProto(object->pid, &proto) == 0
+                && proto->item.type == ITEM_TYPE_CONTAINER;
+            break;
+        }
+        default:
+            forces = false;
+            break;
+        }
+        if (!forces) {
             continue;
         }
 
         object->outline = OUTLINE_TYPE_ITEM;
 
-        Rect corpseRect;
-        objectGetRect(object, &corpseRect);
-        tileWindowRefreshRect(&corpseRect, object->elevation);
+        Rect forcedRect;
+        objectGetRect(object, &forcedRect);
+        tileWindowRefreshRect(&forcedRect, object->elevation);
     }
 }
 
