@@ -67,6 +67,8 @@ static bool mouse_is_hidden;
 static bool mouse_ios_right_click_pending = false;
 static bool mouse_ios_left_click_pending = false;
 
+static int mouse_ios_pending_tap_release;
+
 // Trackpad-style one-finger movement multiplier set by the on-screen slider.
 static double mouse_ios_touch_sensitivity = 1.0;
 
@@ -430,6 +432,7 @@ void mouse_hide()
 
     mouse_ios_right_click_pending = false;
     mouse_ios_left_click_pending = false;
+    mouse_ios_pending_tap_release = 0;
     ios_list_reset();
 
     if (have_mouse) {
@@ -637,9 +640,8 @@ void mouse_info()
     // matching release on the next frame. Without this the button can remain
     // held down while the camera joystick moves the cursor, making the player
     // walk toward it on their own.
-    static int pendingTapRelease;
-    if (pendingTapRelease != 0) {
-        pendingTapRelease = 0;
+    if (mouse_ios_pending_tap_release != 0) {
+        mouse_ios_pending_tap_release = 0;
         mouse_simulate_input(0, 0, 0);
         return;
     }
@@ -656,14 +658,14 @@ void mouse_info()
     if (mouse_ios_left_click_pending) {
         mouse_ios_left_click_pending = false;
         mouse_simulate_input(0, 0, MOUSE_STATE_LEFT_BUTTON_DOWN);
-        pendingTapRelease = MOUSE_STATE_LEFT_BUTTON_DOWN;
+        mouse_ios_pending_tap_release = MOUSE_STATE_LEFT_BUTTON_DOWN;
         return;
     }
 
     if (mouse_ios_right_click_pending) {
         mouse_ios_right_click_pending = false;
         mouse_simulate_input(0, 0, MOUSE_STATE_RIGHT_BUTTON_DOWN);
-        pendingTapRelease = MOUSE_STATE_RIGHT_BUTTON_DOWN;
+        mouse_ios_pending_tap_release = MOUSE_STATE_RIGHT_BUTTON_DOWN;
         return;
     }
 
@@ -701,10 +703,10 @@ void mouse_info()
             if (!ios_direct_touch_active()) {
                 if (gesture.numberOfTouches == 1) {
                     mouse_simulate_input(0, 0, primaryButton);
-                    pendingTapRelease = primaryButton;
+                    mouse_ios_pending_tap_release = primaryButton;
                 } else if (gesture.numberOfTouches == 2) {
                     mouse_simulate_input(0, 0, MOUSE_STATE_RIGHT_BUTTON_DOWN);
-                    pendingTapRelease = MOUSE_STATE_RIGHT_BUTTON_DOWN;
+                    mouse_ios_pending_tap_release = MOUSE_STATE_RIGHT_BUTTON_DOWN;
                 }
                 break;
             }
@@ -724,7 +726,7 @@ void mouse_info()
             } else if (gesture.numberOfTouches == 2) {
                 mouse_set_position(gesture.x, gesture.y);
                 mouse_simulate_input(0, 0, MOUSE_STATE_RIGHT_BUTTON_DOWN);
-                pendingTapRelease = MOUSE_STATE_RIGHT_BUTTON_DOWN;
+                mouse_ios_pending_tap_release = MOUSE_STATE_RIGHT_BUTTON_DOWN;
             }
             break;
         case kLongPress:
@@ -1211,6 +1213,15 @@ static void mouse_clip()
 int mouse_get_buttons()
 {
     return mouse_buttons;
+}
+
+// Drops a click the overlay queued while the game was not taking input, so it
+// is not played as an action when the game next reads the mouse.
+void mouse_ios_discard_clicks()
+{
+    mouse_ios_left_click_pending = false;
+    mouse_ios_right_click_pending = false;
+    mouse_ios_pending_tap_release = 0;
 }
 
 // 0x4B5330

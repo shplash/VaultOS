@@ -38,6 +38,7 @@
 #include "plib/gnw/debug.h"
 #include "plib/gnw/gnw.h"
 #include "plib/gnw/grbuf.h"
+#include "plib/gnw/mouse.h"
 #include "plib/gnw/input.h"
 #include "plib/gnw/memory.h"
 #include "plib/gnw/svga.h"
@@ -2299,6 +2300,7 @@ static int combat_turn(Object* a1, bool a2)
 
         if (a1 == obj_dude) {
             kb_clear();
+            mouse_ios_discard_clicks();
             intface_update_ac(true);
             combat_free_move = 2 * perk_level(PERK_BONUS_MOVE);
             intface_update_move_points(obj_dude->data.critter.combat.ap, combat_free_move);

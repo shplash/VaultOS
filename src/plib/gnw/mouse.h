@@ -62,6 +62,9 @@ double mouse_get_sensitivity();
 // LOOT/RMB button.
 void mouse_ios_right_click();
 void mouse_ios_left_click();
+
+// Drops a click the overlay queued while the game was not taking input.
+void mouse_ios_discard_clicks();
 void mouse_set_ios_touch_sensitivity(double value);
 unsigned int mouse_elapsed_time();
 void mouse_reset_elapsed_time();

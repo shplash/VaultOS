@@ -48,6 +48,8 @@
 
 namespace fallout {
 
+void mouseIosDiscardClicks();
+
 #define CALLED_SHOT_WINDOW_Y (20)
 #define CALLED_SHOT_WINDOW_WIDTH (504)
 #define CALLED_SHOT_WINDOW_HEIGHT (309)
@@ -3243,6 +3245,7 @@ static int _combat_turn(Object* obj, bool a2)
         if (obj == gDude) {
             keyboardReset();
             inputEventQueueReset();
+            mouseIosDiscardClicks();
             interfaceRenderArmorClass(true);
             _combat_free_move = 2 * perkGetRank(gDude, PERK_BONUS_MOVE);
             interfaceRenderActionPoints(gDude->data.critter.combat.ap, _combat_free_move);

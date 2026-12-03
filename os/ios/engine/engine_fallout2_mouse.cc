@@ -1048,6 +1048,14 @@ void mouseIosClick(int state)
     gIosClickButtons |= state;
 }
 
+// Drops a click the overlay queued while the game was not taking input, so it
+// is not played as an action when the game next reads the mouse.
+void mouseIosDiscardClicks()
+{
+    gIosClickButtons = 0;
+    gIosClickRelease = 0;
+}
+
 // 0x4CA698
 void _mouse_simulate_input(int delta_x, int delta_y, int buttons)
 {
