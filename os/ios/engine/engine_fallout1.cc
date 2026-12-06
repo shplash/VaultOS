@@ -407,6 +407,10 @@ void camera_pan(double x, double y)
     place(x, width, targetX);
     place(y, height, targetY);
 
+    // The cursor is saved and restored as a pair: hiding it puts the pixels it
+    // covered back before it moves, or the sprite it drew at every step stays
+    // behind as a trail along the way it went.
+    fallout::mouse_hide();
     fallout::mouse_set_position(targetX, targetY);
 }
 
