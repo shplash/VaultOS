@@ -174,24 +174,26 @@ int GNW_input_init(int use_msec_timer)
     return 0;
 }
 
+
 // 0x4B3390
 void GNW_input_exit()
 {
-    // NOTE: Uninline.
     GNW95_input_exit();
     GNW_mouse_exit();
     GNW_kb_restore();
     dxinput_exit();
 
     FuncPtr curr = bk_list;
+    bk_list = NULL;
     while (curr != NULL) {
         FuncPtr next = curr->next;
         mem_free(curr);
         curr = next;
     }
+    input_get = -1;
+    input_put = 0;
 }
 
-// 0x4B33C8
 int get_input()
 {
     int v3;
@@ -255,8 +257,8 @@ int get_input()
 // 0x4B3418
 void get_input_position(int* x, int* y)
 {
-    *x = input_mx;
-    *y = input_my;
+    if (x != NULL) *x = input_mx;
+    if (y != NULL) *y = input_my;
 }
 
 // 0x4B342C
@@ -324,6 +326,9 @@ void GNW_add_input_buffer(int a1)
         return;
     }
 
+    if (input_put < 0 || input_put >= 40 || input_get < -1 || input_get >= 40) {
+        flush_input_buffer();
+    }
     if (input_put == input_get) {
         return;
     }
@@ -348,7 +353,10 @@ void GNW_add_input_buffer(int a1)
 // 0x4B34E4
 static int get_input_buffer()
 {
-    if (input_get == -1) {
+    if (input_get < 0 || input_get >= 40 || input_put < 0 || input_put >= 40) {
+        if (input_get != -1) {
+            flush_input_buffer();
+        }
         return -1;
     }
 
@@ -378,75 +386,91 @@ void flush_input_buffer()
     input_put = 0;
 }
 
+
 // 0x4B3564
 void GNW_do_bk_process()
 {
-    if (game_paused) {
+    if (game_paused || bk_disabled) {
         return;
     }
-
-    if (bk_disabled) {
-        return;
-    }
-
     bk_process_time = get_time();
 
-    FuncPtr curr = bk_list;
-    FuncPtr* currPtr = &(bk_list);
-
-    while (curr != NULL) {
-        FuncPtr next = curr->next;
+    // Snapshot the callbacks first: a callback may add/remove processes
+    // or exit input entirely, which must not corrupt traversal. Removed
+    // processes are skipped; newly added ones run next round.
+    BackgroundProcess* snapshot[256];
+    int snapshotLength = 0;
+    for (FuncPtr curr = bk_list; curr != NULL && snapshotLength < 256; curr = curr->next) {
+        if ((curr->flags & 1) == 0 && curr->f != NULL) {
+            snapshot[snapshotLength++] = curr->f;
+        }
+    }
+    // Reap flagged removals.
+    FuncPtr* currPtr = &bk_list;
+    while (*currPtr != NULL) {
+        FuncPtr curr = *currPtr;
         if (curr->flags & 1) {
-            *currPtr = next;
-
+            *currPtr = curr->next;
             mem_free(curr);
         } else {
-            curr->f();
             currPtr = &(curr->next);
         }
-        curr = next;
+    }
+
+    for (int index = 0; index < snapshotLength; index++) {
+        if (bk_disabled || game_paused) {
+            break;
+        }
+        bool stillRegistered = false;
+        for (FuncPtr curr = bk_list; curr != NULL; curr = curr->next) {
+            if (curr->f == snapshot[index] && (curr->flags & 1) == 0) {
+                stillRegistered = true;
+                break;
+            }
+        }
+        if (stillRegistered) {
+            snapshot[index]();
+        }
     }
 }
+
 
 // 0x4B35BC
 void add_bk_process(BackgroundProcess* f)
 {
-    FuncPtr fp;
-
-    fp = bk_list;
-    while (fp != NULL) {
-        if (fp->f == f) {
-            if ((fp->flags & 0x01) != 0) {
-                fp->flags &= ~0x01;
-                return;
-            }
-        }
-        fp = fp->next;
+    if (f == NULL) {
+        return;
     }
-
-    fp = (FuncPtr)mem_malloc(sizeof(*fp));
+    for (FuncPtr fp = bk_list; fp != NULL; fp = fp->next) {
+        if (fp->f == f) {
+            fp->flags &= ~0x01;
+            return;
+        }
+    }
+    FuncPtr fp = (FuncPtr)mem_malloc(sizeof(*fp));
+    if (fp == NULL) {
+        return;
+    }
     fp->flags = 0;
     fp->f = f;
     fp->next = bk_list;
     bk_list = fp;
 }
 
+
 // 0x4B360C
 void remove_bk_process(BackgroundProcess* f)
 {
-    FuncPtr fp;
-
-    fp = bk_list;
-    while (fp != NULL) {
+    if (f == NULL) {
+        return;
+    }
+    for (FuncPtr fp = bk_list; fp != NULL; fp = fp->next) {
         if (fp->f == f) {
             fp->flags |= 0x01;
-            return;
         }
-        fp = fp->next;
     }
 }
 
-// 0x4B362C
 void enable_bk()
 {
     bk_disabled = false;
@@ -464,7 +488,7 @@ static void pause_game()
     if (!game_paused) {
         game_paused = true;
 
-        int win = pause_win_func();
+        int win = pause_win_func != NULL ? pause_win_func() : -1;
 
         while (get_input() != KEY_ESCAPE) {
         }
@@ -493,11 +517,13 @@ static int default_pause_window()
     win_border(win);
 
     unsigned char* windowBuffer = win_get_buf(win);
-    text_to_buf(windowBuffer + 8 * windowWidth + 16,
-        "Paused",
-        windowWidth,
-        windowWidth,
-        colorTable[31744]);
+    if (windowBuffer != NULL) {
+        text_to_buf(windowBuffer + 8 * windowWidth + 16,
+            "Paused",
+            text_width("Paused"),
+            windowWidth,
+            colorTable[31744]);
+    }
 
     win_register_text_button(win,
         (windowWidth - text_width("Done") - 16) / 2,
@@ -526,30 +552,33 @@ void register_pause(int new_pause_key, PauseWinFunc* new_pause_win_func)
     pause_win_func = new_pause_win_func;
 }
 
+
 // 0x4B3794
 void dump_screen()
 {
-    ScreenBlitFunc* old_scr_blit;
-    ScreenBlitFunc* old_mouse_blit;
-    ScreenTransBlitFunc* old_mouse_blit_trans;
-    int width;
-    int length;
-    unsigned char* pal;
-
-    width = scr_size.lrx - scr_size.ulx + 1;
-    length = scr_size.lry - scr_size.uly + 1;
-    screendump_buf = (unsigned char*)mem_malloc(width * length);
+    static bool dumping = false;
+    if (dumping || screendump_func == NULL) {
+        return;
+    }
+    long long widthLL = (long long)scr_size.lrx - scr_size.ulx + 1;
+    long long lengthLL = (long long)scr_size.lry - scr_size.uly + 1;
+    if (widthLL <= 0 || lengthLL <= 0 || widthLL > 8192 || lengthLL > 8192) {
+        return;
+    }
+    int width = (int)widthLL;
+    int length = (int)lengthLL;
+    dumping = true;
+    screendump_buf = (unsigned char*)mem_malloc((size_t)width * (size_t)length);
     if (screendump_buf == NULL) {
+        dumping = false;
         return;
     }
 
-    old_scr_blit = scr_blit;
+    ScreenBlitFunc* old_scr_blit = scr_blit;
     scr_blit = buf_blit;
-
-    old_mouse_blit = mouse_blit;
+    ScreenBlitFunc* old_mouse_blit = mouse_blit;
     mouse_blit = buf_blit;
-
-    old_mouse_blit_trans = mouse_blit_trans;
+    ScreenTransBlitFunc* old_mouse_blit_trans = mouse_blit_trans;
     mouse_blit_trans = NULL;
 
     win_refresh_all(&scr_size);
@@ -558,21 +587,42 @@ void dump_screen()
     mouse_blit = old_mouse_blit;
     scr_blit = old_scr_blit;
 
-    pal = getSystemPalette();
+    unsigned char* pal = getSystemPalette();
     screendump_func(width, length, screendump_buf, pal);
     mem_free(screendump_buf);
+    screendump_buf = NULL;
+    dumping = false;
 }
+
 
 // 0x4B3838
 static void buf_blit(unsigned char* src, unsigned int srcPitch, unsigned int a3, unsigned int srcX, unsigned int srcY, unsigned int width, unsigned int height, unsigned int destX, unsigned int destY)
 {
+    (void)a3;
+    if (src == NULL || screendump_buf == NULL || srcPitch == 0) {
+        return;
+    }
     int destWidth = scr_size.lrx - scr_size.ulx + 1;
-    buf_to_buf(src + srcPitch * srcY + srcX, width, height, srcPitch, screendump_buf + destWidth * destY + destX, destWidth);
+    int destHeight = scr_size.lry - scr_size.uly + 1;
+    if (destWidth <= 0 || destHeight <= 0) return;
+    if (destX >= (unsigned int)destWidth || destY >= (unsigned int)destHeight) return;
+    if (srcX >= srcPitch) return;
+    if (width > srcPitch - srcX) width = srcPitch - srcX;
+    if (width > (unsigned int)destWidth - destX) width = (unsigned int)destWidth - destX;
+    if (height > (unsigned int)destHeight - destY) height = (unsigned int)destHeight - destY;
+    if (width == 0 || height == 0) return;
+    buf_to_buf(src + (size_t)srcPitch * srcY + srcX, (int)width, (int)height, (int)srcPitch,
+        screendump_buf + (size_t)destWidth * destY + destX, destWidth);
 }
 
-// 0x4B3890
 int default_screendump(int width, int height, unsigned char* data, unsigned char* palette)
 {
+    if (width <= 0 || height <= 0 || width > 8192 || height > 8192
+        || data == NULL || palette == NULL) {
+        return -1;
+    }
+    // BMP rows are padded to a 4-byte boundary.
+    int rowPadding = (4 - (width % 4)) % 4;
     char fileName[16];
     FILE* stream;
     int index;
@@ -607,7 +657,7 @@ int default_screendump(int width, int height, unsigned char* data, unsigned char
     // 14 - sizeof(BITMAPFILEHEADER)
     // 40 - sizeof(BITMAPINFOHEADER)
     // 1024 - sizeof(RGBQUAD) * 256
-    intValue = width * height + 14 + 40 + 1024;
+    intValue = (unsigned int)((long long)(width + rowPadding) * height + 14 + 40 + 1024);
     fwrite(&intValue, sizeof(intValue), 1, stream);
 
     // bfReserved1
@@ -668,9 +718,9 @@ int default_screendump(int width, int height, unsigned char* data, unsigned char
 
     for (int index = 0; index < 256; index++) {
         unsigned char rgbReserved = 0;
-        unsigned char rgbRed = palette[index * 3] << 2;
-        unsigned char rgbGreen = palette[index * 3 + 1] << 2;
-        unsigned char rgbBlue = palette[index * 3 + 2] << 2;
+        unsigned char rgbRed = (unsigned char)((palette[index * 3] > 63 ? 63 : palette[index * 3]) << 2);
+        unsigned char rgbGreen = (unsigned char)((palette[index * 3 + 1] > 63 ? 63 : palette[index * 3 + 1]) << 2);
+        unsigned char rgbBlue = (unsigned char)((palette[index * 3 + 2] > 63 ? 63 : palette[index * 3 + 2]) << 2);
 
         fwrite(&rgbBlue, sizeof(rgbBlue), 1, stream);
         fwrite(&rgbGreen, sizeof(rgbGreen), 1, stream);
@@ -678,15 +728,20 @@ int default_screendump(int width, int height, unsigned char* data, unsigned char
         fwrite(&rgbReserved, sizeof(rgbReserved), 1, stream);
     }
 
-    for (int y = height - 1; y >= 0; y--) {
-        unsigned char* dataPtr = data + y * width;
-        fwrite(dataPtr, 1, width, stream);
+    static const unsigned char padding[3] = { 0, 0, 0 };
+    bool ok = true;
+    for (int y = height - 1; y >= 0 && ok; y--) {
+        unsigned char* dataPtr = data + (size_t)y * (size_t)width;
+        if (fwrite(dataPtr, 1, (size_t)width, stream) != (size_t)width) {
+            ok = false;
+        } else if (rowPadding > 0
+            && fwrite(padding, 1, (size_t)rowPadding, stream) != (size_t)rowPadding) {
+            ok = false;
+        }
     }
-
-    fflush(stream);
-    fclose(stream);
-
-    return 0;
+    if (fflush(stream) == EOF) ok = false;
+    if (fclose(stream) == EOF) ok = false;
+    return ok ? 0 : -1;
 }
 
 // 0x4B3BA0
@@ -749,11 +804,9 @@ unsigned int elapsed_time(unsigned int start)
 // 0x4B3C48
 unsigned int elapsed_tocks(unsigned int end, unsigned int start)
 {
-    if (start > end) {
-        return INT_MAX;
-    } else {
-        return end - start;
-    }
+    // Unsigned subtraction is correct across the SDL tick wrap for any
+    // interval shorter than the full 49-day range.
+    return end - start;
 }
 
 // 0x4B3C58
@@ -1255,8 +1308,9 @@ void GNW95_clear_time_stamps()
 // 0x4B465C
 static void GNW95_process_key(KeyboardData* data)
 {
-    // Use originally pressed scancode, not qwerty-remapped one, for tracking
-    // timestamps, see usage from |_GNW95_process_message|.
+    if (data == NULL || data->key < 0 || data->key >= SDL_NUM_SCANCODES) {
+        return;
+    }
     int scanCode = data->key;
 
     data->key = GNW95_key_map[data->key];

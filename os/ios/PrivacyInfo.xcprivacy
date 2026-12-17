@@ -1,0 +1,61 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  VaultOS privacy manifest. Bundled into the .app root by CMakeLists.txt.
+
+  No tracking and no collected data: the app has no analytics, no account and
+  no advertising; settings and saves stay in the app container. (The launcher
+  can check GitHub for a newer release; it sends no personal data with that
+  request and nothing from the response is collected.)
+
+  Required-reason APIs declared, each from an actual use in this tree:
+  - UserDefaults (CA92.1): launcher/engine settings in the app's own defaults
+    (LauncherHost.swift, LauncherModel.swift, engine_present.mm, ...).
+  - File timestamp (DDA9.1, C617.1): the launcher reads each save folder's
+    contentModificationDateKey inside the app container and displays that
+    date beside the save (LauncherModel.swift readSaves).
+  - System boot time (35F9.1): SDL's Apple timer backs SDL_GetTicks with
+    mach_absolute_time; the engines use it only to measure elapsed time
+    between in-app events and to pace frames.
+  Disk-space and active-keyboard APIs are not declared: no use of them was
+  found in the app sources or the linked dependencies' use here. If a future
+  dependency starts calling one, declare it then rather than pre-emptively.
+-->
+<plist version="1.0">
+<dict>
+	<key>NSPrivacyTracking</key>
+	<false/>
+	<key>NSPrivacyTrackingDomains</key>
+	<array/>
+	<key>NSPrivacyCollectedDataTypes</key>
+	<array/>
+	<key>NSPrivacyAccessedAPITypes</key>
+	<array>
+		<dict>
+			<key>NSPrivacyAccessedAPIType</key>
+			<string>NSPrivacyAccessedAPICategoryUserDefaults</string>
+			<key>NSPrivacyAccessedAPITypeReasons</key>
+			<array>
+				<string>CA92.1</string>
+			</array>
+		</dict>
+		<dict>
+			<key>NSPrivacyAccessedAPIType</key>
+			<string>NSPrivacyAccessedAPICategoryFileTimestamp</string>
+			<key>NSPrivacyAccessedAPITypeReasons</key>
+			<array>
+				<string>DDA9.1</string>
+				<string>C617.1</string>
+			</array>
+		</dict>
+		<dict>
+			<key>NSPrivacyAccessedAPIType</key>
+			<string>NSPrivacyAccessedAPICategorySystemBootTime</string>
+			<key>NSPrivacyAccessedAPITypeReasons</key>
+			<array>
+				<string>35F9.1</string>
+			</array>
+		</dict>
+	</array>
+</dict>
+</plist>

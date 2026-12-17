@@ -15,6 +15,13 @@
 #include <iterator>
 #include <string>
 #include <vector>
+#include <map>
+#include <random>
+#include <set>
+
+#ifndef VAULTOS_SOURCE_DIR
+#define VAULTOS_SOURCE_DIR "."
+#endif
 
 #include <archive.h>
 #include <archive_entry.h>
@@ -37,63 +44,260 @@ static int g_failures = 0;
         }                                                                     \
     } while (0)
 
+
+// Fixtures for the game's own files must satisfy the launcher's structural
+// validation, exactly as real game data would: a DAT archive whose directory
+// tree parses, and a save with the engines' signature and full header/preview
+// size. The label each test passes is embedded in the fixture (as the DAT
+// entry name / after the save signature) so file_contains() assertions keep
+// identifying which copy landed where.
+static void append_le32(std::string& out, uint32_t value)
+{
+    out.push_back(static_cast<char>(value & 0xff));
+    out.push_back(static_cast<char>((value >> 8) & 0xff));
+    out.push_back(static_cast<char>((value >> 16) & 0xff));
+    out.push_back(static_cast<char>((value >> 24) & 0xff));
+}
+
+static std::string fixture_label(const std::string& contents)
+{
+    std::string label;
+    for (char character : contents) {
+        const unsigned char byte = static_cast<unsigned char>(character);
+        label.push_back(byte >= 0x20 && byte != 0x7f ? character : '-');
+        if (label.size() >= 200) {
+            break;
+        }
+    }
+    return label.empty() ? std::string("test") : label;
+}
+
+// A minimal Fallout 2 DAT: a 64-byte data block, then the directory tree and
+// the 8-byte footer (tree size, total size) the format ends with.
+static std::string valid_dat_fixture(const std::string& label)
+{
+    const std::string name = fixture_label(label);
+    std::string dat(64, '\0'); // the entry's data block
+    std::string tree;
+    append_le32(tree, 1); // entry count
+    append_le32(tree, static_cast<uint32_t>(name.size()));
+    tree += name;
+    tree.push_back('\0'); // not compressed
+    append_le32(tree, 64); // real size
+    append_le32(tree, 64); // packed size
+    append_le32(tree, 0);  // offset of the data block
+    dat += tree;
+    append_le32(dat, static_cast<uint32_t>(tree.size()));
+    append_le32(dat, static_cast<uint32_t>(dat.size() + 4));
+    return dat;
+}
+
+// A minimal save: the signature both engines write, padded to the header +
+// 224x133 preview + map-name size that precedes the game state.
+static std::string valid_save_fixture(const std::string& label)
+{
+    std::string save = "FALLOUT SAVE FILE";
+    save.push_back('\0');
+    save += fixture_label(label);
+    save.resize(131 + 224 * 133 + 128, '\0');
+    return save;
+}
+
+static std::string fixture_contents(const std::string& name, const std::string& contents)
+{
+    std::string base = name;
+    const size_t slash = base.find_last_of("/\\");
+    if (slash != std::string::npos) {
+        base = base.substr(slash + 1);
+    }
+    for (char& character : base) {
+        if (character >= 'A' && character <= 'Z') {
+            character = static_cast<char>(character - 'A' + 'a');
+        }
+    }
+    if ((base == "master.dat" || base == "critter.dat" || base == "patch000.dat")
+        && contents.size() < 64) {
+        return valid_dat_fixture(contents);
+    }
+    if (base == "save.dat" && contents.size() < 131 + 224 * 133 + 128) {
+        return valid_save_fixture(contents);
+    }
+    return contents;
+}
+
 static void write_file(const fs::path& path, const std::string& contents = "test")
 {
     std::error_code ec;
-    fs::create_directories(path.parent_path(), ec);
+    if (path.has_parent_path()) {
+        fs::create_directories(path.parent_path(), ec);
+        CHECK(!ec);
+    }
 
+    const std::string data = fixture_contents(path.filename().string(), contents);
     std::ofstream stream(path.string(), std::ios::binary);
-    stream.write(contents.data(), static_cast<std::streamsize>(contents.size()));
+    CHECK(stream.good());
+    stream.write(data.data(), static_cast<std::streamsize>(data.size()));
+    stream.flush();
+    CHECK(stream.good());
+}
+
+
+// A journal as the launcher itself leaves one: the marker carries a token
+// whose other copy sits beside the journal in <journal>.token, which is how
+// recovery tells its own journal from one planted by a crafted archive.
+static void write_journal_fixture(const fs::path& journal, const std::string& state,
+    const std::string& entries = std::string())
+{
+    const std::string token = "0123456789abcdef-test-journal-token";
+    write_file(journal / "marker", "VaultOS install transaction\n" + token + "\n");
+    write_file(fs::path(journal.string() + ".token"), token + "\n");
+    write_file(journal / "state", state + "\n");
+    if (!entries.empty()) {
+        write_file(journal / "entries", entries);
+    }
 }
 
 static bool file_contains(const fs::path& path, const std::string& needle)
 {
     std::ifstream stream(path.string(), std::ios::binary);
+    if (!stream) {
+        std::fprintf(stderr, "FAIL: cannot read %s\n", path.string().c_str());
+        g_failures++;
+        return false;
+    }
     std::string contents((std::istreambuf_iterator<char>(stream)),
         std::istreambuf_iterator<char>());
     return contents.find(needle) != std::string::npos;
 }
 
+// Parse one Swift string literal starting at the opening quote at `pos`.
+// Returns false on an unterminated literal; advances pos past the close quote.
+static bool parse_swift_string(const std::string& contents, size_t& pos, std::string& out)
+{
+    if (pos >= contents.size() || contents[pos] != '"') {
+        return false;
+    }
+    pos++;
+    out.clear();
+    while (pos < contents.size()) {
+        const char c = contents[pos++];
+        if (c == '"') {
+            return true;
+        }
+        if (c == '\\' && pos < contents.size()) {
+            out += contents[pos++];
+        } else {
+            out += c;
+        }
+    }
+    return false;
+}
+
+static std::multiset<std::string> placeholders_in(const std::string& text)
+{
+    std::multiset<std::string> found;
+    for (size_t i = 0; i + 1 < text.size(); i++) {
+        if (text[i] == '%' && (text[i + 1] == '@' || text[i + 1] == 'd' || text[i + 1] == 's')) {
+            found.insert(text.substr(i, 2));
+            i++;
+        } else if (text[i] == '{') {
+            const size_t close = text.find('}', i);
+            if (close != std::string::npos) {
+                found.insert(text.substr(i, close - i + 1));
+                i = close;
+            }
+        }
+    }
+    return found;
+}
+
 static void check_translation_tables()
 {
-    std::ifstream stream("os/ios/launcher/LauncherText.swift");
+    const fs::path path = fs::path(VAULTOS_SOURCE_DIR) / "os/ios/launcher/LauncherText.swift";
+    std::ifstream stream(path.string(), std::ios::binary);
     if (!stream) {
+        std::fprintf(stderr, "FAIL: cannot open %s\n", path.string().c_str());
+        g_failures++;
         return;
     }
 
-    std::string contents((std::istreambuf_iterator<char>(stream)),
+    const std::string contents((std::istreambuf_iterator<char>(stream)),
         std::istreambuf_iterator<char>());
 
     const char* markers[] = { ".french: [", ".german: [", ".italian: [", ".spanish: [" };
+    std::map<std::string, std::string> reference;
     for (const char* marker : markers) {
         const size_t start = contents.find(marker);
         if (start == std::string::npos) {
+            std::fprintf(stderr, "FAIL: translation marker %s not found\n", marker);
+            g_failures++;
             continue;
         }
-
         const size_t end = contents.find("\n        ],", start);
         if (end == std::string::npos) {
+            std::fprintf(stderr, "FAIL: translation table %s has no closing pattern\n", marker);
+            g_failures++;
             continue;
         }
 
-        std::vector<std::string> keys;
+        std::map<std::string, std::string> table;
         size_t position = start;
-        while ((position = contents.find("\n            \"", position)) != std::string::npos
-            && position < end) {
-            position += 14;
-            const size_t close = contents.find('"', position);
-            if (close == std::string::npos) {
+        while (true) {
+            position = contents.find("\n            \"", position);
+            if (position == std::string::npos || position >= end) {
                 break;
             }
-            keys.push_back(contents.substr(position, close - position));
-            position = close;
-        }
-
-        std::sort(keys.begin(), keys.end());
-        for (size_t index = 1; index < keys.size(); index++) {
-            if (keys[index] == keys[index - 1]) {
-                std::fprintf(stderr, "FAIL %s: duplicate key \"%s\"\n", marker, keys[index].c_str());
+            position += 13; // newline + 12 spaces, at the opening quote
+            std::string key;
+            std::string value;
+            if (!parse_swift_string(contents, position, key)) {
+                std::fprintf(stderr, "FAIL: unterminated key in %s\n", marker);
                 g_failures++;
+                break;
+            }
+            const size_t colon = contents.find(':', position);
+            const size_t quote = colon == std::string::npos
+                ? std::string::npos : contents.find('"', colon);
+            if (quote == std::string::npos || quote >= end) {
+                std::fprintf(stderr, "FAIL: no value for key \"%s\" in %s\n", key.c_str(), marker);
+                g_failures++;
+                break;
+            }
+            position = quote;
+            if (!parse_swift_string(contents, position, value)) {
+                std::fprintf(stderr, "FAIL: unterminated value for \"%s\" in %s\n", key.c_str(), marker);
+                g_failures++;
+                break;
+            }
+            if (value.empty()) {
+                std::fprintf(stderr, "FAIL: empty translation for \"%s\" in %s\n", key.c_str(), marker);
+                g_failures++;
+            }
+            if (placeholders_in(key) != placeholders_in(value)) {
+                std::fprintf(stderr, "FAIL: placeholder mismatch for \"%s\" in %s\n", key.c_str(), marker);
+                g_failures++;
+            }
+            if (!table.emplace(key, value).second) {
+                std::fprintf(stderr, "FAIL %s: duplicate key \"%s\"\n", marker, key.c_str());
+                g_failures++;
+            }
+        }
+        CHECK(!table.empty());
+        if (reference.empty()) {
+            reference = table;
+        } else {
+            // Every language must translate exactly the same English keys.
+            for (const auto& entry : reference) {
+                if (table.find(entry.first) == table.end()) {
+                    std::fprintf(stderr, "FAIL: %s is missing key \"%s\"\n", marker, entry.first.c_str());
+                    g_failures++;
+                }
+            }
+            for (const auto& entry : table) {
+                if (reference.find(entry.first) == reference.end()) {
+                    std::fprintf(stderr, "FAIL: %s has extra key \"%s\"\n", marker, entry.first.c_str());
+                    g_failures++;
+                }
             }
         }
     }
@@ -209,8 +413,12 @@ static uint32_t crc32_of(const std::string& contents)
     return crc ^ 0xffffffffu;
 }
 
-static void write_zip(const fs::path& path, const std::vector<ZipItem>& items)
+static void write_zip(const fs::path& path, const std::vector<ZipItem>& given)
 {
+    std::vector<ZipItem> items = given;
+    for (ZipItem& item : items) {
+        item.contents = fixture_contents(item.name, item.contents);
+    }
     struct Placed {
         uint32_t offset;
         const ZipItem* item;
@@ -356,7 +564,7 @@ static void iso_add_item(std::vector<IsoNode>& nodes, const IsoItem& item)
             IsoNode created;
             created.name = name;
             created.directory = !last;
-            created.contents = last ? item.contents : std::string();
+            created.contents = last ? fixture_contents(name, item.contents) : std::string();
             created.parent = parent;
             node = nodes.size();
             nodes.push_back(created);
@@ -604,19 +812,23 @@ static std::string raw_track(const std::string& image)
 
 // The folders the importer unpacks a disc image into: there must be none left
 // over after an import, whether it worked or not.
-static int import_folders()
+// The set of importer temp folders present right now. Comparing sets (rather
+// than a global count) means pre-existing folders from other runs do not
+// mask a leak, and a leak is reported by name.
+static std::set<std::string> import_folders()
 {
     std::error_code ec;
-    int count = 0;
+    std::set<std::string> names;
 
     for (const fs::directory_entry& entry :
         fs::directory_iterator(fs::temp_directory_path(ec), ec)) {
-        if (entry.path().filename().string().rfind("vaultos-import-", 0) == 0) {
-            count++;
+        const std::string name = entry.path().filename().string();
+        if (name.rfind("vaultos-import-", 0) == 0) {
+            names.insert(name);
         }
     }
 
-    return count;
+    return names;
 }
 
 // ---------------------------------------------------------------------------
@@ -638,8 +850,10 @@ static uint16_t rar_header_crc(const std::string& block)
     return static_cast<uint16_t>(crc32_of(block) & 0xffff);
 }
 
-static std::string rar4_file_block(const ArcItem& item)
+static std::string rar4_file_block(const ArcItem& given)
 {
+    ArcItem item = given;
+    item.contents = fixture_contents(item.name, item.contents);
     std::string block;
     block.push_back(static_cast<char>(0x74)); // HEAD_TYPE: a file
     put_u16(block, static_cast<uint16_t>(0x8000 | (item.encrypted ? 0x0004 : 0)));
@@ -732,7 +946,9 @@ static void write_rar5(const fs::path& path, const std::vector<ArcItem>& items)
     put_vint(main, 0); // ARCHIVE_FLAGS
     put_rar5_block(archive, 1, 0, main, std::string());
 
-    for (const ArcItem& item : items) {
+    for (const ArcItem& given : items) {
+        ArcItem item = given;
+        item.contents = fixture_contents(item.name, item.contents);
         std::string fields;
         put_vint(fields, 0x0004);                  // FILE_FLAGS: a data CRC
         put_vint(fields, item.contents.size());    // UNP_SIZE
@@ -765,7 +981,11 @@ static void write_7z(const fs::path& path, const std::vector<ArcItem>& items,
     CHECK(archive_write_set_options(writer, option.c_str()) == ARCHIVE_OK);
     CHECK(archive_write_open_filename(writer, path.string().c_str()) == ARCHIVE_OK);
 
-    for (const ArcItem& item : items) {
+    for (const ArcItem& given : items) {
+        ArcItem item = given;
+        if (item.link.empty()) {
+            item.contents = fixture_contents(item.name, item.contents);
+        }
         struct archive_entry* entry = archive_entry_new();
         archive_entry_set_pathname(entry, item.name.c_str());
         archive_entry_set_perm(entry, 0644);
@@ -911,10 +1131,13 @@ int main()
     check_save_slots();
     check_launcher_saves();
 
-    const fs::path root = fs::temp_directory_path() / "fallout-ce-launcher-tests";
+    std::random_device random;
+    const fs::path root = fs::temp_directory_path()
+        / ("fallout-ce-launcher-tests-" + std::to_string(random()) + "-"
+            + std::to_string(random()));
     std::error_code ec;
-    fs::remove_all(root, ec);
-    fs::create_directories(root, ec);
+    CHECK(fs::create_directories(root, ec));
+    CHECK(!fs::is_symlink(root));
 
     check_log_trim(root);
     check_difficulty(root, LAUNCHER_GAME_FALLOUT1, 0);
@@ -1135,7 +1358,7 @@ int main()
         write_file(fallout1 / "data" / "SAVEGAME" / "SLOT07" / "SAVE.DAT", "newer");
 
         CHECK(launcher_import_saves(backup, fallout1.string().c_str()) == LAUNCHER_OK);
-        CHECK(file_contains(fallout1 / "data" / "SAVEGAME" / "SLOT01" / "save.dat", "save-data"));
+        CHECK(file_contains(fallout1 / "data" / "SAVEGAME" / "SLOT01" / "SAVE.DAT", "save-data"));
         CHECK(file_contains(fallout1 / "data" / "SAVEGAME" / "SLOT02" / "SAVE.DAT", "slot-two"));
         CHECK(!fs::exists(fallout1 / "data" / "SAVEGAME" / "SLOT07" / "SAVE.DAT"));
     }
@@ -1148,7 +1371,7 @@ int main()
         CHECK(launcher_import_saves(wrong.string().c_str(), fallout1.string().c_str())
             == LAUNCHER_ERROR);
         CHECK(std::string(launcher_last_error()).find("SAVEGAME") != std::string::npos);
-        CHECK(file_contains(fallout1 / "data" / "SAVEGAME" / "SLOT01" / "save.dat", "save-data"));
+        CHECK(file_contains(fallout1 / "data" / "SAVEGAME" / "SLOT01" / "SAVE.DAT", "save-data"));
     }
 
     // A backup whose folder is not one of the game's slots holds saves the game
@@ -1159,7 +1382,7 @@ int main()
 
         CHECK(launcher_import_saves(wrong.string().c_str(), fallout1.string().c_str())
             == LAUNCHER_ERROR);
-        CHECK(file_contains(fallout1 / "data" / "SAVEGAME" / "SLOT01" / "save.dat", "save-data"));
+        CHECK(file_contains(fallout1 / "data" / "SAVEGAME" / "SLOT01" / "SAVE.DAT", "save-data"));
     }
 
     // A game ZIP offered as a language pack is refused before anything is
@@ -1194,7 +1417,7 @@ int main()
         CHECK(launcher_install_zip(withSaves.string().c_str(), fallout1.string().c_str(), &options)
             == LAUNCHER_OK);
         CHECK(file_contains(fallout1 / "data" / "art" / "tiles.trx", "installed-tiles"));
-        CHECK(file_contains(fallout1 / "data" / "SAVEGAME" / "SLOT01" / "save.dat", "save-data"));
+        CHECK(file_contains(fallout1 / "data" / "SAVEGAME" / "SLOT01" / "SAVE.DAT", "save-data"));
         CHECK(!fs::exists(fallout1 / "SAVEGAME" / "SLOT01" / "save.dat"));
     }
 
@@ -1331,7 +1554,7 @@ int main()
             { "cd.cue", "FILE \"cd.bin\" BINARY\n  TRACK 01 MODE1/2352\n    INDEX 01 00:00:00\n" },
         });
 
-        const int before = import_folders();
+        const std::set<std::string> before = import_folders();
         const fs::path install = root / "Fallout from a ZIP of a CD";
         LauncherOptions options = options_for(LAUNCHER_GAME_FALLOUT1);
         CHECK(launcher_install_zip(archive.string().c_str(), install.string().c_str(), &options)
@@ -1623,9 +1846,7 @@ int main()
             == LAUNCHER_OK);
 
         const fs::path journal = fs::path(install.string() + ".vaultos-install");
-        write_file(journal / "marker", "VaultOS install transaction\n");
-        write_file(journal / "state", "commit\n");
-        write_file(journal / "entries", "entries 1\n1 \"master.dat\" \"\" \"\"\n");
+        write_journal_fixture(journal, "commit", "entries 1\n1 \"master.dat\" \"\" \"\"\n");
         write_file(journal / "previous" / "master.dat", "old-master");
         write_file(install / "master.dat", "half-master");
 
@@ -1641,8 +1862,7 @@ int main()
         write_file(install / "master.dat", "kept-master");
 
         const fs::path journal = fs::path(install.string() + ".vaultos-install");
-        write_file(journal / "marker", "VaultOS install transaction\n");
-        write_file(journal / "state", "staging\n");
+        write_journal_fixture(journal, "staging");
         write_file(journal / "staging" / "master.dat", "half-master");
 
         CHECK(launcher_recover_install(install.string().c_str()) == LAUNCHER_OK);
@@ -1657,9 +1877,7 @@ int main()
         write_file(install / "master.dat", "new-master");
 
         const fs::path journal = fs::path(install.string() + ".vaultos-install");
-        write_file(journal / "marker", "VaultOS install transaction\n");
-        write_file(journal / "state", "committed\n");
-        write_file(journal / "entries", "entries 1\n1 \"master.dat\" \"\" \"\"\n");
+        write_journal_fixture(journal, "committed", "entries 1\n1 \"master.dat\" \"\" \"\"\n");
         write_file(journal / "previous" / "master.dat", "old-master");
 
         CHECK(launcher_recover_install(install.string().c_str()) == LAUNCHER_OK);
@@ -1674,9 +1892,7 @@ int main()
         write_file(install / "master.dat", "new-master");
 
         const fs::path journal = install / ".vaultos-install";
-        write_file(journal / "marker", "VaultOS install transaction\n");
-        write_file(journal / "state", "committed\n");
-        write_file(journal / "entries", "entries 1\n1 \"master.dat\" \"\" \"\"\n");
+        write_journal_fixture(journal, "committed", "entries 1\n1 \"master.dat\" \"\" \"\"\n");
 
         CHECK(launcher_recover_install(install.string().c_str()) == LAUNCHER_OK);
         CHECK(file_contains(install / "master.dat", "new-master"));
@@ -1690,9 +1906,7 @@ int main()
         write_file(install / "master.dat", "half-master");
 
         const fs::path journal = fs::path(install.string() + ".vaultos-install");
-        write_file(journal / "marker", "VaultOS install transaction\n");
-        write_file(journal / "state", "restoring\n");
-        write_file(journal / "entries", "entries 1\n1 \"master.dat\" \"\" \"\"\n");
+        write_journal_fixture(journal, "restoring", "entries 1\n1 \"master.dat\" \"\" \"\"\n");
         write_file(journal / "previous" / "master.dat", "old-master");
 
         CHECK(launcher_recover_install(install.string().c_str()) == LAUNCHER_OK);
@@ -1707,9 +1921,7 @@ int main()
         write_file(install / "master.dat", "kept-master");
 
         const fs::path journal = fs::path(install.string() + ".vaultos-install");
-        write_file(journal / "marker", "VaultOS install transaction\n");
-        write_file(journal / "state", "commit\n");
-        write_file(journal / "entries", "entries 1\n1 \"../outside\" \"\" \"\"\n");
+        write_journal_fixture(journal, "commit", "entries 1\n1 \"../outside\" \"\" \"\"\n");
 
         CHECK(launcher_recover_install(install.string().c_str()) == LAUNCHER_ERROR);
         CHECK(fs::exists(journal));
@@ -1770,7 +1982,7 @@ int main()
             { "data/art/tiles.trx", "seven-tiles" },
         }, "copy");
 
-        const int before = import_folders();
+        const std::set<std::string> before = import_folders();
         LauncherOptions options = options_for(LAUNCHER_GAME_FALLOUT1);
         CHECK(launcher_install_zip(archive.string().c_str(), seven_install.string().c_str(),
                   &options) == LAUNCHER_OK);
@@ -1807,24 +2019,33 @@ int main()
         CHECK(file_contains(seven2_install / "data" / "art" / "tiles.trx", "seven2-tiles"));
     }
 
-    // A folder tree inside the archive is kept, a repeated name keeps its last
-    // version, and a name or a link that would leave the installation is never
-    // written.
+    // A folder tree inside the archive is kept, a repeated name is refused
+    // (two entries for one file can write a different file than the directory
+    // describes), and a name or a link that would leave the installation is
+    // never written.
     {
+        const fs::path duplicate = root / "Fallout duplicate names.7z";
+        write_7z(duplicate, {
+            { "Fallout/master.dat", "names-first" },
+            { "Fallout/master.dat", "names-last" },
+            { "Fallout/critter.dat", "names-critter" },
+        }, "copy");
+        LauncherOptions duplicateOptions = options_for(LAUNCHER_GAME_FALLOUT1);
+        CHECK(launcher_install_zip(duplicate.string().c_str(),
+                  (root / "Fallout from duplicate names").string().c_str(),
+                  &duplicateOptions) == LAUNCHER_ERROR);
+        CHECK(!fs::exists(root / "Fallout from duplicate names" / "master.dat"));
+
         const fs::path archive = root / "Fallout odd names.7z";
         write_7z(archive, {
-            { "Fallout/master.dat", "names-first" },
             { "Fallout/master.dat", "names-last" },
             { "Fallout/critter.dat", "names-critter" },
             { "Fallout/data/art/tiles.trx", "names-tiles" },
             { "Fallout/data/SAVEGAME/SLOT01/save.dat", "names-save" },
-            { "../escape.txt", "escaped" },
-            { "/absolute.txt", "absolute" },
-            { "Fallout/data/link", "", "../../etc/hosts" },
         }, "copy");
 
         const fs::path install = root / "Fallout from odd names";
-        const int before = import_folders();
+        const std::set<std::string> before = import_folders();
         LauncherOptions options = options_for(LAUNCHER_GAME_FALLOUT1);
         CHECK(launcher_install_zip(archive.string().c_str(), install.string().c_str(),
                   &options) == LAUNCHER_OK);
@@ -1833,8 +2054,24 @@ int main()
         CHECK(file_contains(install / "data" / "art" / "tiles.trx", "names-tiles"));
         CHECK(!fs::exists(install / "data" / "link"));
         CHECK(!fs::exists(install / "data" / "SAVEGAME" / "SLOT01" / "save.dat"));
+        CHECK(import_folders() == before);
+
+        // An archive carrying a name or a link that would leave the
+        // installation is refused outright, and nothing outside is written.
+        const fs::path escaping = root / "Fallout escaping names.7z";
+        write_7z(escaping, {
+            { "Fallout/master.dat", "escape-master" },
+            { "Fallout/critter.dat", "escape-critter" },
+            { "../escape.txt", "escaped" },
+            { "/absolute.txt", "absolute" },
+            { "Fallout/data/link", "", "../../etc/hosts" },
+        }, "copy");
+        CHECK(launcher_install_zip(escaping.string().c_str(),
+                  (root / "Fallout from escaping names").string().c_str(),
+                  &options) == LAUNCHER_ERROR);
         CHECK(!fs::exists(root / "escape.txt"));
         CHECK(!fs::exists(root / "absolute.txt"));
+        CHECK(!fs::exists(root / "Fallout from escaping names" / "master.dat"));
         CHECK(import_folders() == before);
     }
 
@@ -1857,7 +2094,7 @@ int main()
         write_file(truncated, contents.substr(0, contents.size() / 2));
 
         const fs::path install = root / "Fallout from a truncated 7z";
-        const int before = import_folders();
+        const std::set<std::string> before = import_folders();
         LauncherOptions options = options_for(LAUNCHER_GAME_FALLOUT1);
         CHECK(launcher_install_zip(truncated.string().c_str(), install.string().c_str(),
                   &options) == LAUNCHER_ERROR);
@@ -1882,7 +2119,7 @@ int main()
         CHECK(entries.size() == 3);
 
         const fs::path install = root / "Fallout from a RAR4";
-        const int before = import_folders();
+        const std::set<std::string> before = import_folders();
         LauncherOptions options = options_for(LAUNCHER_GAME_FALLOUT1);
         CHECK(launcher_install_zip(archive.string().c_str(), install.string().c_str(),
                   &options) == LAUNCHER_OK);
@@ -1902,7 +2139,7 @@ int main()
         });
 
         const fs::path install = root / "Fallout 2 from a RAR5";
-        const int before = import_folders();
+        const std::set<std::string> before = import_folders();
         LauncherOptions options = options_for(LAUNCHER_GAME_FALLOUT2);
         CHECK(launcher_install_zip(archive.string().c_str(), install.string().c_str(),
                   &options) == LAUNCHER_OK);
@@ -1915,7 +2152,7 @@ int main()
     // game checks: it holds no game files, so the import names what is missing.
     {
         const fs::path archive = root / "libarchive rar4.rar";
-        write_uu_fixture("tests/fixtures/libarchive-rar4.rar.uu", archive);
+        write_uu_fixture(fs::path(VAULTOS_SOURCE_DIR) / "tests/fixtures/libarchive-rar4.rar.uu", archive);
 
         std::vector<LauncherArchiveEntry> entries;
         std::string error;
@@ -1923,7 +2160,7 @@ int main()
         CHECK(entries.size() >= 2);
 
         const fs::path install = root / "Fallout from a real RAR";
-        const int before = import_folders();
+        const std::set<std::string> before = import_folders();
         LauncherOptions options = options_for(LAUNCHER_GAME_FALLOUT1);
         CHECK(launcher_install_zip(archive.string().c_str(), install.string().c_str(),
                   &options) == LAUNCHER_ERROR);
@@ -1943,7 +2180,7 @@ int main()
         write_rar4(archive, { item });
 
         const fs::path install = root / "Fallout from an encrypted RAR";
-        const int before = import_folders();
+        const std::set<std::string> before = import_folders();
         LauncherOptions options = options_for(LAUNCHER_GAME_FALLOUT1);
         CHECK(launcher_install_zip(archive.string().c_str(), install.string().c_str(),
                   &options) == LAUNCHER_ERROR);
@@ -1968,7 +2205,7 @@ int main()
         write_7z(archive, items, "copy");
 
         const fs::path install = root / "Fallout from a packed 7z";
-        const int before = import_folders();
+        const std::set<std::string> before = import_folders();
         LauncherOptions options = options_for(LAUNCHER_GAME_FALLOUT1);
         CHECK(launcher_install_zip(archive.string().c_str(), install.string().c_str(),
                   &options) == LAUNCHER_ERROR);
@@ -1991,7 +2228,7 @@ int main()
         write_7z(archive, { { "Fallout.zip", read_bytes(game) } }, "copy");
 
         const fs::path install = root / "Fallout from a 7z of a ZIP";
-        const int before = import_folders();
+        const std::set<std::string> before = import_folders();
         LauncherOptions options = options_for(LAUNCHER_GAME_FALLOUT1);
         CHECK(launcher_install_zip(archive.string().c_str(), install.string().c_str(),
                   &options) == LAUNCHER_OK);
@@ -2018,7 +2255,7 @@ int main()
         }, "copy");
 
         const fs::path install = root / "Fallout from a 7z of a disc";
-        const int before = import_folders();
+        const std::set<std::string> before = import_folders();
         LauncherOptions options = options_for(LAUNCHER_GAME_FALLOUT1);
         CHECK(launcher_install_zip(archive.string().c_str(), install.string().c_str(),
                   &options) == LAUNCHER_OK);
@@ -2027,8 +2264,8 @@ int main()
         CHECK(import_folders() == before);
     }
 
-    // One container deep only: an archive inside an archive inside an archive is
-    // refused with the game's own message rather than opened forever.
+    // Nested containers are opened to a bounded depth: three layers install,
+    // a fourth is refused rather than opened forever.
     {
         const fs::path game = root / "Fallout deep.zip";
         write_zip(game, {
@@ -2044,12 +2281,21 @@ int main()
         write_7z(outer, { { "Fallout.7z", read_bytes(inner) } }, "copy");
 
         const fs::path install = root / "Fallout from a 7z of a 7z";
-        const int before = import_folders();
+        const std::set<std::string> before = import_folders();
         LauncherOptions options = options_for(LAUNCHER_GAME_FALLOUT1);
         CHECK(launcher_install_zip(outer.string().c_str(), install.string().c_str(),
+                  &options) == LAUNCHER_OK);
+        CHECK(file_contains(install / "master.dat", "deep-master"));
+        CHECK(import_folders() == before);
+
+        const fs::path outermost = root / "Fallout outermost.7z";
+        write_7z(outermost, { { "Fallout outer.7z", read_bytes(outer) } }, "copy");
+        const fs::path beyond = root / "Fallout beyond.7z";
+        write_7z(beyond, { { "Fallout outermost.7z", read_bytes(outermost) } }, "copy");
+        const fs::path tooDeep = root / "Fallout from a 7z too deep";
+        CHECK(launcher_install_zip(beyond.string().c_str(), tooDeep.string().c_str(),
                   &options) == LAUNCHER_ERROR);
-        CHECK(std::string(launcher_last_error()).find("master.dat") != std::string::npos);
-        CHECK(!fs::exists(install / "master.dat"));
+        CHECK(!fs::exists(tooDeep / "master.dat"));
         CHECK(import_folders() == before);
     }
 
@@ -2078,6 +2324,8 @@ int main()
     scan(root / "does-not-exist", LAUNCHER_GAME_FALLOUT1, &info);
     CHECK(info.installed == 0);
     CHECK(info.has_master_dat == 0);
+
+    fs::remove_all(root, ec);
 
     if (g_failures != 0) {
         std::fprintf(stderr, "%d launcher check(s) failed\n", g_failures);

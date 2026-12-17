@@ -27,6 +27,20 @@ static void tm_kill_out_of_order(int queueIndex);
 static void tm_click_response(int btn);
 static int tm_index_active(int queueIndex);
 
+// Encoded window colors are 257..262 selecting GNW_wcolor[0..5]; anything
+// else falls back to its low byte instead of indexing out of bounds.
+static int intr_resolve_color(int color)
+{
+    if ((color & 0xFF00) == 0) {
+        return color;
+    }
+    int colorIndex = (color & 0xFF) - 1;
+    if (colorIndex < 0 || colorIndex >= 6) {
+        return (color & ~0xFFFF) | (color & 0xFF);
+    }
+    return (color & ~0xFFFF) | colorTable[GNW_wcolor[colorIndex] & 0x7FFF];
+}
+
 // 0x53A268
 static int wd = -1;
 
@@ -76,11 +90,14 @@ int win_list_select(const char* title, char** fileList, int fileListLength, Sele
 // 0x4C6AEC
 int win_list_select_at(const char* title, char** items, int itemsLength, SelectFunc* callback, int x, int y, int color, int start)
 {
-    if (!GNW_win_init_flag) {
+    if (!GNW_win_init_flag || title == NULL || items == NULL
+        || itemsLength <= 0 || itemsLength > 100000
+        || text_height() <= 0) {
         return -1;
     }
 
     int listViewWidth = win_width_needed(items, itemsLength);
+    if (listViewWidth < 0) listViewWidth = 0;
     int windowWidth = listViewWidth + 16;
 
     int titleWidth = text_width(title);
@@ -108,6 +125,10 @@ int win_list_select_at(const char* title, char** items, int itemsLength, SelectF
     }
 
     Window* window = GNW_find(win);
+    if (window == NULL || window->buffer == NULL) {
+        win_delete(win);
+        return -1;
+    }
     Rect* windowRect = &(window->rect);
     unsigned char* windowBuffer = window->buffer;
 
@@ -124,20 +145,30 @@ int win_list_select_at(const char* title, char** items, int itemsLength, SelectF
         1,
         windowWidth - 2,
         windowHeight - 2,
-        colorTable[GNW_wcolor[1]],
-        colorTable[GNW_wcolor[2]]);
+        colorTable[GNW_wcolor[1] & 0x7FFF],
+        colorTable[GNW_wcolor[2] & 0x7FFF]);
 
     buf_fill(windowBuffer + windowWidth * 5 + 5,
         windowWidth - 11,
         text_height() + 3,
         windowWidth,
-        colorTable[GNW_wcolor[0]]);
+        colorTable[GNW_wcolor[0] & 0x7FFF]);
 
-    text_to_buf(windowBuffer + windowWidth / 2 + 8 * windowWidth - text_width(title) / 2,
-        title,
-        windowWidth,
-        windowWidth,
-        colorTable[GNW_wcolor[3]]);
+    {
+        int titleTextWidth = text_width(title);
+        int titleX = windowWidth / 2 - titleTextWidth / 2;
+        if (titleX < 0) titleX = 0;
+        if (titleX + titleTextWidth > windowWidth) {
+            titleTextWidth = windowWidth - titleX;
+        }
+        if (titleTextWidth > 0) {
+            text_to_buf(windowBuffer + titleX + 8 * windowWidth,
+                title,
+                titleTextWidth,
+                windowWidth,
+                colorTable[GNW_wcolor[3] & 0x7FFF]);
+        }
+    }
 
     draw_shaded_box(windowBuffer,
         windowWidth,
@@ -145,8 +176,8 @@ int win_list_select_at(const char* title, char** items, int itemsLength, SelectF
         5,
         windowWidth - 6,
         text_height() + 8,
-        colorTable[GNW_wcolor[2]],
-        colorTable[GNW_wcolor[1]]);
+        colorTable[GNW_wcolor[2] & 0x7FFF],
+        colorTable[GNW_wcolor[1] & 0x7FFF]);
 
     int listViewX = 8;
     int listViewY = text_height() + 16;
@@ -157,7 +188,7 @@ int win_list_select_at(const char* title, char** items, int itemsLength, SelectF
         listViewWidth + listViewX - 2,
         listViewCapacity * text_height() + 2,
         windowWidth,
-        colorTable[GNW_wcolor[0]]);
+        colorTable[GNW_wcolor[0] & 0x7FFF]);
 
     int scrollOffset = start;
     if (start < 0 || start >= itemsLength) {
@@ -178,18 +209,25 @@ int win_list_select_at(const char* title, char** items, int itemsLength, SelectF
         selectedItemIndex = 0;
     }
 
-    win_text(win,
-        items + start,
-        itemsLength < listViewCapacity ? itemsLength : listViewCapacity,
-        listViewWidth,
-        listViewX,
-        listViewY,
-        color | 0x2000000);
+    {
+        int visibleCount = itemsLength - scrollOffset;
+        if (visibleCount > listViewCapacity) visibleCount = listViewCapacity;
+        if (visibleCount < 0) visibleCount = 0;
+        win_text(win,
+            items + scrollOffset,
+            visibleCount,
+            listViewWidth,
+            listViewX,
+            listViewY,
+            color | 0x2000000);
+    }
 
-    lighten_buf(listViewBuffer + windowWidth * selectedItemIndex * text_height(),
-        listViewWidth,
-        text_height(),
-        windowWidth);
+    if (selectedItemIndex >= 0 && selectedItemIndex < listViewCapacity) {
+        lighten_buf(listViewBuffer + windowWidth * selectedItemIndex * text_height(),
+            listViewWidth,
+            text_height(),
+            windowWidth);
+    }
 
     draw_shaded_box(windowBuffer,
         windowWidth,
@@ -197,8 +235,8 @@ int win_list_select_at(const char* title, char** items, int itemsLength, SelectF
         listViewY - 3,
         listViewWidth + 10,
         listViewMaxY,
-        colorTable[GNW_wcolor[2]],
-        colorTable[GNW_wcolor[1]]);
+        colorTable[GNW_wcolor[2] & 0x7FFF],
+        colorTable[GNW_wcolor[1] & 0x7FFF]);
 
     win_register_text_button(win,
         windowWidth - 25,
@@ -240,7 +278,7 @@ int win_list_select_at(const char* title, char** items, int itemsLength, SelectF
         scrollbarKnobSize + 1,
         scrollbarHeight - text_height() - 8,
         windowWidth,
-        colorTable[GNW_wcolor[0]]);
+        colorTable[GNW_wcolor[0] & 0x7FFF]);
 
     win_register_button(win,
         scrollbarX,
@@ -262,16 +300,16 @@ int win_list_select_at(const char* title, char** items, int itemsLength, SelectF
         scrollbarY - 1,
         scrollbarX + scrollbarKnobSize + 1,
         listViewMaxY - text_height() - 9,
-        colorTable[GNW_wcolor[2]],
-        colorTable[GNW_wcolor[1]]);
+        colorTable[GNW_wcolor[2] & 0x7FFF],
+        colorTable[GNW_wcolor[1] & 0x7FFF]);
     draw_shaded_box(windowBuffer,
         windowWidth,
         scrollbarX,
         scrollbarY,
         scrollbarX + scrollbarKnobSize,
         scrollbarY + scrollbarKnobSize,
-        colorTable[GNW_wcolor[1]],
-        colorTable[GNW_wcolor[2]]);
+        colorTable[GNW_wcolor[1] & 0x7FFF],
+        colorTable[GNW_wcolor[2] & 0x7FFF]);
 
     lighten_buf(scrollbarBuffer, scrollbarKnobSize, scrollbarKnobSize, windowWidth);
 
@@ -328,6 +366,12 @@ int win_list_select_at(const char* title, char** items, int itemsLength, SelectF
                     }
 
                     callback(items, absoluteSelectedItemIndex);
+                    // The callback may have deleted this window; the
+                    // items array is caller-owned and must outlive the
+                    // call (documented contract), but the window is ours.
+                    if (GNW_find(win) != window) {
+                        return absoluteSelectedItemIndex;
+                    }
                 }
                 absoluteSelectedItemIndex = -1;
             }
@@ -432,27 +476,34 @@ int win_list_select_at(const char* title, char** items, int itemsLength, SelectF
                 listViewWidth,
                 listViewMaxY - listViewY,
                 windowWidth,
-                colorTable[GNW_wcolor[0]]);
+                colorTable[GNW_wcolor[0] & 0x7FFF]);
 
-            win_text(win,
-                items + scrollOffset,
-                itemsLength < listViewCapacity ? itemsLength : listViewCapacity,
-                listViewWidth,
-                listViewX,
-                listViewY,
-                color | 0x2000000);
+            {
+                int visibleCount = itemsLength - scrollOffset;
+                if (visibleCount > listViewCapacity) visibleCount = listViewCapacity;
+                if (visibleCount < 0) visibleCount = 0;
+                win_text(win,
+                    items + scrollOffset,
+                    visibleCount,
+                    listViewWidth,
+                    listViewX,
+                    listViewY,
+                    color | 0x2000000);
+            }
 
-            lighten_buf(listViewBuffer + windowWidth * selectedItemIndex * text_height(),
-                listViewWidth,
-                text_height(),
-                windowWidth);
+            if (selectedItemIndex >= 0 && selectedItemIndex < listViewCapacity) {
+                lighten_buf(listViewBuffer + windowWidth * selectedItemIndex * text_height(),
+                    listViewWidth,
+                    text_height(),
+                    windowWidth);
+            }
 
             if (itemsLength > listViewCapacity) {
                 buf_fill(windowBuffer + windowWidth * scrollbarY + scrollbarX,
                     scrollbarKnobSize + 1,
                     scrollbarKnobSize + 1,
                     windowWidth,
-                    colorTable[GNW_wcolor[0]]);
+                    colorTable[GNW_wcolor[0] & 0x7FFF]);
 
                 scrollbarY = (scrollOffset * (listViewMaxY - listViewY - 2 * text_height() - 16 - scrollbarKnobSize - 1)) / (itemsLength - listViewCapacity)
                     + listViewY + text_height() + 7;
@@ -463,8 +514,8 @@ int win_list_select_at(const char* title, char** items, int itemsLength, SelectF
                     scrollbarY,
                     scrollbarX + scrollbarKnobSize,
                     scrollbarY + scrollbarKnobSize,
-                    colorTable[GNW_wcolor[1]],
-                    colorTable[GNW_wcolor[2]]);
+                    colorTable[GNW_wcolor[1] & 0x7FFF],
+                    colorTable[GNW_wcolor[2] & 0x7FFF]);
 
                 lighten_buf(windowBuffer + windowWidth * scrollbarY + scrollbarX,
                     scrollbarKnobSize,
@@ -486,21 +537,18 @@ int win_list_select_at(const char* title, char** items, int itemsLength, SelectF
                     listViewWidth,
                     text_height(),
                     windowWidth,
-                    colorTable[GNW_wcolor[0]]);
+                    colorTable[GNW_wcolor[0] & 0x7FFF]);
 
-                int textColor;
-                if ((color & 0xFF00) != 0) {
-                    int colorIndex = (color & 0xFF) - 1;
-                    textColor = (color & ~0xFFFF) | colorTable[GNW_wcolor[colorIndex]];
-                } else {
-                    textColor = color;
+                int textColor = intr_resolve_color(color);
+                int prevAbsolute = scrollOffset + previousSelectedItemIndex;
+                if (prevAbsolute >= 0 && prevAbsolute < itemsLength
+                    && items[prevAbsolute] != NULL) {
+                    text_to_buf(listViewBuffer + windowWidth * previousSelectedItemIndex * text_height(),
+                        items[prevAbsolute],
+                        listViewWidth,
+                        windowWidth,
+                        textColor);
                 }
-
-                text_to_buf(listViewBuffer + windowWidth * previousSelectedItemIndex * text_height(),
-                    items[scrollOffset + previousSelectedItemIndex],
-                    windowWidth,
-                    windowWidth,
-                    textColor);
 
                 GNW_win_refresh(window, &itemRect, NULL);
             }
@@ -530,13 +578,15 @@ int win_list_select_at(const char* title, char** items, int itemsLength, SelectF
 // 0x4C7858
 int win_get_str(char* dest, int length, const char* title, int x, int y)
 {
-    if (!GNW_win_init_flag) {
+    if (!GNW_win_init_flag || dest == NULL || title == NULL
+        || length <= 0 || length > 1024 || text_height() <= 0) {
         return -1;
     }
 
     int titleWidth = text_width(title) + 12;
-    if (titleWidth < text_max() * length) {
-        titleWidth = text_max() * length;
+    long long fieldWidth = (long long)text_max() * length;
+    if (titleWidth < fieldWidth) {
+        titleWidth = fieldWidth > 4096 ? 4096 : (int)fieldWidth;
     }
 
     int windowWidth = titleWidth + 16;
@@ -554,13 +604,19 @@ int win_get_str(char* dest, int length, const char* title, int x, int y)
     win_border(win);
 
     unsigned char* windowBuffer = win_get_buf(win);
+    if (windowBuffer == NULL) {
+        win_delete(win);
+        return -1;
+    }
 
     buf_fill(windowBuffer + windowWidth * (text_height() + 14) + 14,
         windowWidth - 28,
         text_height() + 2,
         windowWidth,
-        colorTable[GNW_wcolor[0]]);
-    text_to_buf(windowBuffer + windowWidth * 8 + 8, title, windowWidth, windowWidth, colorTable[GNW_wcolor[4]]);
+        colorTable[GNW_wcolor[0] & 0x7FFF]);
+    text_to_buf(windowBuffer + windowWidth * 8 + 8, title,
+        text_width(title) < windowWidth - 8 ? text_width(title) : windowWidth - 8,
+        windowWidth, colorTable[GNW_wcolor[4] & 0x7FFF]);
 
     draw_shaded_box(windowBuffer,
         windowWidth,
@@ -568,8 +624,8 @@ int win_get_str(char* dest, int length, const char* title, int x, int y)
         text_height() + 14,
         windowWidth - 14,
         2 * text_height() + 16,
-        colorTable[GNW_wcolor[2]],
-        colorTable[GNW_wcolor[1]]);
+        colorTable[GNW_wcolor[2] & 0x7FFF],
+        colorTable[GNW_wcolor[1] & 0x7FFF]);
 
     win_register_text_button(win,
         windowWidth / 2 - 72,
@@ -598,8 +654,8 @@ int win_get_str(char* dest, int length, const char* title, int x, int y)
         length,
         16,
         text_height() + 16,
-        colorTable[GNW_wcolor[3]],
-        colorTable[GNW_wcolor[0]]);
+        colorTable[GNW_wcolor[3] & 0x7FFF],
+        colorTable[GNW_wcolor[0] & 0x7FFF]);
 
     win_delete(win);
 
@@ -609,7 +665,7 @@ int win_get_str(char* dest, int length, const char* title, int x, int y)
 // 0x4C7E78
 int win_msg(const char* string, int x, int y, int color)
 {
-    if (!GNW_win_init_flag) {
+    if (!GNW_win_init_flag || string == NULL || text_height() <= 0) {
         return -1;
     }
 
@@ -630,18 +686,17 @@ int win_msg(const char* string, int x, int y, int color)
     win_border(win);
 
     Window* window = GNW_find(win);
-    unsigned char* windowBuffer = window->buffer;
-
-    int textColor;
-    if ((color & 0xFF00) != 0) {
-        int index = (color & 0xFF) - 1;
-        textColor = colorTable[GNW_wcolor[index]];
-        textColor |= color & ~0xFFFF;
-    } else {
-        textColor = color;
+    if (window == NULL || window->buffer == NULL) {
+        win_delete(win);
+        return -1;
     }
-
-    text_to_buf(windowBuffer + windowWidth * 8 + 16, string, windowWidth, windowWidth, textColor);
+    unsigned char* windowBuffer = window->buffer;
+    int textColor = intr_resolve_color(color);
+    int stringWidth = text_width(string);
+    if (stringWidth > windowWidth - 16) stringWidth = windowWidth - 16;
+    if (stringWidth > 0) {
+        text_to_buf(windowBuffer + windowWidth * 8 + 16, string, stringWidth, windowWidth, textColor);
+    }
 
     win_register_text_button(win,
         windowWidth / 2 - 32,
@@ -669,23 +724,29 @@ int win_msg(const char* string, int x, int y, int color)
 // 0x4C7FA4
 int win_pull_down(char** items, int itemsLength, int x, int y, int color)
 {
-    if (!GNW_win_init_flag) {
+    if (!GNW_win_init_flag || items == NULL || itemsLength <= 0 || itemsLength > 1000) {
         return -1;
     }
 
     Rect rect;
-    int win = create_pull_down(items, itemsLength, x, y, color, colorTable[GNW_wcolor[0]], &rect);
+    int win = create_pull_down(items, itemsLength, x, y, color, colorTable[GNW_wcolor[0] & 0x7FFF], &rect);
     if (win == -1) {
         return -1;
     }
 
-    return process_pull_down(win, &rect, items, itemsLength, color, colorTable[GNW_wcolor[0]], NULL, -1);
+    return process_pull_down(win, &rect, items, itemsLength, color, colorTable[GNW_wcolor[0] & 0x7FFF], NULL, -1);
 }
 
 // 0x4C8014
 static int create_pull_down(char** stringList, int stringListLength, int x, int y, int foregroundColor, int backgroundColor, Rect* rect)
 {
-    int windowHeight = stringListLength * text_height() + 16;
+    if (stringList == NULL || stringListLength <= 0 || stringListLength > 1000
+        || rect == NULL || text_height() <= 0) {
+        return -1;
+    }
+    long long height = (long long)stringListLength * text_height() + 16;
+    if (height > 8192) return -1;
+    int windowHeight = (int)height;
     int windowWidth = win_width_needed(stringList, stringListLength) + 4;
     if (windowHeight < 2 || windowWidth < 2) {
         return -1;
@@ -708,7 +769,18 @@ static int create_pull_down(char** stringList, int stringListLength, int x, int 
 // 0x4C80E4
 static int process_pull_down(int win, Rect* rect, char** items, int itemsLength, int foregroundColor, int backgroundColor, MenuBar* menuBar, int pulldownIndex)
 {
-    // TODO: Incomplete.
+    // TODO: Incomplete upstream; still delete the pulldown window so
+    // repeated menu use cannot leak modal windows.
+    (void)rect;
+    (void)items;
+    (void)itemsLength;
+    (void)foregroundColor;
+    (void)backgroundColor;
+    (void)menuBar;
+    (void)pulldownIndex;
+    if (win != -1) {
+        win_delete(win);
+    }
     return -1;
 }
 
@@ -721,11 +793,17 @@ int win_debug(char* string)
     // 0x6B0754
     static int currx;
 
-    if (!GNW_win_init_flag) {
+    if (!GNW_win_init_flag || string == NULL) {
         return -1;
     }
 
     int lineHeight = text_height();
+    if (lineHeight <= 0 || lineHeight > 100) {
+        return -1;
+    }
+    if (wd != -1 && GNW_find(wd) == NULL) {
+        wd = -1;
+    }
 
     if (wd == -1) {
         wd = win_add(80, 80, 300, 192, 256, WINDOW_MOVE_ON_TOP);
@@ -736,6 +814,11 @@ int win_debug(char* string)
         win_border(wd);
 
         Window* window = GNW_find(wd);
+        if (window == NULL || window->buffer == NULL) {
+            win_delete(wd);
+            wd = -1;
+            return -1;
+        }
         unsigned char* windowBuffer = window->buffer;
 
         win_fill(wd, 8, 8, 284, lineHeight, 0x100 | 1);
@@ -753,8 +836,8 @@ int win_debug(char* string)
             8,
             291,
             lineHeight + 8,
-            colorTable[GNW_wcolor[2]],
-            colorTable[GNW_wcolor[1]]);
+            colorTable[GNW_wcolor[2] & 0x7FFF],
+            colorTable[GNW_wcolor[1] & 0x7FFF]);
 
         win_fill(wd, 9, 26, 282, 135, 0x100 | 1);
 
@@ -764,8 +847,8 @@ int win_debug(char* string)
             25,
             291,
             lineHeight + 145,
-            colorTable[GNW_wcolor[2]],
-            colorTable[GNW_wcolor[1]]);
+            colorTable[GNW_wcolor[2] & 0x7FFF],
+            colorTable[GNW_wcolor[1] & 0x7FFF]);
 
         currx = 9;
         curry = 26;
@@ -809,6 +892,10 @@ int win_debug(char* string)
 
         while (160 - curry < lineHeight) {
             Window* window = GNW_find(wd);
+            if (window == NULL || window->buffer == NULL) {
+                wd = -1;
+                return -1;
+            }
             unsigned char* windowBuffer = window->buffer;
             buf_to_buf(windowBuffer + lineHeight * 300 + 300 * 26 + 9,
                 282,
@@ -837,8 +924,12 @@ int win_debug(char* string)
 // 0x4C8A3C
 static void win_debug_delete(int btn, int keyCode)
 {
-    win_delete(wd);
-    wd = -1;
+    (void)btn;
+    (void)keyCode;
+    if (wd != -1) {
+        win_delete(wd);
+        wd = -1;
+    }
 }
 
 // 0x4C8A54
@@ -858,15 +949,16 @@ int win_register_menu_bar(int win, int x, int y, int width, int height, int fore
         return -1;
     }
 
-    int right = x + width;
-    if (right > window->width) {
+    if (x < 0 || y < 0 || width <= 0 || height <= 0) {
         return -1;
     }
-
-    int bottom = y + height;
-    if (bottom > window->height) {
+    long long rightLL = (long long)x + width;
+    long long bottomLL = (long long)y + height;
+    if (rightLL > window->width || bottomLL > window->height) {
         return -1;
     }
+    int right = (int)rightLL;
+    int bottom = (int)bottomLL;
 
     MenuBar* menuBar = window->menuBar = (MenuBar*)mem_malloc(sizeof(MenuBar));
     if (menuBar == NULL) {
@@ -906,7 +998,13 @@ int win_register_menu_pulldown(int win, int x, char* title, int keyCode, int ite
         return -1;
     }
 
-    if (window->menuBar->pulldownsLength == 15) {
+    if (title == NULL || items == NULL || itemsLength < 0 || itemsLength > 1000) {
+        return -1;
+    }
+    if (menuBar->pulldownsLength < 0 || menuBar->pulldownsLength >= 15) {
+        return -1;
+    }
+    if (x < 0 || x > window->width) {
         return -1;
     }
 
@@ -981,7 +1079,9 @@ int GNW_process_menu(MenuBar* menuBar, int pulldownIndex)
     // 0x53A26C
     static MenuBar* curr_menu = NULL;
 
-    if (curr_menu != NULL) {
+    if (curr_menu != NULL || menuBar == NULL
+        || pulldownIndex < 0 || pulldownIndex >= menuBar->pulldownsLength
+        || pulldownIndex >= 15) {
         return -1;
     }
 
@@ -1006,6 +1106,11 @@ int GNW_process_menu(MenuBar* menuBar, int pulldownIndex)
         keyCode = process_pull_down(win, &rect, pulldown->items, pulldown->itemsLength, pulldown->foregroundColor, pulldown->backgroundColor, menuBar, pulldownIndex);
         if (keyCode < -1) {
             pulldownIndex = -2 - keyCode;
+            if (pulldownIndex < 0 || pulldownIndex >= menuBar->pulldownsLength
+                || pulldownIndex >= 15) {
+                curr_menu = NULL;
+                return -1;
+            }
         }
     } while (keyCode < -1);
 
@@ -1020,51 +1125,69 @@ int GNW_process_menu(MenuBar* menuBar, int pulldownIndex)
     return keyCode;
 }
 
+
 // 0x4C8DD0
 static int find_first_letter(int ch, char** stringList, int stringListLength)
 {
+    if (stringList == NULL || stringListLength <= 0) {
+        return -1;
+    }
     if (ch >= 'A' && ch <= 'Z') {
         ch += ' ';
     }
-
     for (int index = 0; index < stringListLength; index++) {
         char* string = stringList[index];
-        if (string[0] == ch || string[0] == ch - ' ') {
+        if (string != NULL && string[0] != '\0'
+            && (string[0] == ch || string[0] == ch - ' ')) {
             return index;
         }
     }
-
     return -1;
 }
+
 
 // 0x4C8E10
 int win_width_needed(char** fileNameList, int fileNameListLength)
 {
+    if (fileNameList == NULL || fileNameListLength <= 0) {
+        return 0;
+    }
+    if (fileNameListLength > 100000) fileNameListLength = 100000;
     int maxWidth = 0;
-
     for (int index = 0; index < fileNameListLength; index++) {
+        if (fileNameList[index] == NULL) continue;
         int width = text_width(fileNameList[index]);
         if (width > maxWidth) {
             maxWidth = width;
         }
     }
-
     return maxWidth;
 }
 
-// 0x4C8E3C
 int win_input_str(int win, char* dest, int maxLength, int x, int y, int textColor, int backgroundColor)
 {
+    // dest must have room for maxLength + 2 bytes (text + cursor + NUL).
     Window* window = GNW_find(win);
-    unsigned char* buffer = window->buffer + window->width * y + x;
+    if (window == NULL || window->buffer == NULL || dest == NULL
+        || maxLength < 0 || maxLength > 4096
+        || x < 0 || y < 0 || x >= window->width || y >= window->height
+        || text_height() <= 0 || y + text_height() > window->height) {
+        return -1;
+    }
+    unsigned char* buffer = window->buffer + (size_t)y * (size_t)window->width + x;
 
-    int cursorPos = strlen(dest);
+    int cursorPos = (int)strlen(dest);
+    if (cursorPos > maxLength) {
+        cursorPos = maxLength;
+    }
     dest[cursorPos] = '_';
     dest[cursorPos + 1] = '\0';
 
     int lineHeight = text_height();
     int stringWidth = text_width(dest);
-    buf_fill(buffer, stringWidth, lineHeight, window->width, backgroundColor);
+    if (stringWidth > window->width - x) stringWidth = window->width - x;
+    if (stringWidth < 0) stringWidth = 0;
+    buf_fill(buffer, stringWidth, lineHeight, window->width, backgroundColor & 0xFF);
     text_to_buf(buffer, dest, stringWidth, window->width, textColor);
 
     Rect dirtyRect;
@@ -1226,10 +1349,18 @@ void win_timed_msg_defaults(unsigned int persistence)
 void GNW_intr_exit()
 {
     remove_bk_process(tm_watch_msgs);
-    while (tm_kill != -1) {
+    int guard = 0;
+    while (tm_kill != -1 && guard++ < 10) {
         tm_kill_msg();
     }
+    tm_kill = -1;
+    tm_add = 0;
+    tm_watch_active = false;
+    if (wd != -1 && GNW_find(wd) == NULL) {
+        wd = -1;
+    }
 }
+
 
 // 0x4C9A48
 static void tm_watch_msgs()
@@ -1237,50 +1368,52 @@ static void tm_watch_msgs()
     if (tm_watch_active) {
         return;
     }
-
-    tm_watch_active = 1;
-    while (tm_kill != -1) {
+    tm_watch_active = true;
+    int guard = 0;
+    while (tm_kill >= 0 && tm_kill < 5 && guard++ < 10) {
         if (elapsed_time(tm_queue[tm_kill].created) < tm_persistence) {
             break;
         }
-
         tm_kill_msg();
     }
-    tm_watch_active = 0;
+    tm_watch_active = false;
 }
+
 
 // 0x4C9A9C
 static void tm_kill_msg()
 {
-    int v0;
-
-    v0 = tm_kill;
-    if (v0 != -1) {
-        win_delete(tm_queue[tm_kill].id);
-        tm_location[tm_queue[tm_kill].location].taken = 0;
-
-        if (v0 == 5) {
-            v0 = 0;
-        }
-
-        if (v0 == tm_add) {
-            tm_add = 0;
-            tm_kill = -1;
-            remove_bk_process(tm_watch_msgs);
-            v0 = tm_kill;
-        }
+    if (tm_kill < 0 || tm_kill >= 5) {
+        tm_kill = -1;
+        return;
     }
-
-    tm_kill = v0;
+    int queueIndex = tm_kill;
+    win_delete(tm_queue[queueIndex].id);
+    int location = tm_queue[queueIndex].location;
+    if (location >= 0 && location < 5) {
+        tm_location[location].taken = 0;
+    }
+    // Advance to the next queued message (the original never incremented,
+    // so the queue could not drain).
+    int next = queueIndex + 1;
+    if (next == 5) {
+        next = 0;
+    }
+    if (next == tm_add) {
+        tm_add = 0;
+        tm_kill = -1;
+        remove_bk_process(tm_watch_msgs);
+    } else {
+        tm_kill = next;
+    }
 }
 
-// 0x4C9B20
 static void tm_kill_out_of_order(int queueIndex)
 {
     int v7;
     int v6;
 
-    if (tm_kill == -1) {
+    if (tm_kill < 0 || tm_kill >= 5 || queueIndex < 0 || queueIndex >= 5) {
         return;
     }
 
@@ -1290,7 +1423,9 @@ static void tm_kill_out_of_order(int queueIndex)
 
     win_delete(tm_queue[queueIndex].id);
 
-    tm_location[tm_queue[queueIndex].location].taken = 0;
+    if (tm_queue[queueIndex].location >= 0 && tm_queue[queueIndex].location < 5) {
+        tm_location[tm_queue[queueIndex].location].taken = 0;
+    }
 
     if (queueIndex != tm_kill) {
         v6 = queueIndex;
@@ -1322,11 +1457,14 @@ static void tm_click_response(int btn)
     int win;
     int queueIndex;
 
-    if (tm_kill == -1) {
+    if (tm_kill < 0 || tm_kill >= 5) {
         return;
     }
 
     win = win_button_winID(btn);
+    if (win == -1) {
+        return;
+    }
     queueIndex = tm_kill;
     while (win != tm_queue[queueIndex].id) {
         queueIndex++;
@@ -1344,6 +1482,10 @@ static void tm_click_response(int btn)
 // 0x4C9C48
 static int tm_index_active(int queueIndex)
 {
+    if (queueIndex < 0 || queueIndex >= 5 || tm_kill < -1 || tm_kill >= 5
+        || tm_add < 0 || tm_add >= 5) {
+        return 0;
+    }
     if (tm_kill != tm_add) {
         if (tm_kill >= tm_add) {
             if (queueIndex >= tm_add && queueIndex < tm_kill)

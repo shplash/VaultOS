@@ -26,6 +26,7 @@ void GNW_rect_exit()
 // 0x4B29D4
 void rect_clip_list(RectPtr* pCur, Rect* bound)
 {
+    if (pCur == NULL || bound == NULL) return;
     Rect v1;
     rectCopy(&v1, bound);
 
@@ -109,68 +110,46 @@ void rect_clip_list(RectPtr* pCur, Rect* bound)
     }
 }
 
+
 // 0x4B2B5C
 RectPtr rect_clip(Rect* b, Rect* t)
 {
+    if (b == NULL || t == NULL) return NULL;
     Rect clipped_t;
-    RectPtr list;
-    RectPtr* next;
-    Rect clipped_b[4];
-    int k;
-
-    list = NULL;
-
-    if (rect_inside_bound(t, b, &clipped_t) == 0) {
-        clipped_b[0].ulx = b->ulx;
-        clipped_b[0].uly = b->uly;
-        clipped_b[0].lrx = b->lrx;
-        clipped_b[0].lry = clipped_t.uly - 1;
-
-        clipped_b[1].ulx = b->ulx;
-        clipped_b[1].uly = clipped_t.uly;
-        clipped_b[1].lrx = clipped_t.ulx - 1;
-        clipped_b[1].lry = clipped_t.lry;
-
-        clipped_b[2].ulx = clipped_t.lrx + 1;
-        clipped_b[2].uly = clipped_t.uly;
-        clipped_b[2].lrx = b->lrx;
-        clipped_b[2].lry = clipped_t.lry;
-
-        clipped_b[3].ulx = b->ulx;
-        clipped_b[3].uly = clipped_t.lry + 1;
-        clipped_b[3].lrx = b->lrx;
-        clipped_b[3].lry = b->lry;
-
-        next = &list;
-        for (k = 0; k < 4; k++) {
-            if (clipped_b[k].lrx >= clipped_b[k].ulx && clipped_b[k].lry >= clipped_b[k].uly) {
-                list = rect_malloc();
-                *next = list;
-                if (list == NULL) {
-                    return NULL;
-                }
-
-                list->rect = clipped_b[k];
-                list->next = NULL;
-
-                next = &list;
-            }
-        }
-    } else {
-        list = rect_malloc();
+    if (rect_inside_bound(t, b, &clipped_t) != 0) {
+        RectPtr list = rect_malloc();
         if (list != NULL) {
-            list->rect.ulx = b->ulx;
-            list->rect.uly = b->uly;
-            list->rect.lrx = b->lrx;
-            list->rect.lry = b->lry;
+            list->rect = *b;
             list->next = NULL;
         }
+        return list;
     }
 
+    Rect clipped_b[4];
+    clipped_b[0] = { b->ulx, b->uly, b->lrx, clipped_t.uly - 1 };
+    clipped_b[1] = { b->ulx, clipped_t.uly, clipped_t.ulx - 1, clipped_t.lry };
+    clipped_b[2] = { clipped_t.lrx + 1, clipped_t.uly, b->lrx, clipped_t.lry };
+    clipped_b[3] = { b->ulx, clipped_t.lry + 1, b->lrx, b->lry };
+
+    RectPtr list = NULL;
+    RectPtr* next = &list;
+    for (int k = 0; k < 4; k++) {
+        if (clipped_b[k].lrx >= clipped_b[k].ulx && clipped_b[k].lry >= clipped_b[k].uly) {
+            RectPtr node = rect_malloc();
+            if (node == NULL) {
+                // Return the partial list rather than corrupting it.
+                *next = NULL;
+                return list;
+            }
+            node->rect = clipped_b[k];
+            node->next = NULL;
+            *next = node;
+            next = &(node->next);
+        }
+    }
     return list;
 }
 
-// 0x4B2C68
 RectPtr rect_malloc()
 {
     RectPtr temp;
@@ -198,19 +177,22 @@ RectPtr rect_malloc()
     return temp;
 }
 
+
 // 0x4B2CB4
 void rect_free(RectPtr ptr)
 {
+    if (ptr == NULL) return;
+    // Double-free would create a free-list cycle; refuse duplicates.
+    for (RectPtr node = rlist; node != NULL; node = node->next) {
+        if (node == ptr) return;
+    }
     ptr->next = rlist;
     rlist = ptr;
 }
 
-// Calculates a union of two source rectangles and places it into result
-// rectangle.
-//
-// 0x4B2CC8
 void rect_min_bound(const Rect* r1, const Rect* r2, Rect* min_bound)
 {
+    if (r1 == NULL || r2 == NULL || min_bound == NULL) return;
     min_bound->ulx = std::min(r1->ulx, r2->ulx);
     min_bound->uly = std::min(r1->uly, r2->uly);
     min_bound->lrx = std::max(r1->lrx, r2->lrx);
@@ -224,6 +206,7 @@ void rect_min_bound(const Rect* r1, const Rect* r2, Rect* min_bound)
 // 0x4B2D18
 int rect_inside_bound(const Rect* r1, const Rect* bound, Rect* r2)
 {
+    if (r1 == NULL || bound == NULL || r2 == NULL) return -1;
     r2->ulx = r1->ulx;
     r2->uly = r1->uly;
     r2->lrx = r1->lrx;

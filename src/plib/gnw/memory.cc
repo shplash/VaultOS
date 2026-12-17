@@ -34,7 +34,8 @@ static void* my_malloc(size_t size);
 static void* my_realloc(void* ptr, size_t size);
 static void my_free(void* ptr);
 static void* mem_prep_block(void* block, size_t size);
-static void mem_check_block(void* block);
+static bool mem_check_block(void* block);
+static bool mem_total_size(size_t size, size_t* totalPtr);
 
 // 0x539D18
 static MallocFunc* p_malloc = my_malloc;
@@ -57,126 +58,101 @@ static size_t mem_allocated = 0;
 // 0x539D30
 static size_t max_allocated = 0;
 
+
 // 0x4AEBE0
 char* mem_strdup(const char* string)
 {
-    char* copy = NULL;
-    if (string != NULL) {
-        copy = (char*)p_malloc(strlen(string) + 1);
-        strcpy(copy, string);
-    }
+    if (string == NULL) return NULL;
+    size_t length = strlen(string);
+    if (length == (size_t)-1) return NULL;
+    char* copy = (char*)p_malloc(length + 1);
+    if (copy == NULL) return NULL;
+    memcpy(copy, string, length + 1);
     return copy;
 }
 
-// 0x4AEC30
 void* mem_malloc(size_t size)
 {
     return p_malloc(size);
 }
 
+
+static bool mem_total_size(size_t size, size_t* totalPtr)
+{
+    if (size == 0) size = 1;
+    size_t overhead = sizeof(MemoryBlockHeader) + sizeof(MemoryBlockFooter) + sizeof(int);
+    if (size > (size_t)-1 - overhead) return false;
+    size_t total = size + sizeof(MemoryBlockHeader) + sizeof(MemoryBlockFooter);
+    total += sizeof(int) - total % sizeof(int);
+    *totalPtr = total;
+    return true;
+}
+
 // 0x4AEC38
 static void* my_malloc(size_t size)
 {
-    void* ptr = NULL;
-
-    if (size != 0) {
-        size += sizeof(MemoryBlockHeader) + sizeof(MemoryBlockFooter);
-        size += sizeof(int) - size % sizeof(int);
-
-        unsigned char* block = (unsigned char*)malloc(size);
-        if (block != NULL) {
-            // NOTE: Uninline.
-            ptr = mem_prep_block(block, size);
-
-            num_blocks++;
-            if (num_blocks > max_blocks) {
-                max_blocks = num_blocks;
-            }
-
-            mem_allocated += size;
-            if (mem_allocated > max_allocated) {
-                max_allocated = mem_allocated;
-            }
-        }
-    }
-
+    size_t total;
+    if (!mem_total_size(size, &total)) return NULL;
+    unsigned char* block = (unsigned char*)malloc(total);
+    if (block == NULL) return NULL;
+    void* ptr = mem_prep_block(block, total);
+    num_blocks++;
+    if (num_blocks > max_blocks) max_blocks = num_blocks;
+    mem_allocated += total;
+    if (mem_allocated > max_allocated) max_allocated = mem_allocated;
     return ptr;
 }
 
-// 0x4AECB0
 void* mem_realloc(void* ptr, size_t size)
 {
     return p_realloc(ptr, size);
 }
 
+
 // 0x4AECB8
 static void* my_realloc(void* ptr, size_t size)
 {
-    if (ptr != NULL) {
-        unsigned char* block = (unsigned char*)ptr - sizeof(MemoryBlockHeader);
-
-        MemoryBlockHeader* header = (MemoryBlockHeader*)block;
-        size_t oldSize = header->size;
-
-        mem_allocated -= oldSize;
-
-        mem_check_block(block);
-
-        if (size != 0) {
-            size += sizeof(MemoryBlockHeader) + sizeof(MemoryBlockFooter);
-            size += sizeof(int) - size % sizeof(int);
-        }
-
-        unsigned char* newBlock = (unsigned char*)realloc(block, size);
-        if (newBlock != NULL) {
-            mem_allocated += size;
-            if (mem_allocated > max_allocated) {
-                max_allocated = mem_allocated;
-            }
-
-            // NOTE: Uninline.
-            ptr = mem_prep_block(newBlock, size);
-        } else {
-            if (size != 0) {
-                mem_allocated += oldSize;
-
-                debug_printf("%s,%u: ", __FILE__, __LINE__); // "Memory.c", 195
-                debug_printf("Realloc failure.\n");
-            } else {
-                num_blocks--;
-            }
-            ptr = NULL;
-        }
-    } else {
-        ptr = p_malloc(size);
+    if (ptr == NULL) return my_malloc(size);
+    unsigned char* block = (unsigned char*)ptr - sizeof(MemoryBlockHeader);
+    if (!mem_check_block(block)) return NULL;
+    size_t oldSize = ((MemoryBlockHeader*)block)->size;
+    if (size == 0) {
+        my_free(ptr);
+        return NULL;
     }
-
-    return ptr;
+    size_t total;
+    if (!mem_total_size(size, &total)) return NULL;
+    unsigned char* newBlock = (unsigned char*)realloc(block, total);
+    if (newBlock == NULL) {
+        debug_printf("%s,%u: ", __FILE__, __LINE__);
+        debug_printf("Realloc failure.\n");
+        return NULL;
+    }
+    mem_allocated = mem_allocated >= oldSize ? mem_allocated - oldSize + total : total;
+    if (mem_allocated > max_allocated) max_allocated = mem_allocated;
+    return mem_prep_block(newBlock, total);
 }
 
-// 0x4AED84
 void mem_free(void* ptr)
 {
     p_free(ptr);
 }
 
+
 // 0x4AED8C
 static void my_free(void* ptr)
 {
-    if (ptr != NULL) {
-        void* block = (unsigned char*)ptr - sizeof(MemoryBlockHeader);
-        MemoryBlockHeader* header = (MemoryBlockHeader*)block;
-
-        mem_check_block(block);
-
-        mem_allocated -= header->size;
-        num_blocks--;
-
-        free(block);
-    }
+    if (ptr == NULL) return;
+    void* block = (unsigned char*)ptr - sizeof(MemoryBlockHeader);
+    if (!mem_check_block(block)) return;
+    MemoryBlockHeader* header = (MemoryBlockHeader*)block;
+    size_t size = header->size;
+    header->guard = 0;
+    mem_allocated = mem_allocated >= size ? mem_allocated - size : 0;
+    if (num_blocks > 0) num_blocks--;
+    free(block);
 }
 
-// 0x4AEDBC
 void mem_check()
 {
     if (p_malloc == my_malloc) {
@@ -189,9 +165,15 @@ void mem_check()
 void mem_register_func(MallocFunc* mallocFunc, ReallocFunc* reallocFunc, FreeFunc* freeFunc)
 {
     if (!GNW_win_init_flag) {
-        p_malloc = mallocFunc;
-        p_realloc = reallocFunc;
-        p_free = freeFunc;
+        if (mallocFunc != NULL && reallocFunc != NULL && freeFunc != NULL) {
+            p_malloc = mallocFunc;
+            p_realloc = reallocFunc;
+            p_free = freeFunc;
+        } else {
+            p_malloc = my_malloc;
+            p_realloc = my_realloc;
+            p_free = my_free;
+        }
     }
 }
 
@@ -212,20 +194,25 @@ static void* mem_prep_block(void* block, size_t size)
 }
 
 // 0x4AEE44
-static void mem_check_block(void* block)
+static bool mem_check_block(void* block)
 {
-    MemoryBlockHeader* header;
-    MemoryBlockFooter* footer;
-
-    header = (MemoryBlockHeader*)block;
-    if (header->guard != MEMORY_BLOCK_HEADER_GUARD) {
+    MemoryBlockHeader* header = (MemoryBlockHeader*)block;
+    if (header->guard != (int)MEMORY_BLOCK_HEADER_GUARD) {
         debug_printf("Memory header stomped.\n");
+        return false;
     }
-
-    footer = (MemoryBlockFooter*)((unsigned char*)block + header->size - sizeof(MemoryBlockFooter));
-    if (footer->guard != MEMORY_BLOCK_FOOTER_GUARD) {
+    size_t minimum = sizeof(MemoryBlockHeader) + sizeof(MemoryBlockFooter);
+    if (header->size < minimum || header->size % sizeof(int) != 0
+        || header->size > mem_allocated) {
+        debug_printf("Memory block size corrupted.\n");
+        return false;
+    }
+    MemoryBlockFooter* footer = (MemoryBlockFooter*)((unsigned char*)block + header->size - sizeof(MemoryBlockFooter));
+    if (footer->guard != (int)MEMORY_BLOCK_FOOTER_GUARD) {
         debug_printf("Memory footer stomped.\n");
+        return false;
     }
+    return true;
 }
 
 } // namespace fallout

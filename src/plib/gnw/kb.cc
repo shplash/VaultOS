@@ -155,7 +155,7 @@ void kb_clear()
     if (kb_installed) {
         keynumpress = 0;
 
-        for (i = 0; i < 256; i++) {
+        for (i = 0; i < SDL_NUM_SCANCODES; i++) {
             keys[i] = 0;
         }
 
@@ -272,25 +272,22 @@ int kb_get_layout()
     return kb_layout;
 }
 
+
 // 0x4B6694
 int kb_ascii_to_scan(int ascii)
 {
-    int k;
-
-    for (k = 0; k < 256; k++) {
-        if (ascii_table[k].normal == k
-            || ascii_table[k].shift == k
-            || ascii_table[k].left_alt == k
-            || ascii_table[k].right_alt == k
-            || ascii_table[k].ctrl == k) {
+    for (int k = 0; k < 256; k++) {
+        if (ascii_table[k].normal == ascii
+            || ascii_table[k].shift == ascii
+            || ascii_table[k].left_alt == ascii
+            || ascii_table[k].right_alt == ascii
+            || ascii_table[k].ctrl == ascii) {
             return k;
         }
     }
-
     return -1;
 }
 
-// 0x4B66F0
 unsigned int kb_elapsed_time()
 {
     return elapsed_time(kb_idle_start_time);
@@ -305,8 +302,13 @@ void kb_reset_elapsed_time()
 // 0x4B6708
 void kb_simulate_key(KeyboardData* data)
 {
-    if (vcr_state == 0) {
-        if (vcr_buffer_index != VCR_BUFFER_CAPACITY - 1) {
+    if (data == NULL) return;
+    // keys[]/ascii_table are indexed by scan code; reject anything outside
+    // the representable range (crafted VCR entries included) instead of
+    // indexing out of bounds or aliasing via the unsigned-char scan_code.
+    if (data->key < 0 || data->key > 255 || data->key >= SDL_NUM_SCANCODES) return;
+    if (vcr_state == VCR_STATE_RECORDING && vcr_buffer != NULL) {
+        if (vcr_buffer_index >= 0 && vcr_buffer_index < VCR_BUFFER_CAPACITY - 1) {
             VcrEntry* vcrEntry = &(vcr_buffer[vcr_buffer_index]);
             vcrEntry->type = VCR_ENTRY_TYPE_KEYBOARD_EVENT;
             vcrEntry->keyboardEvent.key = data->key & 0xFFFF;
@@ -331,9 +333,9 @@ void kb_simulate_key(KeyboardData* data)
     if (keys[physicalKey] != keyState) {
         keys[physicalKey] = keyState;
         if (keyState == KEY_STATE_DOWN) {
-            keynumpress++;
+            if (keynumpress < 255) keynumpress++;
         } else if (keyState == KEY_STATE_UP) {
-            keynumpress--;
+            if (keynumpress > 0) keynumpress--;
         }
     }
 
@@ -2126,6 +2128,7 @@ static void kb_toggle_scroll()
 static int kb_buffer_put(key_data_t* key_data)
 {
     int rc = -1;
+    if (key_data == NULL) return -1;
 
     if (((kb_put + 1) & (KEY_QUEUE_SIZE - 1)) != kb_get) {
         kb_buffer[kb_put] = *key_data;
@@ -2164,6 +2167,7 @@ static int kb_buffer_get(key_data_t* key_data)
 static int kb_buffer_peek(int index, key_data_t** keyboardEventPtr)
 {
     int rc = -1;
+    if (index < 0 || keyboardEventPtr == NULL) return -1;
 
     if (kb_get != kb_put) {
         int end;

@@ -11,6 +11,7 @@ static bool vcr_create_buffer();
 static bool vcr_destroy_buffer();
 static bool vcr_clear_buffer();
 static bool vcr_load_buffer();
+static void vcr_atexit_handler();
 
 // 0x51E2F0
 VcrEntry* vcr_buffer = NULL;
@@ -82,7 +83,7 @@ bool vcr_record(const char* fileName)
     }
 
     if (vcr_registered_atexit == 0) {
-        vcr_registered_atexit = atexit(vcr_stop);
+        vcr_registered_atexit = atexit(vcr_atexit_handler) == 0 ? 1 : 0;
     }
 
     VcrEntry* vcrEntry = &(vcr_buffer[vcr_buffer_index]);
@@ -131,6 +132,7 @@ bool vcr_play(const char* fileName, unsigned int terminationFlags, VcrPlaybackCo
 
     if (!vcr_load_buffer()) {
         db_fclose(vcr_file);
+        vcr_file = NULL;
         // NOTE: Uninline.
         vcr_destroy_buffer();
         return false;
@@ -166,6 +168,14 @@ void vcr_stop()
     kb_clear();
 }
 
+// atexit must flush/close synchronously: a bare stop request would never
+// be processed by vcr_update() once the process is exiting.
+static void vcr_atexit_handler()
+{
+    vcr_stop();
+    vcr_update();
+}
+
 // 0x4D2918
 int vcr_status()
 {
@@ -178,41 +188,49 @@ int vcr_update()
     if ((vcr_state & VCR_STATE_STOP_REQUESTED) != 0) {
         vcr_state &= ~VCR_STATE_STOP_REQUESTED;
 
+        VcrPlaybackCompletionCallback* callback = NULL;
+        int condition = vcr_terminated_condition;
         switch (vcr_state) {
         case VCR_STATE_RECORDING:
             vcr_dump_buffer();
-
-            db_fclose(vcr_file);
-            vcr_file = NULL;
-
-            // NOTE: Uninline.
+            if (vcr_file != NULL) {
+                db_fclose(vcr_file);
+                vcr_file = NULL;
+            }
             vcr_destroy_buffer();
-
             break;
         case VCR_STATE_PLAYING:
-            db_fclose(vcr_file);
-            vcr_file = NULL;
-
-            // NOTE: Uninline.
-            vcr_destroy_buffer();
-
-            kb_set_layout(vcr_old_layout);
-
-            if (vcr_notify_callback != NULL) {
-                vcr_notify_callback(vcr_terminated_condition);
+            if (vcr_file != NULL) {
+                db_fclose(vcr_file);
+                vcr_file = NULL;
             }
+            vcr_destroy_buffer();
+            kb_set_layout(vcr_old_layout);
+            callback = vcr_notify_callback;
+            vcr_notify_callback = NULL;
             break;
         }
 
+        // Turn off before the callback so it may start a new recording or
+        // playback without this function overwriting its state.
         vcr_state = VCR_STATE_TURNED_OFF;
+        if (callback != NULL) {
+            callback(condition);
+        }
+        if (vcr_state != VCR_STATE_TURNED_OFF) {
+            return 0;
+        }
     }
 
     switch (vcr_state) {
     case VCR_STATE_RECORDING:
         vcr_counter++;
         vcr_time = elapsed_time(vcr_start_time);
-        if (vcr_buffer_index == VCR_BUFFER_CAPACITY - 1) {
-            vcr_dump_buffer();
+        if (vcr_buffer_index >= VCR_BUFFER_CAPACITY - 1) {
+            if (!vcr_dump_buffer()) {
+                // Drop rather than let appenders write past the buffer.
+                vcr_clear_buffer();
+            }
         }
         break;
     case VCR_STATE_PLAYING:
@@ -220,12 +238,15 @@ int vcr_update()
             VcrEntry* vcrEntry = &(vcr_buffer[vcr_buffer_index]);
             if (vcr_last_play_event.counter < vcrEntry->counter) {
                 if (vcrEntry->time > vcr_last_play_event.time) {
-                    unsigned int delay = vcr_last_play_event.time;
-                    delay += (vcr_counter - vcr_last_play_event.counter)
+                    // 64-bit math and a capped wait: crafted times must
+                    // not overflow or busy-wait for hours.
+                    unsigned long long delay = vcr_last_play_event.time;
+                    delay += (unsigned long long)(vcr_counter - vcr_last_play_event.counter)
                         * (vcrEntry->time - vcr_last_play_event.time)
                         / (vcrEntry->counter - vcr_last_play_event.counter);
-
-                    while (elapsed_time(vcr_start_time) < delay) {
+                    unsigned long long cap = (unsigned long long)elapsed_time(vcr_start_time) + 5000;
+                    if (delay > cap) delay = cap;
+                    while ((unsigned long long)elapsed_time(vcr_start_time) < delay) {
                     }
                 }
             }
@@ -233,11 +254,12 @@ int vcr_update()
             vcr_counter++;
 
             int rc = 0;
-            while (vcr_counter >= vcr_buffer[vcr_buffer_index].counter) {
+            while (vcr_buffer_index < vcr_buffer_end
+                && vcr_counter >= vcr_buffer[vcr_buffer_index].counter) {
                 vcr_time = elapsed_time(vcr_start_time);
-                if (vcr_time > vcr_buffer[vcr_buffer_index].time + 5
-                    || vcr_time < vcr_buffer[vcr_buffer_index].time - 5) {
-                    vcr_start_time += vcr_time - vcr_buffer[vcr_buffer_index].time;
+                long long timeDiff = (long long)vcr_time - (long long)vcr_buffer[vcr_buffer_index].time;
+                if (timeDiff > 5 || timeDiff < -5) {
+                    vcr_start_time = (unsigned int)((long long)vcr_start_time + timeDiff);
                 }
 
                 switch (vcr_buffer[vcr_buffer_index].type) {
@@ -248,7 +270,7 @@ int vcr_update()
                     while (mouse_get_buttons() != 0) {
                         mouse_info();
                     }
-                    vcr_state = VCR_ENTRY_TYPE_INITIAL_STATE;
+                    vcr_state = VCR_STATE_PLAYING;
                     mouse_hide();
                     mouse_set_position(vcr_buffer[vcr_buffer_index].initial.mouseX, vcr_buffer[vcr_buffer_index].initial.mouseY);
                     mouse_show();
@@ -261,6 +283,9 @@ int vcr_update()
                     if (1) {
                         KeyboardData keyboardData;
                         keyboardData.key = vcr_buffer[vcr_buffer_index].keyboardEvent.key;
+                        // Recordings store key presses only; `down` was
+                        // previously left uninitialized.
+                        keyboardData.down = 1;
                         kb_simulate_key(&keyboardData);
                     }
                     break;
@@ -336,13 +361,11 @@ static bool vcr_clear_buffer()
 // 0x4D2CF0
 bool vcr_dump_buffer()
 {
-    if (vcr_buffer == NULL) {
+    if (vcr_buffer == NULL || vcr_file == NULL) {
         return false;
     }
-
-    if (vcr_file == NULL) {
-        return false;
-    }
+    if (vcr_buffer_index < 0) vcr_buffer_index = 0;
+    if (vcr_buffer_index > VCR_BUFFER_CAPACITY) vcr_buffer_index = VCR_BUFFER_CAPACITY;
 
     for (int index = 0; index < vcr_buffer_index; index++) {
         if (!vcr_save_record(&(vcr_buffer[index]), vcr_file)) {
@@ -386,6 +409,7 @@ static bool vcr_load_buffer()
 // 0x4D2E00
 bool vcr_save_record(VcrEntry* vcrEntry, DB_FILE* stream)
 {
+    if (vcrEntry == NULL || stream == NULL) return false;
     if (db_fwriteUInt32(stream, vcrEntry->type) == -1) return false;
     if (db_fwriteUInt32(stream, vcrEntry->time) == -1) return false;
     if (db_fwriteUInt32(stream, vcrEntry->counter) == -1) return false;
@@ -412,6 +436,7 @@ bool vcr_save_record(VcrEntry* vcrEntry, DB_FILE* stream)
 // 0x4D2EE4
 bool vcr_load_record(VcrEntry* vcrEntry, DB_FILE* stream)
 {
+    if (vcrEntry == NULL || stream == NULL) return false;
     if (db_freadUInt32(stream, &(vcrEntry->type)) == -1) return false;
     if (db_freadUInt32(stream, &(vcrEntry->time)) == -1) return false;
     if (db_freadUInt32(stream, &(vcrEntry->counter)) == -1) return false;
@@ -421,14 +446,24 @@ bool vcr_load_record(VcrEntry* vcrEntry, DB_FILE* stream)
         if (db_freadInt32(stream, &(vcrEntry->initial.mouseX)) == -1) return false;
         if (db_freadInt32(stream, &(vcrEntry->initial.mouseY)) == -1) return false;
         if (db_freadInt32(stream, &(vcrEntry->initial.keyboardLayout)) == -1) return false;
+        if (vcrEntry->initial.mouseX < -10000) vcrEntry->initial.mouseX = -10000;
+        if (vcrEntry->initial.mouseX > 10000) vcrEntry->initial.mouseX = 10000;
+        if (vcrEntry->initial.mouseY < -10000) vcrEntry->initial.mouseY = -10000;
+        if (vcrEntry->initial.mouseY > 10000) vcrEntry->initial.mouseY = 10000;
         return true;
     case VCR_ENTRY_TYPE_KEYBOARD_EVENT:
         if (db_freadInt16(stream, &(vcrEntry->keyboardEvent.key)) == -1) return false;
+        if (vcrEntry->keyboardEvent.key < 0 || vcrEntry->keyboardEvent.key > 255) return false;
         return true;
     case VCR_ENTRY_TYPE_MOUSE_EVENT:
         if (db_freadInt32(stream, &(vcrEntry->mouseEvent.dx)) == -1) return false;
         if (db_freadInt32(stream, &(vcrEntry->mouseEvent.dy)) == -1) return false;
         if (db_freadInt32(stream, &(vcrEntry->mouseEvent.buttons)) == -1) return false;
+        if (vcrEntry->mouseEvent.dx < -10000) vcrEntry->mouseEvent.dx = -10000;
+        if (vcrEntry->mouseEvent.dx > 10000) vcrEntry->mouseEvent.dx = 10000;
+        if (vcrEntry->mouseEvent.dy < -10000) vcrEntry->mouseEvent.dy = -10000;
+        if (vcrEntry->mouseEvent.dy > 10000) vcrEntry->mouseEvent.dy = 10000;
+        vcrEntry->mouseEvent.buttons &= 0x03;
         return true;
     }
 

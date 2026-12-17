@@ -20,9 +20,14 @@ include(FetchContent)
 # 'git submodule ...': Git_VERSION=''".
 find_package(Git QUIET)
 
+# Pinned by full commit SHA, not the mutable release tag: this is the commit
+# the release-2.26.1 tag points at (a lightweight tag, verified with
+# `git ls-remote https://github.com/libsdl-org/SDL.git
+# 'refs/tags/release-2.26.1*'`, which returned this SHA with no annotated-tag
+# dereference). Bump the SHA and this comment together.
 FetchContent_Declare(sdl2
     GIT_REPOSITORY "https://github.com/libsdl-org/SDL"
-    GIT_TAG "release-2.26.1"
+    GIT_TAG "f17058b562c8a1090c0c996b42982721ace90903" # release-2.26.1
     GIT_SUBMODULES ""
     GIT_SUBMODULES_RECURSE FALSE
 )

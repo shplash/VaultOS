@@ -1,7 +1,8 @@
 #include "plib/gnw/touch.h"
 
 #include <algorithm>
-#include <stack>
+#include <deque>
+#include <math.h>
 
 #include "plib/gnw/svga.h"
 
@@ -34,7 +35,18 @@ struct Touch {
 
 static Touch touches[MAX_TOUCHES];
 static Gesture currentGesture;
-static std::stack<Gesture> gestureEventsQueue;
+// FIFO (was a LIFO stack, which reversed gesture order when more than one
+// was queued) with a hard cap so a fast producer cannot grow it without
+// limit; oldest gestures are dropped first.
+static std::deque<Gesture> gestureEventsQueue;
+#define GESTURE_QUEUE_CAPACITY 128
+static void queue_gesture(const Gesture& gesture)
+{
+    if (gestureEventsQueue.size() >= GESTURE_QUEUE_CAPACITY) {
+        gestureEventsQueue.pop_front();
+    }
+    gestureEventsQueue.push_back(gesture);
+}
 
 // Set by the input layer while a menu is on screen.
 static bool immediatePress = false;
@@ -46,12 +58,25 @@ void touch_set_immediate_press(bool enabled)
 
 static int find_touch(SDL_FingerID fingerId)
 {
+    // Only live slots match: an unused slot keeps its old fingerId, and
+    // matching it would resurrect a stale touch (fingerId 0 included).
     for (int index = 0; index < MAX_TOUCHES; index++) {
-        if (touches[index].fingerId == fingerId) {
+        if (touches[index].used && touches[index].fingerId == fingerId) {
             return index;
         }
     }
     return -1;
+}
+
+static bool touch_event_location(SDL_TouchFingerEvent* event, TouchLocation* location)
+{
+    if (event == NULL || location == NULL) return false;
+    if (!isfinite(event->x) || !isfinite(event->y)) return false;
+    float fx = event->x < 0.0f ? 0.0f : (event->x > 1.0f ? 1.0f : event->x);
+    float fy = event->y < 0.0f ? 0.0f : (event->y > 1.0f ? 1.0f : event->y);
+    location->x = static_cast<int>(fx * screenGetWidth());
+    location->y = static_cast<int>(fy * screenGetHeight());
+    return true;
 }
 
 static int find_unused_touch_index()
@@ -69,6 +94,7 @@ static TouchLocation touch_get_start_location_centroid(int* indexes, int length)
     TouchLocation centroid;
     centroid.x = 0;
     centroid.y = 0;
+    if (indexes == NULL || length <= 0) return centroid;
     for (int index = 0; index < length; index++) {
         centroid.x += touches[indexes[index]].startLocation.x;
         centroid.y += touches[indexes[index]].startLocation.y;
@@ -83,6 +109,7 @@ static TouchLocation touch_get_current_location_centroid(int* indexes, int lengt
     TouchLocation centroid;
     centroid.x = 0;
     centroid.y = 0;
+    if (indexes == NULL || length <= 0) return centroid;
     for (int index = 0; index < length; index++) {
         centroid.x += touches[indexes[index]].currentLocation.x;
         centroid.y += touches[indexes[index]].currentLocation.y;
@@ -92,49 +119,49 @@ static TouchLocation touch_get_current_location_centroid(int* indexes, int lengt
     return centroid;
 }
 
+
 void touch_handle_start(SDL_TouchFingerEvent* event)
 {
-    // On iOS `fingerId` is an address of underlying `UITouch` object. When
-    // `touchesBegan` is called this object might be reused, but with
-    // incresed `tapCount` (which is ignored in this implementation).
+    TouchLocation location;
+    if (!touch_event_location(event, &location)) return;
     int index = find_touch(event->fingerId);
-    if (index == -1) {
-        index = find_unused_touch_index();
-    }
-
+    if (index == -1) index = find_unused_touch_index();
     if (index != -1) {
         Touch* touch = &(touches[index]);
         touch->used = true;
         touch->fingerId = event->fingerId;
         touch->startTimestamp = event->timestamp;
-        touch->startLocation.x = static_cast<int>(event->x * screenGetWidth());
-        touch->startLocation.y = static_cast<int>(event->y * screenGetHeight());
+        touch->startLocation = location;
         touch->currentTimestamp = touch->startTimestamp;
-        touch->currentLocation = touch->startLocation;
+        touch->currentLocation = location;
         touch->phase = TOUCH_PHASE_BEGAN;
     }
 }
 
+
 void touch_handle_move(SDL_TouchFingerEvent* event)
 {
+    TouchLocation location;
+    if (!touch_event_location(event, &location)) return;
     int index = find_touch(event->fingerId);
     if (index != -1) {
         Touch* touch = &(touches[index]);
         touch->currentTimestamp = event->timestamp;
-        touch->currentLocation.x = static_cast<int>(event->x * screenGetWidth());
-        touch->currentLocation.y = static_cast<int>(event->y * screenGetHeight());
+        touch->currentLocation = location;
         touch->phase = TOUCH_PHASE_MOVED;
     }
 }
 
+
 void touch_handle_end(SDL_TouchFingerEvent* event)
 {
+    TouchLocation location;
+    if (!touch_event_location(event, &location)) return;
     int index = find_touch(event->fingerId);
     if (index != -1) {
         Touch* touch = &(touches[index]);
         touch->currentTimestamp = event->timestamp;
-        touch->currentLocation.x = static_cast<int>(event->x * screenGetWidth());
-        touch->currentLocation.y = static_cast<int>(event->y * screenGetHeight());
+        touch->currentLocation = location;
         touch->phase = TOUCH_PHASE_ENDED;
     }
 }
@@ -217,10 +244,10 @@ void touch_process_gesture()
                 currentGesture.state = kChanged;
                 currentGesture.x = centroid.x;
                 currentGesture.y = centroid.y;
-                gestureEventsQueue.push(currentGesture);
+                queue_gesture(currentGesture);
             } else {
                 currentGesture.state = kEnded;
-                gestureEventsQueue.push(currentGesture);
+                queue_gesture(currentGesture);
             }
         }
 
@@ -253,7 +280,7 @@ void touch_process_gesture()
                 currentGesture.numberOfTouches = endedCount;
                 currentGesture.x = currentCentroid.x;
                 currentGesture.y = currentCentroid.y;
-                gestureEventsQueue.push(currentGesture);
+                queue_gesture(currentGesture);
 
                 // Reset tap gesture immediately.
                 currentGesture.type = kUnrecognized;
@@ -274,7 +301,7 @@ void touch_process_gesture()
                 currentGesture.numberOfTouches = 1;
                 currentGesture.x = startCentroid.x;
                 currentGesture.y = startCentroid.y;
-                gestureEventsQueue.push(currentGesture);
+                queue_gesture(currentGesture);
             } else if (abs(currentCentroid.x - startCentroid.x) >= PAN_MINIMUM_MOVEMENT
                 || abs(currentCentroid.y - startCentroid.y) >= PAN_MINIMUM_MOVEMENT) {
                 currentGesture.type = kPan;
@@ -282,14 +309,14 @@ void touch_process_gesture()
                 currentGesture.numberOfTouches = activeCount;
                 currentGesture.x = currentCentroid.x;
                 currentGesture.y = currentCentroid.y;
-                gestureEventsQueue.push(currentGesture);
+                queue_gesture(currentGesture);
             } else if (SDL_GetTicks() - touches[active[0]].startTimestamp >= LONG_PRESS_MINIMUM_DURATION) {
                 currentGesture.type = kLongPress;
                 currentGesture.state = kBegan;
                 currentGesture.numberOfTouches = activeCount;
                 currentGesture.x = currentCentroid.x;
                 currentGesture.y = currentCentroid.y;
-                gestureEventsQueue.push(currentGesture);
+                queue_gesture(currentGesture);
             }
         }
     }
@@ -297,13 +324,11 @@ void touch_process_gesture()
 
 bool touch_get_gesture(Gesture* gesture)
 {
-    if (gestureEventsQueue.empty()) {
+    if (gesture == NULL || gestureEventsQueue.empty()) {
         return false;
     }
-
-    *gesture = gestureEventsQueue.top();
-    gestureEventsQueue.pop();
-
+    *gesture = gestureEventsQueue.front();
+    gestureEventsQueue.pop_front();
     return true;
 }
 

@@ -53,6 +53,9 @@ typedef struct Font {
 
     FontInfo* info;
     unsigned char* data;
+
+    // Size of [data] in bytes (validated at load; not part of the file).
+    int dataSize;
 } Font;
 
 extern text_to_buf_func* text_to_buf;

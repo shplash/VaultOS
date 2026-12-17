@@ -52,36 +52,41 @@ static bool canPresent()
         && gSdlRenderer != NULL;
 }
 
+
 // 0x4CB310
 void GNW95_SetPaletteEntries(unsigned char* palette, int start, int count)
 {
-    if (canPresent() && gSdlSurface->format->palette != NULL) {
+    if (palette == NULL || count <= 0) return;
+    if (start < 0) {
+        palette += (long long)(-start) * 3;
+        count += start;
+        start = 0;
+    }
+    if (start > 255 || count <= 0) return;
+    if (count > 256 - start) count = 256 - start;
+    if (canPresent() && gSdlSurface->format != NULL && gSdlSurface->format->palette != NULL) {
         SDL_Color colors[256];
-
-        if (count != 0) {
-            for (int index = 0; index < count; index++) {
-                colors[index].r = palette[index * 3] << 2;
-                colors[index].g = palette[index * 3 + 1] << 2;
-                colors[index].b = palette[index * 3 + 2] << 2;
-                colors[index].a = 255;
-            }
+        for (int index = 0; index < count; index++) {
+            colors[index].r = (unsigned char)((palette[index * 3] > 63 ? 63 : palette[index * 3]) << 2);
+            colors[index].g = (unsigned char)((palette[index * 3 + 1] > 63 ? 63 : palette[index * 3 + 1]) << 2);
+            colors[index].b = (unsigned char)((palette[index * 3 + 2] > 63 ? 63 : palette[index * 3 + 2]) << 2);
+            colors[index].a = 255;
         }
-
         SDL_SetPaletteColors(gSdlSurface->format->palette, colors, start, count);
         SDL_BlitSurface(gSdlSurface, NULL, gSdlTextureSurface, NULL);
     }
 }
 
-// 0x4CB568
 void GNW95_SetPalette(unsigned char* palette)
 {
-    if (canPresent() && gSdlSurface->format->palette != NULL) {
+    if (palette == NULL) return;
+    if (canPresent() && gSdlSurface->format != NULL && gSdlSurface->format->palette != NULL) {
         SDL_Color colors[256];
 
         for (int index = 0; index < 256; index++) {
-            colors[index].r = palette[index * 3] << 2;
-            colors[index].g = palette[index * 3 + 1] << 2;
-            colors[index].b = palette[index * 3 + 2] << 2;
+            colors[index].r = (unsigned char)((palette[index * 3] > 63 ? 63 : palette[index * 3]) << 2);
+            colors[index].g = (unsigned char)((palette[index * 3 + 1] > 63 ? 63 : palette[index * 3 + 1]) << 2);
+            colors[index].b = (unsigned char)((palette[index * 3 + 2] > 63 ? 63 : palette[index * 3 + 2]) << 2);
             colors[index].a = 255;
         }
 
@@ -90,29 +95,51 @@ void GNW95_SetPalette(unsigned char* palette)
     }
 }
 
+
 // 0x4CB850
 void GNW95_ShowRect(unsigned char* src, unsigned int srcPitch, unsigned int a3, unsigned int srcX, unsigned int srcY, unsigned int srcWidth, unsigned int srcHeight, unsigned int destX, unsigned int destY)
 {
-    if (!canPresent()) {
-        return;
-    }
+    (void)a3;
+    if (!canPresent() || src == NULL || srcPitch == 0 || srcWidth == 0 || srcHeight == 0) return;
+    if (gSdlSurface->pixels == NULL || gSdlSurface->w <= 0 || gSdlSurface->h <= 0
+        || gSdlSurface->pitch <= 0) return;
+    // Clip against the destination surface and the source pitch. Callers
+    // pass unsigned coordinates, so negative positions arrive huge and are
+    // rejected by these bounds.
+    if (destX >= (unsigned int)gSdlSurface->w || destY >= (unsigned int)gSdlSurface->h) return;
+    if (srcX >= srcPitch) return;
+    if (srcWidth > srcPitch - srcX) srcWidth = srcPitch - srcX;
+    if (srcWidth > (unsigned int)gSdlSurface->w - destX) srcWidth = (unsigned int)gSdlSurface->w - destX;
+    if (srcHeight > (unsigned int)gSdlSurface->h - destY) srcHeight = (unsigned int)gSdlSurface->h - destY;
+    if (srcWidth == 0 || srcHeight == 0) return;
 
-    buf_to_buf(src + srcPitch * srcY + srcX, srcWidth, srcHeight, srcPitch, (unsigned char*)gSdlSurface->pixels + gSdlSurface->pitch * destY + destX, gSdlSurface->pitch);
+    buf_to_buf(src + (size_t)srcPitch * srcY + srcX, (int)srcWidth, (int)srcHeight, (int)srcPitch,
+        (unsigned char*)gSdlSurface->pixels + (size_t)gSdlSurface->pitch * destY + destX,
+        gSdlSurface->pitch);
 
     SDL_Rect srcRect;
-    srcRect.x = destX;
-    srcRect.y = destY;
-    srcRect.w = srcWidth;
-    srcRect.h = srcHeight;
-
+    srcRect.x = (int)destX;
+    srcRect.y = (int)destY;
+    srcRect.w = (int)srcWidth;
+    srcRect.h = (int)srcHeight;
     SDL_Rect destRect;
-    destRect.x = destX;
-    destRect.y = destY;
+    destRect.x = (int)destX;
+    destRect.y = (int)destY;
+    destRect.w = (int)srcWidth;
+    destRect.h = (int)srcHeight;
     SDL_BlitSurface(gSdlSurface, &srcRect, gSdlTextureSurface, &destRect);
 }
 
 bool svga_init(VideoOptions* video_options)
 {
+    if (video_options == NULL || video_options->width <= 0 || video_options->height <= 0
+        || video_options->width > 8192 || video_options->height > 8192
+        || video_options->scale <= 0 || video_options->scale > 16) {
+        return false;
+    }
+    if (gSdlWindow != NULL || gSdlSurface != NULL) {
+        svga_exit();
+    }
     SDL_SetHint(SDL_HINT_RENDER_DRIVER, "opengl");
 
     if (SDL_InitSubSystem(SDL_INIT_VIDEO) != 0) {
@@ -169,6 +196,14 @@ bool svga_init(VideoOptions* video_options)
         colors[index].a = 255;
     }
 
+    if (gSdlSurface->format == NULL || gSdlSurface->format->palette == NULL) {
+        SDL_FreeSurface(gSdlSurface);
+        gSdlSurface = NULL;
+        destroyRenderer();
+        SDL_DestroyWindow(gSdlWindow);
+        gSdlWindow = NULL;
+        return false;
+    }
     SDL_SetPaletteColors(gSdlSurface->format->palette, colors, 0, 256);
 
     scr_size.ulx = 0;
@@ -188,15 +223,18 @@ bool svga_init(VideoOptions* video_options)
     return true;
 }
 
+
 void svga_exit()
 {
     destroyRenderer();
-
+    if (gSdlSurface != NULL) {
+        SDL_FreeSurface(gSdlSurface);
+        gSdlSurface = NULL;
+    }
     if (gSdlWindow != NULL) {
         SDL_DestroyWindow(gSdlWindow);
         gSdlWindow = NULL;
     }
-
     SDL_QuitSubSystem(SDL_INIT_VIDEO);
 }
 
@@ -214,6 +252,9 @@ int screenGetHeight()
 
 static bool createRenderer(int width, int height)
 {
+    if (gSdlWindow == NULL || width <= 0 || height <= 0 || width > 8192 || height > 8192) {
+        return false;
+    }
     gSdlRenderer = SDL_CreateRenderer(gSdlWindow, -1, 0);
     if (gSdlRenderer == NULL) {
         return false;

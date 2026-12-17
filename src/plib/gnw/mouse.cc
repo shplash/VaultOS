@@ -1,5 +1,8 @@
 #include "plib/gnw/mouse.h"
 
+#include <math.h>
+#include <string.h>
+
 #include "game/inventry.h"
 #include "game/ios_screen.h"
 #include "plib/color/color.h"
@@ -52,6 +55,19 @@ static unsigned char* mouse_shape = NULL;
 
 // 0x539DCC
 static unsigned char* mouse_fptr = NULL;
+
+// Owned copies of the current shape / animation frames. Callers pass
+// pointers into FRM/art data they may free while the cursor is active, so
+// the shape is copied here instead of borrowed.
+static unsigned char* mouse_shape_owned = NULL;
+static size_t mouse_shape_owned_size = 0;
+
+static bool mouse_shape_geometry_valid(int width, int length, int full, int hotx, int hoty)
+{
+    return width > 0 && length > 0 && width <= 1024 && length <= 1024
+        && full >= width && full <= 4096
+        && hotx >= 0 && hotx < width && hoty >= 0 && hoty < length;
+}
 
 // 0x539DD0
 static double mouse_sensitivity = 1.0;
@@ -163,23 +179,32 @@ int GNW_mouse_init()
     return 0;
 }
 
+
 // 0x4B4818
 void GNW_mouse_exit()
 {
     dxinput_unacquire_mouse();
-
+    if (mouse_fptr != NULL) {
+        remove_bk_process(mouse_anim);
+        mem_free(mouse_fptr);
+        mouse_fptr = NULL;
+    }
+    mouse_shape = NULL;
+    if (mouse_shape_owned != NULL) {
+        mem_free(mouse_shape_owned);
+        mouse_shape_owned = NULL;
+        mouse_shape_owned_size = 0;
+    }
     if (mouse_buf != NULL) {
         mem_free(mouse_buf);
         mouse_buf = NULL;
     }
-
-    if (mouse_fptr != NULL) {
-        remove_bk_process(mouse_anim);
-        mouse_fptr = NULL;
-    }
+    mouse_num_frames = 0;
+    mouse_curr_frame = 0;
+    have_mouse = false;
+    mouse_is_hidden = true;
 }
 
-// 0x4B485C
 static void mouse_colorize()
 {
     for (int index = 0; index < 64; index++) {
@@ -197,142 +222,147 @@ static void mouse_colorize()
     }
 }
 
+
 // 0x4B48A4
 void mouse_get_shape(unsigned char** buf, int* width, int* length, int* full, int* hotx, int* hoty, char* trans)
 {
-    *buf = mouse_shape;
-    *width = mouse_width;
-    *length = mouse_length;
-    *full = mouse_full;
-    *hotx = mouse_hotx;
-    *hoty = mouse_hoty;
-    *trans = mouse_trans;
+    if (buf != NULL) *buf = mouse_shape;
+    if (width != NULL) *width = mouse_width;
+    if (length != NULL) *length = mouse_length;
+    if (full != NULL) *full = mouse_full;
+    if (hotx != NULL) *hotx = mouse_hotx;
+    if (hoty != NULL) *hoty = mouse_hoty;
+    if (trans != NULL) *trans = mouse_trans;
 }
+
 
 // 0x4B48EC
 int mouse_set_shape(unsigned char* buf, int width, int length, int full, int hotx, int hoty, char trans)
 {
-    Rect rect;
-    unsigned char* v9;
-    int v11, v12;
-    int v7, v8;
-
-    v7 = hotx;
-    v8 = hoty;
-    v9 = buf;
-
     if (buf == NULL) {
-        // NOTE: Original code looks tail recursion optimization.
         return mouse_set_shape(or_mask, MOUSE_DEFAULT_CURSOR_WIDTH, MOUSE_DEFAULT_CURSOR_HEIGHT, MOUSE_DEFAULT_CURSOR_WIDTH, 1, 1, colorTable[0]);
+    }
+    if (!mouse_shape_geometry_valid(width, length, full, hotx, hoty)) {
+        return -1;
+    }
+    size_t shapeSize = (size_t)full * (size_t)length;
+    unsigned char* owned = (unsigned char*)mem_malloc(shapeSize);
+    if (owned == NULL) return -1;
+    memcpy(owned, buf, shapeSize);
+
+    unsigned char* newBuf = NULL;
+    if (width != mouse_width || length != mouse_length || mouse_buf == NULL) {
+        newBuf = (unsigned char*)mem_malloc((size_t)width * (size_t)length);
+        if (newBuf == NULL) {
+            mem_free(owned);
+            return -1;
+        }
     }
 
     bool cursorWasHidden = mouse_is_hidden;
     if (!mouse_is_hidden && have_mouse) {
+        Rect rect;
         mouse_is_hidden = true;
         mouse_get_rect(&rect);
         win_refresh_all(&rect);
     }
 
-    if (width != mouse_width || length != mouse_length) {
-        unsigned char* buf = (unsigned char*)mem_malloc(width * length);
-        if (buf == NULL) {
-            if (!cursorWasHidden) {
-                mouse_show();
-            }
-            return -1;
-        }
-
-        if (mouse_buf != NULL) {
-            mem_free(mouse_buf);
-        }
-
-        mouse_buf = buf;
+    if (newBuf != NULL) {
+        if (mouse_buf != NULL) mem_free(mouse_buf);
+        mouse_buf = newBuf;
     }
-
+    if (mouse_fptr != NULL) {
+        remove_bk_process(mouse_anim);
+        mem_free(mouse_fptr);
+        mouse_fptr = NULL;
+        mouse_num_frames = 0;
+        mouse_curr_frame = 0;
+    }
+    if (mouse_shape_owned != NULL) mem_free(mouse_shape_owned);
+    mouse_shape_owned = owned;
+    mouse_shape_owned_size = shapeSize;
+    mouse_shape = owned;
     mouse_width = width;
     mouse_length = length;
     mouse_full = full;
-    mouse_shape = v9;
     mouse_trans = trans;
 
-    if (mouse_fptr) {
-        remove_bk_process(mouse_anim);
-        mouse_fptr = NULL;
-    }
-
-    v11 = mouse_hotx - v7;
-    mouse_hotx = v7;
-
-    mouse_x += v11;
-
-    v12 = mouse_hoty - v8;
-    mouse_hoty = v8;
-
-    mouse_y += v12;
-
+    mouse_x += mouse_hotx - hotx;
+    mouse_hotx = hotx;
+    mouse_y += mouse_hoty - hoty;
+    mouse_hoty = hoty;
     mouse_clip();
 
     if (!cursorWasHidden) {
         mouse_show();
     }
-
     raw_x = mouse_x;
     raw_y = mouse_y;
-
     return 0;
 }
+
 
 // 0x4B4A4C
 int mouse_get_anim(unsigned char** frames, int* num_frames, int* width, int* length, int* hotx, int* hoty, char* trans, int* speed)
 {
-    if (mouse_fptr == NULL) {
-        return -1;
-    }
-
-    *frames = mouse_fptr;
-    *num_frames = mouse_num_frames;
-    *width = mouse_width;
-    *length = mouse_length;
-    *hotx = mouse_hotx;
-    *hoty = mouse_hoty;
-    *trans = mouse_trans;
-    *speed = mouse_speed;
-
+    if (mouse_fptr == NULL) return -1;
+    if (frames != NULL) *frames = mouse_fptr;
+    if (num_frames != NULL) *num_frames = mouse_num_frames;
+    if (width != NULL) *width = mouse_width;
+    if (length != NULL) *length = mouse_length;
+    if (hotx != NULL) *hotx = mouse_hotx;
+    if (hoty != NULL) *hoty = mouse_hoty;
+    if (trans != NULL) *trans = mouse_trans;
+    if (speed != NULL) *speed = (int)mouse_speed;
     return 0;
 }
+
 
 // 0x4B4AAC
 int mouse_set_anim_frames(unsigned char* frames, int num_frames, int start_frame, int width, int length, int hotx, int hoty, char trans, int speed)
 {
-    if (mouse_set_shape(frames + start_frame * width * length, width, length, width, hotx, hoty, trans) == -1) {
+    if (frames == NULL || num_frames <= 0 || num_frames > 1024
+        || start_frame < 0 || start_frame >= num_frames
+        || !mouse_shape_geometry_valid(width, length, width, hotx, hoty)
+        || speed < 0) {
         return -1;
     }
+    size_t frameSize = (size_t)width * (size_t)length;
+    if (frameSize > (size_t)-1 / (size_t)num_frames) return -1;
+    size_t totalSize = frameSize * (size_t)num_frames;
+    unsigned char* ownedFrames = (unsigned char*)mem_malloc(totalSize);
+    if (ownedFrames == NULL) return -1;
+    memcpy(ownedFrames, frames, totalSize);
 
-    mouse_fptr = frames;
+    if (mouse_set_shape(ownedFrames + (size_t)start_frame * frameSize, width, length, width, hotx, hoty, trans) == -1) {
+        mem_free(ownedFrames);
+        return -1;
+    }
+    mouse_fptr = ownedFrames;
     mouse_num_frames = num_frames;
     mouse_curr_frame = start_frame;
-    mouse_speed = speed;
-
+    mouse_speed = (unsigned int)speed;
+    mouse_shape = ownedFrames + (size_t)start_frame * frameSize;
     add_bk_process(mouse_anim);
-
     return 0;
 }
+
 
 // 0x4B4B10
 static void mouse_anim()
 {
-    // 0x539DD8
     static unsigned int ticker = 0;
-
+    if (mouse_fptr == NULL || mouse_num_frames <= 0
+        || mouse_width <= 0 || mouse_length <= 0) {
+        return;
+    }
     if (elapsed_time(ticker) >= mouse_speed) {
         ticker = get_time();
-
-        if (++mouse_curr_frame == mouse_num_frames) {
+        mouse_curr_frame++;
+        if (mouse_curr_frame >= mouse_num_frames || mouse_curr_frame < 0) {
             mouse_curr_frame = 0;
         }
-
-        mouse_shape = mouse_width * mouse_curr_frame * mouse_length + mouse_fptr;
-
+        mouse_shape = mouse_fptr + (size_t)mouse_width * (size_t)mouse_curr_frame * (size_t)mouse_length;
         if (!mouse_is_hidden) {
             mouse_show();
         }
@@ -346,6 +376,7 @@ static void mouse_anim()
 static bool ios_list_cursor_hidden;
 
 // 0x4B4B88
+
 void mouse_show()
 {
     if (ios_list_cursor_hidden) {
@@ -362,7 +393,8 @@ void mouse_show()
 
     v2 = mouse_buf;
 
-    if (mouse_buf == NULL || mouse_shape == NULL) {
+    if (mouse_buf == NULL || mouse_shape == NULL
+        || mouse_width <= 0 || mouse_length <= 0 || mouse_full < mouse_width) {
         mouse_is_hidden = true;
         return;
     }
@@ -410,11 +442,20 @@ void mouse_show()
             v10 = mouse_length - (scr_size.uly - mouse_y);
         }
 
+        if (v8 <= 0 || v10 <= 0 || v7 < 0 || v9 < 0
+            || v7 >= mouse_width || v9 >= mouse_length) {
+            mouse_is_hidden = true;
+            return;
+        }
+        if (v8 > mouse_width - v7) v8 = mouse_width - v7;
+        if (v10 > mouse_length - v9) v10 = mouse_length - v9;
         mouse_buf = v2;
         if (mouse_blit_trans && mouse_is_hidden) {
             mouse_blit_trans(mouse_shape, mouse_full, mouse_length, v7, v9, v8, v10, v7 + mouse_x, v9 + mouse_y, mouse_trans);
         } else {
-            mouse_blit(mouse_buf, mouse_width, mouse_length, v7, v9, v8, v10, v7 + mouse_x, v9 + mouse_y);
+            if (mouse_blit != NULL) {
+                mouse_blit(mouse_buf, mouse_width, mouse_length, v7, v9, v8, v10, v7 + mouse_x, v9 + mouse_y);
+            }
         }
 
         v2 = mouse_buf;
@@ -1032,12 +1073,22 @@ void mouse_simulate_input(int delta_x, int delta_y, int buttons)
         return;
     }
 
+    if (delta_x > 10000) delta_x = 10000;
+    if (delta_x < -10000) delta_x = -10000;
+    if (delta_y > 10000) delta_y = 10000;
+    if (delta_y < -10000) delta_y = -10000;
+    buttons &= 0x03;
     if (delta_x || delta_y || buttons != last_buttons) {
-        if (vcr_state == 0) {
-            if (vcr_buffer_index == VCR_BUFFER_CAPACITY - 1) {
-                vcr_dump_buffer();
+        if (vcr_state == VCR_STATE_RECORDING && vcr_buffer != NULL) {
+            if (vcr_buffer_index >= VCR_BUFFER_CAPACITY - 1) {
+                if (!vcr_dump_buffer()) {
+                    goto skip_record;
+                }
             }
-
+            if (vcr_buffer_index < 0 || vcr_buffer_index >= VCR_BUFFER_CAPACITY) {
+                goto skip_record;
+            }
+            {
             VcrEntry* vcrEntry = &(vcr_buffer[vcr_buffer_index]);
             vcrEntry->type = VCR_ENTRY_TYPE_MOUSE_EVENT;
             vcrEntry->time = vcr_time;
@@ -1047,7 +1098,9 @@ void mouse_simulate_input(int delta_x, int delta_y, int buttons)
             vcrEntry->mouseEvent.buttons = buttons;
 
             vcr_buffer_index++;
+            }
         }
+    skip_record:;
     } else {
         if (last_buttons == 0) {
             if (!mouse_idling) {
@@ -1154,6 +1207,7 @@ bool mouse_click_in(int left, int top, int right, int bottom)
 // 0x4B522C
 void mouse_get_rect(Rect* rect)
 {
+    if (rect == NULL) return;
     rect->ulx = mouse_x;
     rect->uly = mouse_y;
     rect->lrx = mouse_width + mouse_x - 1;
@@ -1163,8 +1217,8 @@ void mouse_get_rect(Rect* rect)
 // 0x4B5268
 void mouse_get_position(int* x, int* y)
 {
-    *x = mouse_hotx + mouse_x;
-    *y = mouse_hoty + mouse_y;
+    if (x != NULL) *x = mouse_hotx + mouse_x;
+    if (y != NULL) *y = mouse_hoty + mouse_y;
 }
 
 // 0x4B528C
@@ -1176,6 +1230,10 @@ void mouse_set_position(int x, int y)
     const int previousX = mouse_x;
     const int previousY = mouse_y;
 
+    if (x < -10000) x = -10000;
+    if (x > 10000) x = 10000;
+    if (y < -10000) y = -10000;
+    if (y > 10000) y = 10000;
     mouse_x = x - mouse_hotx;
     mouse_y = y - mouse_hoty;
     mouse_clip();
@@ -1233,31 +1291,40 @@ bool mouse_hidden()
 // 0x4B5338
 void mouse_get_hotspot(int* hotx, int* hoty)
 {
-    *hotx = mouse_hotx;
-    *hoty = mouse_hoty;
+    if (hotx != NULL) *hotx = mouse_hotx;
+    if (hoty != NULL) *hoty = mouse_hoty;
 }
+
 
 // 0x4B534C
 void mouse_set_hotspot(int hotx, int hoty)
 {
-    bool mh;
-
-    mh = mouse_is_hidden;
-    if (!mouse_is_hidden) {
+    if (mouse_width > 0) {
+        if (hotx < 0) hotx = 0;
+        if (hotx >= mouse_width) hotx = mouse_width - 1;
+    } else {
+        hotx = 0;
+    }
+    if (mouse_length > 0) {
+        if (hoty < 0) hoty = 0;
+        if (hoty >= mouse_length) hoty = mouse_length - 1;
+    } else {
+        hoty = 0;
+    }
+    bool wasHidden = mouse_is_hidden;
+    if (!wasHidden) {
         mouse_hide();
     }
-
     mouse_x += mouse_hotx - hotx;
     mouse_y += mouse_hoty - hoty;
     mouse_hotx = hotx;
     mouse_hoty = hoty;
-
-    if (mh) {
+    mouse_clip();
+    if (!wasHidden) {
         mouse_show();
     }
 }
 
-// 0x4B53DC
 bool mouse_query_exist()
 {
     return have_mouse;
@@ -1275,8 +1342,14 @@ void mouse_get_raw_state(int* x, int* y, int* buttons)
     }
 
     raw_buttons = 0;
-    raw_x += mouseData.x;
-    raw_y += mouseData.y;
+    long long nextRawX = (long long)raw_x + mouseData.x;
+    long long nextRawY = (long long)raw_y + mouseData.y;
+    if (nextRawX > 100000) nextRawX = 100000;
+    if (nextRawX < -100000) nextRawX = -100000;
+    if (nextRawY > 100000) nextRawY = 100000;
+    if (nextRawY < -100000) nextRawY = -100000;
+    raw_x = (int)nextRawX;
+    raw_y = (int)nextRawY;
 
     if (mouseData.buttons[0] != 0) {
         raw_buttons |= MOUSE_EVENT_LEFT_BUTTON_DOWN;
@@ -1286,9 +1359,9 @@ void mouse_get_raw_state(int* x, int* y, int* buttons)
         raw_buttons |= MOUSE_EVENT_RIGHT_BUTTON_DOWN;
     }
 
-    *x = raw_x;
-    *y = raw_y;
-    *buttons = raw_buttons;
+    if (x != NULL) *x = raw_x;
+    if (y != NULL) *y = raw_y;
+    if (buttons != NULL) *buttons = raw_buttons;
 }
 
 // 0x4B54A4
@@ -1312,7 +1385,7 @@ bool mouse_is_disabled()
 // 0x4B54C4
 void mouse_set_sensitivity(double value)
 {
-    if (value > 0 && value < 2.0) {
+    if (isfinite(value) && value > 0 && value < 2.0) {
         mouse_sensitivity = value;
     }
 }
@@ -1335,6 +1408,7 @@ void mouse_ios_left_click()
 
 void mouse_set_ios_touch_sensitivity(double value)
 {
+    if (!isfinite(value)) return;
     if (value < 0.35) {
         value = 0.35;
     } else if (value > 2.5) {
@@ -1365,8 +1439,8 @@ void mouse_reset_elapsed_time()
 
 void mouseGetPositionInWindow(int win, int* x, int* y)
 {
+    if (x == NULL || y == NULL) return;
     mouse_get_position(x, y);
-
     Window* window = GNW_find(win);
     if (window != NULL) {
         *x -= window->rect.ulx;
@@ -1389,12 +1463,13 @@ bool mouseHitTestInWindow(int win, int left, int top, int right, int bottom)
 
 void mouseGetWheel(int* x, int* y)
 {
-    *x = gMouseWheelX;
-    *y = gMouseWheelY;
+    if (x != NULL) *x = gMouseWheelX;
+    if (y != NULL) *y = gMouseWheelY;
 }
 
 void convertMouseWheelToArrowKey(int* keyCodePtr)
 {
+    if (keyCodePtr == NULL) return;
     if (*keyCodePtr == -1) {
         if ((mouse_get_buttons() & MOUSE_EVENT_WHEEL) != 0) {
             int wheelX;
