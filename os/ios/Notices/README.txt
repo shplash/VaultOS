@@ -8,7 +8,7 @@ liblzma-LICENSE.txt      liblzma 5.8.4, 0BSD
 LICENSE.md               the Sustainable Use License, for this project's code
 Octicons-LICENSE.txt     the GitHub mark, MIT
 OFL.txt                  the Anton typeface, SIL Open Font License
-SDL2-LICENSE.txt         SDL 2.0, zlib licence
+SDL2-LICENSE.txt         SDL 2.26.1, zlib licence
 zlib-LICENSE.txt         zlib
 
 The engines are a modified Fallout Community Edition and Fallout 2 Community

@@ -27,8 +27,11 @@ enum LauncherLanguage: String, CaseIterable {
         let defaults = UserDefaults.standard
         let identifier = defaults.string(forKey: "launcher.game") ?? FalloutGame.fallout1.rawValue
         let game = FalloutGame(rawValue: identifier) ?? .fallout1
-        let index = defaults.integer(forKey: LauncherModel.optionKey("language", for: game))
-        return LauncherLanguage(gameLanguage: index)
+        // The same device-language fallback the model uses: a missing value
+        // on a fresh install is the device language, not English (L2). The
+        // model also persists that fallback at first launch.
+        let stored = defaults.object(forKey: LauncherModel.optionKey("language", for: game)) as? Int
+        return LauncherLanguage(gameLanguage: stored ?? LauncherModel.deviceLanguage)
     }
 }
 
@@ -417,7 +420,7 @@ enum L {
             "Engines": "Moteurs",
             "A modified version of Fallout Community Edition and Fallout 2 Community Edition by Alexander Batalov (alexbatalov), under the Sustainable Use License.": "Une version modifiée de Fallout Community Edition et Fallout 2 Community Edition d'Alexander Batalov (alexbatalov), sous Sustainable Use License.",
             "Libraries": "Bibliothèques",
-            "SDL 2.0, zlib, fpattern, libarchive, liblzma and adecode, with Octicons, Boxicons and Anton. Their notices are inside the app, and in the project's third_party folder.": "SDL 2.0, zlib, fpattern, libarchive, liblzma et adecode, ainsi qu'Octicons, Boxicons et Anton. Leurs mentions sont dans l'app et dans le dossier third_party du projet.",
+            "SDL 2.26.1, zlib, fpattern, libarchive, liblzma and adecode, with Octicons, Boxicons and Anton. Their notices are inside the app, and in the project's third_party folder.": "SDL 2.26.1, zlib, fpattern, libarchive, liblzma et adecode, ainsi qu'Octicons, Boxicons et Anton. Leurs mentions sont dans l'app et dans le dossier third_party du projet.",
             "Notices": "Mentions",
             "Fallout is a trademark of Bethesda Softworks. Unofficial fan project, not affiliated with Bethesda or Interplay. You must own the games to play.": "Fallout est une marque de Bethesda Softworks. Projet de fans non officiel, sans lien avec Bethesda ni Interplay. Vous devez posséder les jeux pour jouer.",
             // Control editor
@@ -803,7 +806,7 @@ enum L {
             "Engines": "Engines",
             "A modified version of Fallout Community Edition and Fallout 2 Community Edition by Alexander Batalov (alexbatalov), under the Sustainable Use License.": "Eine veränderte Version von Fallout Community Edition und Fallout 2 Community Edition von Alexander Batalov (alexbatalov), unter der Sustainable Use License.",
             "Libraries": "Bibliotheken",
-            "SDL 2.0, zlib, fpattern, libarchive, liblzma and adecode, with Octicons, Boxicons and Anton. Their notices are inside the app, and in the project's third_party folder.": "SDL 2.0, zlib, fpattern, libarchive, liblzma und adecode, dazu Octicons, Boxicons und Anton. Ihre Hinweise liegen in der App und im third_party-Ordner des Projekts.",
+            "SDL 2.26.1, zlib, fpattern, libarchive, liblzma and adecode, with Octicons, Boxicons and Anton. Their notices are inside the app, and in the project's third_party folder.": "SDL 2.26.1, zlib, fpattern, libarchive, liblzma und adecode, dazu Octicons, Boxicons und Anton. Ihre Hinweise liegen in der App und im third_party-Ordner des Projekts.",
             "Notices": "Hinweise",
             "Fallout is a trademark of Bethesda Softworks. Unofficial fan project, not affiliated with Bethesda or Interplay. You must own the games to play.": "Fallout ist eine Marke von Bethesda Softworks. Inoffizielles Fanprojekt, nicht mit Bethesda oder Interplay verbunden. Du musst die Spiele besitzen.",
             "Touch controls": "Bildschirmsteuerung",
@@ -1143,7 +1146,7 @@ enum L {
             "Engines": "Motori",
             "A modified version of Fallout Community Edition and Fallout 2 Community Edition by Alexander Batalov (alexbatalov), under the Sustainable Use License.": "Una versione modificata di Fallout Community Edition e Fallout 2 Community Edition di Alexander Batalov (alexbatalov), sotto Sustainable Use License.",
             "Libraries": "Librerie",
-            "SDL 2.0, zlib, fpattern, libarchive, liblzma and adecode, with Octicons, Boxicons and Anton. Their notices are inside the app, and in the project's third_party folder.": "SDL 2.0, zlib, fpattern, libarchive, liblzma e adecode, più Octicons, Boxicons e Anton. Le loro note sono nell'app e nella cartella third_party del progetto.",
+            "SDL 2.26.1, zlib, fpattern, libarchive, liblzma and adecode, with Octicons, Boxicons and Anton. Their notices are inside the app, and in the project's third_party folder.": "SDL 2.26.1, zlib, fpattern, libarchive, liblzma e adecode, più Octicons, Boxicons e Anton. Le loro note sono nell'app e nella cartella third_party del progetto.",
             "Notices": "Note",
             "Fallout is a trademark of Bethesda Softworks. Unofficial fan project, not affiliated with Bethesda or Interplay. You must own the games to play.": "Fallout è un marchio di Bethesda Softworks. Progetto amatoriale non ufficiale, non affiliato a Bethesda o Interplay. Devi possedere i giochi per giocare.",
             "Touch controls": "Comandi tattili",
@@ -1505,7 +1508,7 @@ enum L {
             "Engines": "Motores",
             "A modified version of Fallout Community Edition and Fallout 2 Community Edition by Alexander Batalov (alexbatalov), under the Sustainable Use License.": "Una versión modificada de Fallout Community Edition y Fallout 2 Community Edition de Alexander Batalov (alexbatalov), bajo Sustainable Use License.",
             "Libraries": "Bibliotecas",
-            "SDL 2.0, zlib, fpattern, libarchive, liblzma and adecode, with Octicons, Boxicons and Anton. Their notices are inside the app, and in the project's third_party folder.": "SDL 2.0, zlib, fpattern, libarchive, liblzma y adecode, además de Octicons, Boxicons y Anton. Sus avisos están en la app y en la carpeta third_party del proyecto.",
+            "SDL 2.26.1, zlib, fpattern, libarchive, liblzma and adecode, with Octicons, Boxicons and Anton. Their notices are inside the app, and in the project's third_party folder.": "SDL 2.26.1, zlib, fpattern, libarchive, liblzma y adecode, además de Octicons, Boxicons y Anton. Sus avisos están en la app y en la carpeta third_party del proyecto.",
             "Notices": "Avisos",
             "Fallout is a trademark of Bethesda Softworks. Unofficial fan project, not affiliated with Bethesda or Interplay. You must own the games to play.": "Fallout es una marca de Bethesda Softworks. Proyecto de fans no oficial, sin relación con Bethesda ni Interplay. Debes poseer los juegos para jugar.",
             "Touch controls": "Controles táctiles",

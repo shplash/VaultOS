@@ -3,17 +3,34 @@
 // Compiled into Fallout2Engine.framework only. It provides the entry point that
 // src/win32.cc normally provides, plus the in-game touch controls, without
 // modifying the upstream engine sources.
+//
+// DIVERGENCE CHECKLIST (keep in step with engine_fallout1.cc; drift between
+// the adapters caused real bugs): run() reset/chdir/report behaviour, camera
+// pan hide-move-show and stop restore, auto-save timing statics and reset,
+// quick-save serial, action mapping including amount picker 28-31 and its
+// screen-13 availability, reload guards and fire-mode restore, right-click
+// mode request, inspect flag reset. When changing one adapter, check the
+// other against this list.
 
 #include <SDL.h>
 
+#include <climits>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <unistd.h>
+
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
 
 #include "audio_engine.h"
 #include "combat.h"
 #include "debug.h"
 #include "engine_glue.h"
+#if defined(__APPLE__) && TARGET_OS_IOS
+#include "engine_present.h"
+#endif
 #include "fallout_engine.h"
 #include "game.h"
 #include "game_movie.h"
@@ -51,7 +68,52 @@ int iosAimRowRect(int slot, int* x, int* y, int* width, int* height);
 void iosAimSelect(int slot);
 }
 
+extern "C" void fallout_ios_report_engine_failure(const char* message);
+
 namespace {
+
+// Per-session adapter state. The host loop relaunches engines in the same
+// process, so every static here is reset on run() entry and exit.
+bool cameraIsPanning = false;
+int cameraX = 0;
+int cameraY = 0;
+const int cameraSafeMargin = 5;
+int g_quick_save_serial = 0;
+int g_auto_save_last_minutes = -1;
+Uint32 g_auto_save_last_save = 0;
+Uint32 g_auto_save_last_check = 0;
+bool g_atexit_registered = false;
+
+void reset_adapter_state()
+{
+    cameraIsPanning = false;
+    cameraX = 0;
+    cameraY = 0;
+    g_quick_save_serial = 0;
+    g_auto_save_last_minutes = -1;
+    g_auto_save_last_save = 0;
+    g_auto_save_last_check = 0;
+    fallout::iosInspect = false;
+    fallout_engine_reset_state();
+#if defined(__APPLE__) && TARGET_OS_IOS
+    fallout_engine_present_reset();
+#endif
+}
+
+// Discard queued input so taps/keys from this session (or the launcher)
+// cannot land in the next engine. Window/app/quit events are left alone.
+void drain_input_events()
+{
+    SDL_PumpEvents();
+    const SDL_EventType types[] = {
+        SDL_KEYDOWN, SDL_KEYUP, SDL_TEXTEDITING, SDL_TEXTINPUT,
+        SDL_MOUSEMOTION, SDL_MOUSEBUTTONDOWN, SDL_MOUSEBUTTONUP, SDL_MOUSEWHEEL,
+        SDL_FINGERDOWN, SDL_FINGERUP, SDL_FINGERMOTION,
+    };
+    for (SDL_EventType type : types) {
+        SDL_FlushEvent(type);
+    }
+}
 
 void set_host(const FalloutEngineHost* host)
 {
@@ -65,24 +127,47 @@ void set_install_dir(const char* path)
 
 int run(int argc, char** argv)
 {
+    reset_adapter_state();
+
     SDL_SetHint(SDL_HINT_MOUSE_TOUCH_EVENTS, "0");
     SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "0");
 
+    char previousCwd[4096];
+    const bool havePreviousCwd = getcwd(previousCwd, sizeof(previousCwd)) != nullptr;
+
     const char* installDir = fallout_engine_install_dir();
-    if (installDir[0] != '\0') {
-        chdir(installDir);
+    if (installDir[0] == '\0' || chdir(installDir) != 0) {
+        fallout_ios_report_engine_failure(
+            "The game could not open its installation folder. Import the game "
+            "ZIP again from the launcher's HOME page.");
+        reset_adapter_state();
+        return EXIT_FAILURE;
     }
 
     if (SDL_Init(SDL_INIT_AUDIO | SDL_INIT_VIDEO | SDL_INIT_EVENTS) != 0) {
+        fallout_ios_report_engine_failure(
+            "The game could not start its display and sound. A log naming the "
+            "step that failed is in the VaultOS folder, as fallout2-log.txt.");
+        if (havePreviousCwd) {
+            chdir(previousCwd);
+        }
+        reset_adapter_state();
         return EXIT_FAILURE;
     }
 
     // Fallout 2's own log, in the launcher's folder beside the installations,
     // so a crash or a failed start leaves a trail the player can read.
-    fallout::_debug_register_log(fallout_engine_support_file("fallout2-log.txt"), "wt");
+    char logPath[4096];
+    if (fallout_engine_support_file_into("fallout2-log.txt", logPath, sizeof(logPath)) == 0) {
+        fallout::_debug_register_log(logPath, "wt");
+    }
 
-    atexit(SDL_Quit);
+    if (!g_atexit_registered) {
+        atexit(SDL_Quit);
+        g_atexit_registered = true;
+    }
 
+    drain_input_events();
     SDL_ShowCursor(SDL_DISABLE);
 
     // Fallout 2 draws leather side panels beside the interface bar whenever the
@@ -92,7 +177,28 @@ int run(int argc, char** argv)
     fallout::gInterfaceSidePanelsImageId = 0;
 
     fallout::gProgramIsActive = true;
-    return fallout::falloutMain(argc, argv);
+    const int result = fallout::falloutMain(argc, argv);
+    fallout::gProgramIsActive = false;
+
+    if (result != 0) {
+        // Surface start failures the way Fallout 1 does instead of silently
+        // returning to the launcher.
+        fallout_ios_report_engine_failure(
+            "The game stopped while starting up. The files it needs may be "
+            "missing or damaged, or the game data left over from an earlier "
+            "import may be in the way. Import the game ZIP again from the "
+            "launcher's HOME page. A log naming the step that failed is in "
+            "the VaultOS folder, as fallout2-log.txt.");
+    }
+
+    drain_input_events();
+    SDL_ShowCursor(SDL_ENABLE);
+    if (havePreviousCwd) {
+        chdir(previousCwd);
+    }
+    reset_adapter_state();
+
+    return result;
 }
 
 // Fallout 2 CE reads input from SDL's event queue, so the touch controls are
@@ -360,9 +466,11 @@ void reload_active_weapon()
 
     const int actionBefore = active_item_action();
     int action = actionBefore;
-    for (int attempt = 0; attempt < fallout::INTERFACE_ITEM_ACTION_COUNT; attempt++) {
+    bool reloaded = false;
+    for (int attempt = 0; attempt <= fallout::INTERFACE_ITEM_ACTION_COUNT; attempt++) {
         if (action == fallout::INTERFACE_ITEM_ACTION_RELOAD) {
             fallout::_intface_use_item();
+            reloaded = true;
             break;
         }
 
@@ -370,11 +478,14 @@ void reload_active_weapon()
         action = active_item_action();
     }
 
-    if (actionBefore < 0) {
+    // Only walk the mode back when a reload actually happened; otherwise
+    // cycling further would leave a different mode selected than the player
+    // started with for no benefit.
+    if (!reloaded || actionBefore < 0) {
         return;
     }
 
-    for (int attempt = 0; attempt < fallout::INTERFACE_ITEM_ACTION_COUNT; attempt++) {
+    for (int attempt = 0; attempt <= fallout::INTERFACE_ITEM_ACTION_COUNT; attempt++) {
         if (active_item_action() == actionBefore) {
             break;
         }
@@ -405,6 +516,13 @@ int action_available(int action)
         return has_firearm_in_hand() ? 1 : 0;
     case 21:
         return screen() == 4 ? 0 : 1;
+    case 28:
+    case 29:
+    case 30:
+    case 31:
+        // ALL, DONE and the two quantity steps on the amount picker, which
+        // the game drives itself: they exist only while it is on screen.
+        return screen() == 13 ? 1 : 0;
     default:
         break;
     }
@@ -524,15 +642,33 @@ void press_action(int action)
     case 27:
         send_key(SDL_SCANCODE_A);
         break;
+    case 28:
+        // ALL on the amount picker: the counter window's own button codes,
+        // the same ones Fallout 1's picker loop reads (5000 all, 6000 one
+        // more, 7000 one less), queued as input events for its loop.
+        if (screen() == 13) {
+            fallout::enqueueInputEvent(5000);
+        }
+        break;
+    case 29:
+        if (screen() == 13) {
+            send_key(SDL_SCANCODE_RETURN);
+        }
+        break;
+    case 30:
+        if (screen() == 13) {
+            fallout::enqueueInputEvent(6000);
+        }
+        break;
+    case 31:
+        if (screen() == 13) {
+            fallout::enqueueInputEvent(7000);
+        }
+        break;
     default:
         break;
     }
 }
-
-bool cameraIsPanning = false;
-int cameraX = 0;
-int cameraY = 0;
-const int cameraSafeMargin = 5;
 
 void camera_pan(double x, double y)
 {
@@ -625,7 +761,9 @@ void camera_stop()
         }
     }
 
+    fallout::mouseHideCursor();
     fallout::_mouse_set_position(x, y);
+    fallout::mouseShowCursor();
 }
 
 // A right click is what cycles move/action/target in the game view. The
@@ -684,12 +822,10 @@ void resume_audio()
     fallout::audioEngineResume();
 }
 
-int g_quick_save_serial = 0;
-
 int quick_save()
 {
     const int result = fallout::iosQuickSaveAuto();
-    if (result == 1) {
+    if (result == 1 && g_quick_save_serial < INT_MAX) {
         g_quick_save_serial++;
     }
 
@@ -716,30 +852,27 @@ int auto_save_ready()
 
 void auto_save()
 {
-    static int lastMinutes = -1;
-    static Uint32 lastSave = 0;
-    static Uint32 lastCheck = 0;
     const Uint32 now = SDL_GetTicks();
 
-    if (lastCheck != 0 && now - lastCheck < 1000) {
+    if (g_auto_save_last_check != 0 && now - g_auto_save_last_check < 1000) {
         return;
     }
-    lastCheck = now;
+    g_auto_save_last_check = now;
 
     const int minutes = fallout_engine_auto_save_minutes();
 
-    if (minutes != lastMinutes) {
-        lastMinutes = minutes;
-        lastSave = now;
+    if (minutes != g_auto_save_last_minutes) {
+        g_auto_save_last_minutes = minutes;
+        g_auto_save_last_save = now;
         return;
     }
 
-    if (minutes <= 0 || lastSave == 0) {
-        lastSave = now;
+    if (minutes <= 0 || g_auto_save_last_save == 0) {
+        g_auto_save_last_save = now;
         return;
     }
 
-    if (now - lastSave < static_cast<Uint32>(minutes) * 60000u) {
+    if (now - g_auto_save_last_save < static_cast<Uint32>(minutes) * 60000u) {
         return;
     }
 
@@ -748,10 +881,12 @@ void auto_save()
     }
 
     const int saved = fallout::iosAutoSave();
-    lastSave = now;
+    g_auto_save_last_save = now;
 
     if (saved == 1) {
-        g_quick_save_serial++;
+        if (g_quick_save_serial < INT_MAX) {
+            g_quick_save_serial++;
+        }
     } else {
         fallout_engine_auto_save_failed();
     }
@@ -825,7 +960,7 @@ int menu_rect(int* x, int* y, int* width, int* height)
 
     for (int index = 0; index < 7; index++) {
         const int id = fallout::windowGetAtPoint(probes[index][0], probes[index][1]);
-        if (id < 0 || id == fallout::gIsoWindow) {
+        if (id < 0 || id == fallout::gIsoWindow || id == fallout::gInterfaceBarWindow) {
             continue;
         }
 

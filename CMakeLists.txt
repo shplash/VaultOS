@@ -1,6 +1,56 @@
-cmake_minimum_required(VERSION 3.13)
+# 3.30 is the real floor, not the oldest CMake that can parse this file:
+# CMP0169 (introduced in 3.30) governs the FetchContent_Populate pattern used
+# for SDL, libarchive/xz and fallout2-ce below, and the Swift/Xcode-generator
+# support this build relies on is only exercised on recent CMake. CI runs
+# CMake 4.x on the macOS runner, which satisfies this; SDL 2.26.1's own older
+# cmake_minimum_required is kept working by CMAKE_POLICY_VERSION_MINIMUM
+# (defaulted below, and also passed explicitly by CI).
+cmake_minimum_required(VERSION 3.30)
 
 set(CMAKE_POLICY_DEFAULT_CMP0077 NEW)
+
+# ---------------------------------------------------------------------------
+# CI-matching defaults
+#
+# A local configure should produce the build CI produces, so the settings CI
+# used to be the only place to pass are defaulted here. Every one is set only
+# when the caller has not already defined it, so an explicit -D on the command
+# line (as CI passes) always wins.
+# ---------------------------------------------------------------------------
+
+# The vendored ios-cmake toolchain enables bitcode by default; CI builds
+# without it (bitcode is deprecated and the sideload resigning flow does not
+# use it). The toolchain reads ENABLE_BITCODE while project() loads it, so the
+# default has to be in the cache before project() below.
+if(NOT DEFINED ENABLE_BITCODE)
+    set(ENABLE_BITCODE OFF CACHE BOOL "Enable bitcode (off, matching CI)")
+endif()
+
+# CMake 4 dropped compatibility with cmake_minimum_required below 3.5, which
+# SDL 2.26.1 still declares. Default the policy-version floor CI passes so a
+# local CMake 4 configure gets past SDL's subdirectory. Ignored by older
+# CMake, which does not know the variable.
+if(NOT DEFINED CMAKE_POLICY_VERSION_MINIMUM)
+    set(CMAKE_POLICY_VERSION_MINIMUM "3.5" CACHE STRING
+        "Minimum policy version for fetched dependencies (SDL 2.26.1)")
+endif()
+
+# Unsigned by design: the IPA is sideloaded and resigned by AltStore,
+# SideStore, Feather or LiveContainer with the installer's own identity, and
+# the app needs no entitlements. Default signing off exactly as CI passes it;
+# a developer who wants a signed device build overrides these with -D.
+if(NOT DEFINED CMAKE_XCODE_ATTRIBUTE_CODE_SIGN_IDENTITY)
+    set(CMAKE_XCODE_ATTRIBUTE_CODE_SIGN_IDENTITY "" CACHE STRING
+        "Code signing identity (empty: unsigned, matching CI)")
+endif()
+if(NOT DEFINED CMAKE_XCODE_ATTRIBUTE_CODE_SIGNING_ALLOWED)
+    set(CMAKE_XCODE_ATTRIBUTE_CODE_SIGNING_ALLOWED "NO" CACHE STRING
+        "Allow code signing (NO: unsigned, matching CI)")
+endif()
+if(NOT DEFINED CMAKE_XCODE_ATTRIBUTE_CODE_SIGNING_REQUIRED)
+    set(CMAKE_XCODE_ATTRIBUTE_CODE_SIGNING_REQUIRED "NO" CACHE STRING
+        "Require code signing (NO: unsigned, matching CI)")
+endif()
 
 set(EXECUTABLE_NAME vaultos)
 
@@ -27,18 +77,65 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED YES)
 set(CMAKE_CXX_EXTENSIONS NO)
 
+# ---------------------------------------------------------------------------
+# Version: one source for the app bundle and the Fallout 2 framework
+#
+# CI names a release by its tag (-D VAULTOS_VERSION=v1.0.1) and a build by its
+# UTC timestamp build number (-D VAULTOS_BUILD=<n>). Both are validated here, at configure
+# time, so a tag Apple would reject (release-1.0, v1.0.1.2, v1.0-rc1) fails
+# in seconds instead of after the full build. The normalised values below are
+# the only version numbers the bundles use; nothing else hardcodes one.
+#
+# With neither passed (a local build) the defaults are 1.0 / 1: valid bundle
+# versions that make no claim to be a particular release.
+# ---------------------------------------------------------------------------
+set(VAULTOS_VERSION "" CACHE STRING
+    "Release version, e.g. 1.0.1 or v1.0.1 (CI passes the release tag)")
+set(VAULTOS_BUILD "" CACHE STRING
+    "Build number (CI passes a UTC YYYYMMDDHHMM timestamp)")
+
+if(VAULTOS_VERSION)
+    string(REGEX REPLACE "^[vV]" "" VAULTOS_MARKETING_VERSION "${VAULTOS_VERSION}")
+    # (CMake's regex engine has no {0,2} intervals, hence the two optional
+    # groups: this is ^[0-9]+(\.[0-9]+){0,2}$.)
+    if(NOT VAULTOS_MARKETING_VERSION MATCHES "^[0-9]+(\\.[0-9]+)?(\\.[0-9]+)?$")
+        message(FATAL_ERROR
+            "VAULTOS_VERSION '${VAULTOS_VERSION}' is not a valid bundle version: "
+            "expected one to three dot-separated numbers, optionally prefixed "
+            "with 'v' (e.g. v1.0.1).")
+    endif()
+else()
+    set(VAULTOS_MARKETING_VERSION "1.0")
+endif()
+
+if(VAULTOS_BUILD)
+    if(NOT VAULTOS_BUILD MATCHES "^[0-9]+(\\.[0-9]+)?(\\.[0-9]+)?$")
+        message(FATAL_ERROR
+            "VAULTOS_BUILD '${VAULTOS_BUILD}' is not a valid build number: "
+            "expected one to three dot-separated numbers (CI passes the "
+            "workflow run number).")
+    endif()
+    set(VAULTOS_BUILD_NUMBER "${VAULTOS_BUILD}")
+else()
+    set(VAULTOS_BUILD_NUMBER "1")
+endif()
+
 option(ASAN "Enable address sanitizer" OFF)
 option(UBSAN "Enable undefined behaviour sanitizer" OFF)
 
 add_executable(${EXECUTABLE_NAME} MACOSX_BUNDLE)
 
+# PRIVATE, not PUBLIC: nothing links against the executable, so these flags
+# are for this target only and must not leak into anything that ever does.
+# (The Fallout 2 framework is a separate target and is not sanitised by these
+# options; the host tests apply their own in tests/CMakeLists.txt.)
 if(ASAN)
-    target_compile_options(${EXECUTABLE_NAME} PUBLIC "-fsanitize=address;-fsanitize-recover=address")
-    target_link_options(${EXECUTABLE_NAME} PUBLIC "-fsanitize=address;-fsanitize-recover=address")
+    target_compile_options(${EXECUTABLE_NAME} PRIVATE "-fsanitize=address;-fsanitize-recover=address")
+    target_link_options(${EXECUTABLE_NAME} PRIVATE "-fsanitize=address;-fsanitize-recover=address")
 endif()
 if(UBSAN)
-    target_compile_options(${EXECUTABLE_NAME} PUBLIC "-fsanitize=undefined")
-    target_link_options(${EXECUTABLE_NAME} PUBLIC "-fsanitize=undefined")
+    target_compile_options(${EXECUTABLE_NAME} PRIVATE "-fsanitize=undefined")
+    target_link_options(${EXECUTABLE_NAME} PRIVATE "-fsanitize=undefined")
 endif()
 
 target_include_directories(${EXECUTABLE_NAME} PUBLIC src)
@@ -169,6 +266,7 @@ set(FALLOUT1_ENGINE_SOURCES
     "src/game/roll.h"
     "src/game/scripts.cc"
     "src/game/scripts.h"
+    "src/game/safe_text.h"
     "src/game/select.cc"
     "src/game/select.h"
     "src/game/selfrun.cc"
@@ -345,13 +443,21 @@ if(APPLE)
         # its own.
         file(GLOB MUSIC_RESOURCES CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/assets/audio/*.mp3")
         file(GLOB FONT_RESOURCES CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/assets/fonts/*")
+        # The font's OFL notice travels once, as Notices/OFL.txt below; the
+        # copy beside the font in the source tree is not bundled a second
+        # time at the bundle root.
+        list(REMOVE_ITEM FONT_RESOURCES "${CMAKE_SOURCE_DIR}/assets/fonts/OFL.txt")
 
         set(RESOURCES
             "os/ios/AppIcon.xcassets"
             "os/ios/LaunchScreen.storyboard"
+            # Apple's privacy manifest: it has to land in the .app root,
+            # which is where MACOSX_PACKAGE_LOCATION "Resources" puts these
+            # on iOS (the artwork below is verified at the bundle root).
+            "os/ios/PrivacyInfo.xcprivacy"
             # The home screen artwork for each game, bundled so the launcher
             # needs no network to show it. These names are the ones
-            # LauncherView.heroImage asks the bundle for.
+            # LauncherView's artwork(for:) asks the bundle for.
             "${CMAKE_SOURCE_DIR}/assets/artwork/fallout1.webp"
             "${CMAKE_SOURCE_DIR}/assets/artwork/fallout2.jpeg"
             ${MUSIC_RESOURCES}
@@ -373,43 +479,31 @@ if(APPLE)
             XCODE_ATTRIBUTE_TARGETED_DEVICE_FAMILY "1,2"
             # The Fallout 2 framework resolves SDL through the executable's
             # exported symbols, so those symbols must survive into the IPA.
+            # That is deliberate symbol exposure (see the ENABLE_EXPORTS note
+            # below and the README): internal names and paths ship in every
+            # IPA because the framework binds to this image's SDL at load.
             XCODE_ATTRIBUTE_STRIP_INSTALLED_PRODUCT "NO"
             Swift_MODULE_NAME "VaultOS"
             XCODE_ATTRIBUTE_PRODUCT_MODULE_NAME "VaultOS"
             XCODE_ATTRIBUTE_SWIFT_VERSION "5.0"
             XCODE_ATTRIBUTE_SWIFT_OBJC_BRIDGING_HEADER "${CMAKE_SOURCE_DIR}/src/launcher/launcher.h"
-            # Shown in Settings and under the home screen icon.
-            XCODE_ATTRIBUTE_MARKETING_VERSION "1.0"
-            XCODE_ATTRIBUTE_CURRENT_PROJECT_VERSION "109"
+            # Shown in Settings and under the home screen icon. From the
+            # single validated source above, so the app and the framework
+            # cannot drift apart.
+            XCODE_ATTRIBUTE_MARKETING_VERSION "${VAULTOS_MARKETING_VERSION}"
+            XCODE_ATTRIBUTE_CURRENT_PROJECT_VERSION "${VAULTOS_BUILD_NUMBER}"
+            MACOSX_BUNDLE_SHORT_VERSION_STRING "${VAULTOS_MARKETING_VERSION}"
+            MACOSX_BUNDLE_BUNDLE_VERSION "${VAULTOS_BUILD_NUMBER}"
         )
 
         set(MACOSX_BUNDLE_BUNDLE_NAME "VaultOS")
         set(MACOSX_BUNDLE_DISPLAY_NAME "VaultOS")
     endif()
 
+    # Substituted into os/ios/Info.plist by CMake (${MACOSX_BUNDLE_*}).
     set(MACOSX_BUNDLE_GUI_IDENTIFIER "com.shplash.vaultos")
-    set(MACOSX_BUNDLE_SHORT_VERSION_STRING "1.0")
-    set(MACOSX_BUNDLE_BUNDLE_VERSION "109")
-endif()
-
-# A release names its version in its tag (1.0, v1.0.1): the bundle takes that
-# version, so an installed build reports the release it came from instead of the
-# number the source tree happens to carry.
-if(VAULTOS_VERSION)
-    string(REGEX REPLACE "^[vV]" "" VAULTOS_RELEASE_VERSION "${VAULTOS_VERSION}")
-    set(MACOSX_BUNDLE_SHORT_VERSION_STRING "${VAULTOS_RELEASE_VERSION}")
-    set_target_properties(${EXECUTABLE_NAME} PROPERTIES
-        MACOSX_BUNDLE_SHORT_VERSION_STRING "${VAULTOS_RELEASE_VERSION}"
-        XCODE_ATTRIBUTE_MARKETING_VERSION "${VAULTOS_RELEASE_VERSION}"
-    )
-endif()
-
-# The CI run number becomes the build number, so two IPAs from two runs are
-# told apart by Settings and by the About page instead of both saying 109.
-if(VAULTOS_BUILD)
-    set(MACOSX_BUNDLE_BUNDLE_VERSION "${VAULTOS_BUILD}")
-    set_target_properties(${EXECUTABLE_NAME} PROPERTIES
-        XCODE_ATTRIBUTE_CURRENT_PROJECT_VERSION "${VAULTOS_BUILD}")
+    set(MACOSX_BUNDLE_SHORT_VERSION_STRING "${VAULTOS_MARKETING_VERSION}")
+    set(MACOSX_BUNDLE_BUNDLE_VERSION "${VAULTOS_BUILD_NUMBER}")
 endif()
 
 add_subdirectory("third_party/sdl2")
@@ -438,6 +532,13 @@ if(IOS)
     # and the UIKit classes it installs. Exporting the executable's symbols (and
     # force-loading all of SDL so none of it is dropped by the linker) lets the
     # framework bind to that same SDL, so the process has one event pump.
+    #
+    # This is intentional symbol exposure, not an oversight: ENABLE_EXPORTS,
+    # -export_dynamic, -force_load SDL and STRIP_INSTALLED_PRODUCT=NO (above)
+    # ship a fully symbolised executable, internal names and paths included,
+    # because the framework resolves SDL from it at load time. The RelWithDebInfo
+    # CI build keeps that debuggable too. Do not "fix" it by stripping without
+    # giving the framework another way to bind SDL.
     set_target_properties(${EXECUTABLE_NAME} PROPERTIES ENABLE_EXPORTS TRUE)
     target_link_options(${EXECUTABLE_NAME} PRIVATE
         "-Wl,-export_dynamic"
@@ -538,13 +639,28 @@ if(IOS)
     # other dependency must be linked normally above.
     target_link_options(Fallout2Engine PRIVATE "-Wl,-undefined,dynamic_lookup")
 
+    # The framework's Info.plist takes its version, build and minimum OS
+    # from the same single source as the app bundle, so the two cannot drift
+    # (they used to hardcode 1.0 / 1 / 14.0 here). @ONLY leaves the
+    # ${MACOSX_FRAMEWORK_*} placeholders for CMake's own plist substitution.
+    configure_file(
+        "${CMAKE_CURRENT_SOURCE_DIR}/os/ios/engine/FrameworkInfo.plist.in"
+        "${CMAKE_CURRENT_BINARY_DIR}/FrameworkInfo.plist"
+        @ONLY
+    )
+
     set_target_properties(Fallout2Engine PROPERTIES
         FRAMEWORK TRUE
         MACOSX_FRAMEWORK_IDENTIFIER "com.shplash.vaultos.Fallout2Engine"
-        MACOSX_FRAMEWORK_INFO_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/os/ios/engine/FrameworkInfo.plist.in"
+        MACOSX_FRAMEWORK_INFO_PLIST "${CMAKE_CURRENT_BINARY_DIR}/FrameworkInfo.plist"
+        MACOSX_FRAMEWORK_SHORT_VERSION_STRING "${VAULTOS_MARKETING_VERSION}"
+        MACOSX_FRAMEWORK_BUNDLE_VERSION "${VAULTOS_BUILD_NUMBER}"
         INSTALL_NAME_DIR "@rpath"
         XCODE_ATTRIBUTE_PRODUCT_BUNDLE_IDENTIFIER "com.shplash.vaultos.Fallout2Engine"
+        XCODE_ATTRIBUTE_MARKETING_VERSION "${VAULTOS_MARKETING_VERSION}"
+        XCODE_ATTRIBUTE_CURRENT_PROJECT_VERSION "${VAULTOS_BUILD_NUMBER}"
         XCODE_ATTRIBUTE_SKIP_INSTALL YES
+        # Unsigned, like the app: the whole bundle is resigned on install.
         XCODE_ATTRIBUTE_CODE_SIGNING_ALLOWED NO
         XCODE_ATTRIBUTE_CODE_SIGNING_REQUIRED NO
     )

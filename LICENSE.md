@@ -1,5 +1,14 @@
 # Sustainable Use License
 
+> **Licensor note — owner to confirm.** The licence text below does not name
+> its licensor. VaultOS is a modified version of Alexander Batalov's Fallout
+> Community Edition engines (see the README), with the launcher, iOS port and
+> touch controls added in this repository (owner: shplash). Copyright in each
+> part remains with its respective author(s); this note does not transfer,
+> relicense or waive any part, and third-party parts keep their own terms
+> (see `third_party/README.md`). The repository owner should replace this
+> note with the named licensor(s) for the Sustainable Use License below.
+
 Version 1.0
 
 ## Acceptance

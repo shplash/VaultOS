@@ -26,16 +26,6 @@
 
 @end
 
-@interface VaultPresentButton : UIButton
-
-@property (nonatomic, assign) int testAction;
-
-+ (instancetype)presentButtonWithAction:(int)action title:(NSString*)title;
-- (void)setTestTitle:(NSString*)title on:(BOOL)on;
-- (void)pressed;
-
-@end
-
 namespace {
 
 NSString* const kPresentShaderSource =
@@ -151,17 +141,18 @@ NSString* gPresentModeKey = nil;
 NSString* gPresentFrameRateKey = nil;
 NSString* gPresentVibranceKey = nil;
 char gPresentGameId[32] = { 0 };
-UIStackView* gPresentTestBar = nil;
-VaultPresentButton* gPresentModeButton = nil;
-VaultPresentButton* gPresentVibrantButton = nil;
-int gPresentTestMode = -1;
-int gPresentTestEffects = -1;
-BOOL gPresentTestHidden = NO;
 CFAbsoluteTime gPresentLast = 0;
 int gPresentTextureWidth = 0;
 int gPresentTextureHeight = 0;
-bool gPresentUnavailable = false;
+// A transient Metal failure must not disable presentation for the rest of
+// the process: retry resource creation after this deadline instead of
+// latching unavailable forever (and instead of recompiling shaders on
+// every frame while it keeps failing).
+CFAbsoluteTime gPresentRetryAfter = 0;
 double gPresentShift = 0;
+// Last frame's aspect-fit rectangle in window points, for touch mapping.
+CGRect gPresentFitRect = CGRectZero;
+bool gPresentFitRectValid = false;
 
 void presentPrepareKeys()
 {
@@ -176,6 +167,12 @@ void presentPrepareKeys()
     if (gPresentModeKey != nil && std::strcmp(gPresentGameId, game.UTF8String) == 0) {
         return;
     }
+
+    // A different game than the keys were made for: nothing paced, shifted
+    // or fitted for the previous game may carry into this one.
+    gPresentLast = 0;
+    gPresentShift = 0;
+    gPresentFitRectValid = false;
 
     std::snprintf(gPresentGameId, sizeof(gPresentGameId), "%s", game.UTF8String);
 
@@ -214,29 +211,6 @@ int presentEffects()
     return mask;
 }
 
-void presentSetMode(int mode)
-{
-    NSUserDefaults* defaults = [NSUserDefaults standardUserDefaults];
-    presentPrepareKeys();
-
-    int next = mode;
-    if (next < 0) {
-        next = 0;
-    } else if (next > 2) {
-        next = 2;
-    }
-
-    [defaults setInteger:next forKey:gPresentModeKey];
-}
-
-void presentSetVibrance(BOOL value)
-{
-    NSUserDefaults* defaults = [NSUserDefaults standardUserDefaults];
-    presentPrepareKeys();
-
-    [defaults setBool:value forKey:gPresentVibranceKey];
-}
-
 int presentFrameRate()
 {
     NSUserDefaults* defaults = [NSUserDefaults standardUserDefaults];
@@ -258,40 +232,21 @@ void presentPace()
 
     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
     if (gPresentLast > 0) {
+        // Pace to a deadline in short slices rather than one long sleep, so
+        // a lifecycle change (backgrounding) is noticed within a few
+        // milliseconds instead of after the whole frame interval.
         CFAbsoluteTime target = gPresentLast + (1.0 / 30.0);
-        if (target > now) {
-            [NSThread sleepForTimeInterval:(NSTimeInterval)(target - now)];
+        while (target > now) {
+            if ([UIApplication sharedApplication].applicationState != UIApplicationStateActive) {
+                gPresentLast = 0;
+                return;
+            }
+            CFAbsoluteTime remaining = target - now;
+            [NSThread sleepForTimeInterval:(NSTimeInterval)(remaining < 0.005 ? remaining : 0.005)];
             now = CFAbsoluteTimeGetCurrent();
         }
     }
     gPresentLast = now;
-}
-
-void presentTestOverlay(int mode, int effects)
-{
-    if (gPresentTestBar == nil) {
-        return;
-    }
-
-    BOOL hidden = fallout_ios_movie_state() != 0;
-    if (mode == gPresentTestMode && effects == gPresentTestEffects && hidden == gPresentTestHidden) {
-        return;
-    }
-
-    gPresentTestMode = mode;
-    gPresentTestEffects = effects;
-    gPresentTestHidden = hidden;
-    gPresentTestBar.hidden = hidden;
-
-    [gPresentModeButton setTestTitle:(mode == 0 ? @"NONE" : (mode == 1 ? @"SMOOTH" : @"ENHANCED")) on:YES];
-    [gPresentVibrantButton setTestTitle:@"VIBRANT" on:(effects & 1) != 0];
-
-    [gPresentTestBar sizeToFit];
-    UIEdgeInsets insets = gPresentView.safeAreaInsets;
-    gPresentTestBar.frame = CGRectMake(14.0 + insets.left,
-                                       14.0 + insets.top,
-                                       gPresentTestBar.bounds.size.width,
-                                       gPresentTestBar.bounds.size.height);
 }
 
 UIWindow* presentWindow()
@@ -312,61 +267,79 @@ UIWindow* presentWindow()
 
 bool presentResourcesReady()
 {
-    if (gPresentUnavailable) {
+    if (gPresentRetryAfter > 0 && CFAbsoluteTimeGetCurrent() < gPresentRetryAfter) {
         return false;
     }
+
+    // Each resource is created only while missing, so a failure part-way
+    // (device made, pipeline failed) is retried from that stage on a later
+    // frame instead of being skipped forever because the device exists.
+    auto fail = []() {
+        gPresentRetryAfter = CFAbsoluteTimeGetCurrent() + 5.0;
+        return false;
+    };
 
     if (gPresentDevice == nil) {
         gPresentDevice = MTLCreateSystemDefaultDevice();
         if (gPresentDevice == nil) {
-            gPresentUnavailable = true;
-            return false;
+            return fail();
         }
+    }
 
+    if (gPresentQueue == nil) {
         gPresentQueue = [gPresentDevice newCommandQueue];
         if (gPresentQueue == nil) {
-            gPresentUnavailable = true;
-            return false;
+            return fail();
         }
+    }
 
+    if (gPresentPipeline == nil) {
         NSError* error = nil;
         id<MTLLibrary> library = [gPresentDevice newLibraryWithSource:kPresentShaderSource
                                                               options:nil
                                                                 error:&error];
         if (library == nil) {
-            gPresentUnavailable = true;
-            return false;
+            return fail();
         }
 
         MTLRenderPipelineDescriptor* descriptor = [[MTLRenderPipelineDescriptor alloc] init];
         descriptor.vertexFunction = [library newFunctionWithName:@"vault_present_vertex"];
         descriptor.fragmentFunction = [library newFunctionWithName:@"vault_present_fragment"];
+        if (descriptor.vertexFunction == nil || descriptor.fragmentFunction == nil) {
+            return fail();
+        }
         descriptor.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
         gPresentPipeline = [gPresentDevice newRenderPipelineStateWithDescriptor:descriptor error:&error];
         if (gPresentPipeline == nil) {
-            gPresentUnavailable = true;
-            return false;
+            return fail();
         }
+    }
 
+    if (gPresentNearestSampler == nil) {
         MTLSamplerDescriptor* nearest = [[MTLSamplerDescriptor alloc] init];
         nearest.minFilter = MTLSamplerMinMagFilterNearest;
         nearest.magFilter = MTLSamplerMinMagFilterNearest;
         nearest.sAddressMode = MTLSamplerAddressModeClampToEdge;
         nearest.tAddressMode = MTLSamplerAddressModeClampToEdge;
         gPresentNearestSampler = [gPresentDevice newSamplerStateWithDescriptor:nearest];
+        if (gPresentNearestSampler == nil) {
+            return fail();
+        }
+    }
 
+    if (gPresentLinearSampler == nil) {
         MTLSamplerDescriptor* linear = [[MTLSamplerDescriptor alloc] init];
         linear.minFilter = MTLSamplerMinMagFilterLinear;
         linear.magFilter = MTLSamplerMinMagFilterLinear;
         linear.sAddressMode = MTLSamplerAddressModeClampToEdge;
         linear.tAddressMode = MTLSamplerAddressModeClampToEdge;
         gPresentLinearSampler = [gPresentDevice newSamplerStateWithDescriptor:linear];
-
-        if (gPresentNearestSampler == nil || gPresentLinearSampler == nil) {
-            gPresentUnavailable = true;
-            return false;
+        if (gPresentLinearSampler == nil) {
+            return fail();
         }
     }
+
+    gPresentRetryAfter = 0;
 
     UIWindow* window = presentWindow();
     if (window == nil) {
@@ -412,46 +385,46 @@ bool presentResourcesReady()
 
 }
 
-@implementation VaultPresentButton
-
-+ (instancetype)presentButtonWithAction:(int)action title:(NSString*)title
+void fallout_engine_present_reset(void)
 {
-    VaultPresentButton* button = [[VaultPresentButton alloc] initWithFrame:CGRectZero];
-    button.testAction = action;
-    button.titleLabel.font = [UIFont monospacedSystemFontOfSize:10 weight:UIFontWeightBold];
-    button.contentEdgeInsets = UIEdgeInsetsMake(8.0, 12.0, 8.0, 12.0);
-    button.layer.cornerRadius = 7.0;
-    button.layer.masksToBounds = YES;
-    button.layer.borderWidth = 1.0;
-    [button addTarget:button action:@selector(pressed) forControlEvents:UIControlEventTouchUpInside];
-    [button setTestTitle:title on:NO];
-    return button;
-}
-
-- (void)setTestTitle:(NSString*)title on:(BOOL)on
-{
-    [self setTitle:title forState:UIControlStateNormal];
-    [self setTitleColor:(on ? [UIColor colorWithWhite:0.05 alpha:1.0] : [UIColor colorWithWhite:0.92 alpha:1.0])
-               forState:UIControlStateNormal];
-    self.backgroundColor = on ? [UIColor colorWithWhite:0.92 alpha:0.95] : [UIColor colorWithWhite:0.0 alpha:0.55];
-    self.layer.borderColor = on ? [UIColor colorWithWhite:1.0 alpha:0.75].CGColor
-                                : [UIColor colorWithWhite:1.0 alpha:0.28].CGColor;
-    [self invalidateIntrinsicContentSize];
-}
-
-- (void)pressed
-{
-    switch (self.testAction) {
-    case 0:
-        presentSetMode((presentMode() + 1) % 3);
-        break;
-    case 1:
-        presentSetVibrance((presentEffects() & 1) == 0);
-        break;
+    gPresentShift = 0;
+    gPresentLast = 0;
+    gPresentRetryAfter = 0;
+    gPresentTexture = nil;
+    gPresentTextureWidth = 0;
+    gPresentTextureHeight = 0;
+    gPresentFitRect = CGRectZero;
+    gPresentFitRectValid = false;
+    // Force the per-game setting keys to be re-read for the next engine.
+    gPresentModeKey = nil;
+    gPresentFrameRateKey = nil;
+    gPresentVibranceKey = nil;
+    gPresentGameId[0] = '\0';
+    if (gPresentView != nil) {
+        gPresentView.transform = CGAffineTransformIdentity;
+        [gPresentView removeFromSuperview];
     }
 }
 
-@end
+int fallout_engine_present_fit_rect(double* x, double* y, double* width, double* height)
+{
+    if (!gPresentFitRectValid) {
+        return 0;
+    }
+    if (x != NULL) {
+        *x = gPresentFitRect.origin.x;
+    }
+    if (y != NULL) {
+        *y = gPresentFitRect.origin.y;
+    }
+    if (width != NULL) {
+        *width = gPresentFitRect.size.width;
+    }
+    if (height != NULL) {
+        *height = gPresentFitRect.size.height;
+    }
+    return 1;
+}
 
 void fallout_ios_present_shift(double points)
 {
@@ -468,7 +441,11 @@ void fallout_ios_present_shift(double points)
 
 int fallout_engine_present_frame(const void* pixels, int pitch, int width, int height)
 {
-    if (pixels == NULL || pitch <= 0 || width <= 0 || height <= 0) {
+    // replaceRegion reads pitch bytes per row: a pitch shorter than one row
+    // of 32-bit pixels would read past the caller's buffer.
+    if (pixels == NULL || width <= 0 || height <= 0
+        || width > 16384 || height > 16384
+        || pitch < width * 4) {
         return 0;
     }
 
@@ -507,11 +484,14 @@ int fallout_engine_present_frame(const void* pixels, int pitch, int width, int h
                                                                                               mipmapped:NO];
             descriptor.usage = MTLTextureUsageShaderRead;
             gPresentTexture = [gPresentDevice newTextureWithDescriptor:descriptor];
-            gPresentTextureWidth = width;
-            gPresentTextureHeight = height;
             if (gPresentTexture == nil) {
+                gPresentTextureWidth = 0;
+                gPresentTextureHeight = 0;
+                gPresentRetryAfter = CFAbsoluteTimeGetCurrent() + 5.0;
                 return 0;
             }
+            gPresentTextureWidth = width;
+            gPresentTextureHeight = height;
         }
 
         id<CAMetalDrawable> drawable = [gPresentLayer nextDrawable];
@@ -551,6 +531,15 @@ int fallout_engine_present_frame(const void* pixels, int pitch, int width, int h
         viewport.znear = 0.0;
         viewport.zfar = 1.0;
         [encoder setViewport:viewport];
+
+        // The same fit in window points, for touch coordinate mapping.
+        if (scale > 0) {
+            gPresentFitRect = CGRectMake(gPresentView.frame.origin.x + viewport.originX / scale,
+                gPresentView.frame.origin.y + viewport.originY / scale,
+                viewport.width / scale,
+                viewport.height / scale);
+            gPresentFitRectValid = true;
+        }
 
         [encoder setRenderPipelineState:gPresentPipeline];
         [encoder setFragmentTexture:gPresentTexture atIndex:0];

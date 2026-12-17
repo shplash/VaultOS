@@ -58,15 +58,26 @@ typedef struct FalloutEngineAPI {
     // "fallout1" or "fallout2". Used to reject a wrongly named framework.
     const char* identifier;
 
-    // Stores the host callbacks. Called once before run().
+    // Stores the host callbacks. Called once before run(). The engine
+    // rejects a host whose abi_version differs from
+    // FALLOUT_ENGINE_ABI_VERSION (the previous host is kept), so a mismatched
+    // launcher fails at run() rather than calling through a shifted table.
     void (*set_host)(const FalloutEngineHost* host);
 
     // Sets the install directory; the engine changes into it, so every relative
     // path (config files, SAVEGAME, data, master.dat) stays inside its own
-    // installation.
+    // installation. A path too long to store is cleared, not truncated, and
+    // run() then reports the failure instead of starting in the wrong place.
     void (*set_install_dir)(const char* path);
 
-    // Starts the engine. Blocks until the player exits the game.
+    // Starts the engine. Blocks until the player exits the game. The host
+    // loop may call this again in the same process (relaunch or game
+    // switch): the adapter resets its own statics, drains queued input,
+    // restores cursor and working directory, and clears glue/presentation
+    // state on entry and exit. State inside the upstream engine that is
+    // one-shot by design is not resettable through this ABI; if a future
+    // engine proves not to survive a second run, the host must restart the
+    // process instead.
     int (*run)(int argc, char** argv);
 
     // In-game touch controls.

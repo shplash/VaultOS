@@ -51,6 +51,61 @@ If LiveContainer doesn't let you select the zip, try turning its **Fix File Pick
 - iOS 14 or newer
 - Your own copy of Fallout and/or Fallout 2. Nothing is included or downloaded.
 
+## Building from source
+
+VaultOS is an iOS app, so it builds on a Mac only. You need:
+
+- macOS with **Xcode 16.4** (the version CI pins; other recent Xcodes will
+  probably work, but 16.4 is the tested toolchain)
+- **CMake 3.30 or newer** (CI runs CMake 4.x; `CMakeLists.txt` enforces the
+  3.30 floor)
+- A network connection for the first configure: SDL, fallout2-ce, adecode,
+  fpattern, libarchive and xz are fetched at pinned revisions (see
+  [third_party](third_party/README.md))
+
+This is the configure command CI runs (`.github/workflows/build.yml`), with
+the commit SHA filled in from your checkout and the CI run number left out —
+locally the version defaults to 1.0, build 1:
+
+```sh
+cmake -B build -G Xcode \
+  -D CMAKE_BUILD_TYPE=RelWithDebInfo \
+  -D CMAKE_TOOLCHAIN_FILE=cmake/toolchain/ios.toolchain.cmake \
+  -D PLATFORM=OS64 \
+  -D DEPLOYMENT_TARGET=14.0 \
+  -D ENABLE_BITCODE=0 \
+  -D CMAKE_POLICY_VERSION_MINIMUM=3.5 \
+  -D VAULTOS_BUILD_SHA="$(git rev-parse HEAD)" \
+  -D CMAKE_XCODE_ATTRIBUTE_CODE_SIGN_IDENTITY="" \
+  -D CMAKE_XCODE_ATTRIBUTE_CODE_SIGNING_ALLOWED=NO \
+  -D CMAKE_XCODE_ATTRIBUTE_CODE_SIGNING_REQUIRED=NO
+
+cmake --build build --config RelWithDebInfo --parallel 3
+
+# Package the unsigned IPA (build/vaultos.ipa) and check its contents:
+(cd build && cpack -C RelWithDebInfo)
+bash .github/scripts/verify-ipa.sh build/vaultos.ipa
+```
+
+The bitcode, policy-version and signing settings above are also the defaults
+in `CMakeLists.txt`, so a shorter configure with just the toolchain and
+`PLATFORM=OS64` produces the same build; they are shown because they are what
+CI passes. A release build additionally passes `-D VAULTOS_VERSION=<tag>`
+(e.g. `v1.0.1`) and `-D VAULTOS_BUILD=<build number>` (CI uses a UTC `YYYYMMDDHHMM` timestamp, monotonic across workflows); the version is validated
+at configure time and must be one to three dot-separated numbers, optionally
+`v`-prefixed.
+
+Two deliberate properties of the result:
+
+- **Unsigned.** No signing identity, no entitlements. The IPA is meant to be
+  resigned on install by AltStore, SideStore, Feather or LiveContainer.
+- **Symbolised.** The executable exports its symbols and is not stripped,
+  because the Fallout 2 engine framework resolves SDL from the executable at
+  load time instead of carrying a second copy. Internal names and paths are
+  therefore visible in every IPA.
+
+The host tests need no iOS SDK: `bash .github/scripts/run-tests.sh`.
+
 ## Game files
 
 Import the game once: a ZIP, 7z or RAR of the game folder, or the game CD as an

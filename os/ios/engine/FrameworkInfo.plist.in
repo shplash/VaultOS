@@ -14,11 +14,16 @@
     <string>${MACOSX_FRAMEWORK_NAME}</string>
     <key>CFBundlePackageType</key>
     <string>FMWK</string>
+    <!-- Version, build and minimum OS are substituted by CMake's
+         configure_file from the same single source as the app bundle
+         (VAULTOS_MARKETING_VERSION / VAULTOS_BUILD_NUMBER /
+         DEPLOYMENT_TARGET in the top-level CMakeLists.txt); the
+         ${MACOSX_FRAMEWORK_*} values above are CMake's own substitution. -->
     <key>CFBundleShortVersionString</key>
-    <string>1.0</string>
+    <string>@VAULTOS_MARKETING_VERSION@</string>
     <key>CFBundleVersion</key>
-    <string>1</string>
+    <string>@VAULTOS_BUILD_NUMBER@</string>
     <key>MinimumOSVersion</key>
-    <string>14.0</string>
+    <string>@DEPLOYMENT_TARGET@</string>
 </dict>
 </plist>

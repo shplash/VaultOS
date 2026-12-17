@@ -23,7 +23,8 @@ typedef struct ArtListDescription {
     int fileNamesLength; // number of entries in list
 } ArtListDescription;
 
-static int art_readSubFrameData(unsigned char* data, DB_FILE* stream, int count);
+static int art_readSubFrameData(unsigned char* data, unsigned char* end, DB_FILE* stream, int count, int* paddingPtr, int* consumedPtr);
+static bool art_validate_header(const Art* art);
 static int art_readFrameData(Art* art, DB_FILE* stream);
 static int art_writeSubFrameData(unsigned char* data, DB_FILE* stream, int count);
 static int art_writeFrameData(Art* art, DB_FILE* stream);
@@ -90,6 +91,9 @@ int art_init()
         cacheSize = 8;
     }
 
+    // Clamp config value so the shift cannot overflow (P3); 1..512 MiB.
+    if (cacheSize < 1) cacheSize = 1;
+    if (cacheSize > 512) cacheSize = 512;
     if (!cache_init(&art_cache, art_data_size, art_data_load, art_data_free, cacheSize << 20)) {
         debug_printf("cache_init failed in art_init\n");
         return -1;
@@ -124,7 +128,10 @@ int art_init()
         }
     }
 
-    anon_alias = (int*)mem_malloc(sizeof(*anon_alias) * art[OBJ_TYPE_CRITTER].fileNamesLength);
+    anon_alias = (int*)mem_malloc(sizeof(*anon_alias) * (art[OBJ_TYPE_CRITTER].fileNamesLength > 0 ? art[OBJ_TYPE_CRITTER].fileNamesLength : 1));
+    if (anon_alias != NULL && art[OBJ_TYPE_CRITTER].fileNamesLength > 0) {
+        for (int i = 0; i < art[OBJ_TYPE_CRITTER].fileNamesLength; i++) anon_alias[i] = art_vault_guy_num;
+    }
     if (anon_alias == NULL) {
         art[OBJ_TYPE_CRITTER].fileNamesLength = 0;
         debug_printf("Out of memory for anon_alias in art_init\n");
@@ -184,7 +191,10 @@ int art_init()
         tileFileNames += 13;
     }
 
-    head_info = (HeadDescription*)mem_malloc(sizeof(*head_info) * art[OBJ_TYPE_HEAD].fileNamesLength);
+    head_info = (HeadDescription*)mem_malloc(sizeof(*head_info) * (art[OBJ_TYPE_HEAD].fileNamesLength > 0 ? art[OBJ_TYPE_HEAD].fileNamesLength : 1));
+    if (head_info != NULL && art[OBJ_TYPE_HEAD].fileNamesLength > 0) {
+        memset(head_info, 0, sizeof(*head_info) * art[OBJ_TYPE_HEAD].fileNamesLength);
+    }
     if (head_info == NULL) {
         art[OBJ_TYPE_HEAD].fileNamesLength = 0;
         debug_printf("Out of memory for head_info in art_init\n");
@@ -264,6 +274,7 @@ void art_exit()
     cache_exit(&art_cache);
 
     mem_free(anon_alias);
+    anon_alias = NULL;
 
     for (int index = 0; index < OBJ_TYPE_COUNT; index++) {
         mem_free(art[index].fileNames);
@@ -271,6 +282,7 @@ void art_exit()
     }
 
     mem_free(head_info);
+    head_info = NULL;
 }
 
 // 0x4186C4
@@ -308,7 +320,7 @@ int art_head_fidgets(int headFid)
 
     int head = headFid & 0xFFF;
 
-    if (head > art[OBJ_TYPE_HEAD].fileNamesLength) {
+    if (head_info == NULL || head < 0 || head >= art[OBJ_TYPE_HEAD].fileNamesLength) {
         return 0;
     }
 
@@ -345,6 +357,10 @@ void scale_art(int fid, unsigned char* dest, int width, int height, int pitch)
     unsigned char* frameData = art_frame_data(frm, 0, 0);
     int frameWidth = art_frame_width(frm, 0, 0);
     int frameHeight = art_frame_length(frm, 0, 0);
+    if (frameData == NULL || frameWidth <= 0 || frameHeight <= 0 || dest == NULL || width <= 0 || height <= 0 || pitch <= 0) {
+        art_ptr_unlock(handle);
+        return;
+    }
 
     int remainingWidth = width - frameWidth;
     int remainingHeight = height - frameHeight;
@@ -417,6 +433,9 @@ unsigned char* art_ptr_lock_data(int fid, int frame, int direction, CacheEntry**
 // 0x418998
 unsigned char* art_lock(int fid, CacheEntry** handlePtr, int* widthPtr, int* heightPtr)
 {
+    if (handlePtr == NULL || widthPtr == NULL || heightPtr == NULL) {
+        return NULL;
+    }
     *handlePtr = NULL;
 
     Art* art = NULL;
@@ -469,17 +488,18 @@ int art_get_base_name(int objectType, int id, char* dest)
 {
     ArtListDescription* ptr;
 
-    if (objectType < OBJ_TYPE_ITEM && objectType >= OBJ_TYPE_COUNT) {
+    if (dest == NULL || objectType < OBJ_TYPE_ITEM || objectType >= OBJ_TYPE_COUNT) {
         return -1;
     }
 
     ptr = &(art[objectType]);
 
-    if (id >= ptr->fileNamesLength) {
+    if (ptr->fileNames == NULL || id < 0 || id >= ptr->fileNamesLength) {
         return -1;
     }
 
-    strcpy(dest, ptr->fileNames + id * 13);
+    // Entries are 13-byte NUL-terminated slots; dest is caller-sized >=13 in-tree.
+    snprintf(dest, 13, "%s", ptr->fileNames + id * 13);
 
     return 0;
 }
@@ -569,6 +589,10 @@ char* art_get_name(int fid)
 
     v1 = (fid & 0x70000000) >> 28;
 
+    if (FID_TYPE(fid) < OBJ_TYPE_ITEM || FID_TYPE(fid) >= OBJ_TYPE_COUNT) {
+        return NULL;
+    }
+
     alias_fid = art_alias_fid(fid);
     if (alias_fid != -1) {
         fid = alias_fid;
@@ -581,11 +605,15 @@ char* art_get_name(int fid)
     weapon_anim = (fid & 0xF000) >> 12;
     type = FID_TYPE(fid);
 
-    if (index >= art[type].fileNamesLength) {
+    if (type < OBJ_TYPE_ITEM || type >= OBJ_TYPE_COUNT) {
         return NULL;
     }
 
-    if (type < OBJ_TYPE_ITEM || type >= OBJ_TYPE_COUNT) {
+    if (art[type].fileNames == NULL || index < 0 || index >= art[type].fileNamesLength) {
+        return NULL;
+    }
+
+    if (type == OBJ_TYPE_HEAD && (anim < 0 || anim >= 12)) {
         return NULL;
     }
 
@@ -667,16 +695,29 @@ int art_read_lst(const char* path, char** artListPtr, int* artListSizePtr)
 
     db_fseek(stream, 0, SEEK_SET);
 
-    *artListSizePtr = count;
-
-    char* artList = (char*)mem_malloc(13 * count);
-    *artListPtr = artList;
-    if (artList == NULL) {
+    if (count < 0 || count > 100000) {
         db_fclose(stream);
         return -1;
     }
+    *artListSizePtr = count;
+    *artListPtr = NULL;
+    if (count == 0) {
+        db_fclose(stream);
+        return 0;
+    }
 
-    while (db_fgets(string, sizeof(string), stream)) {
+    char* artList = (char*)mem_malloc(13 * (size_t)count);
+    *artListPtr = artList;
+    if (artList == NULL) {
+        *artListSizePtr = 0;
+        db_fclose(stream);
+        return -1;
+    }
+    memset(artList, 0, 13 * (size_t)count);
+
+    int written = 0;
+    while (written < count && db_fgets(string, sizeof(string), stream)) {
+        written++;
         char* brk = strpbrk(string, " ,;\r\t\n");
         if (brk != NULL) {
             *brk = '\0';
@@ -789,7 +830,7 @@ int art_frame_hot(Art* art, int frame, int direction, int* xPtr, int* yPtr)
 // 0x418FD4
 int art_frame_offset(Art* art, int rotation, int* xPtr, int* yPtr)
 {
-    if (art == NULL) {
+    if (art == NULL || xPtr == NULL || yPtr == NULL || rotation < 0 || rotation >= ROTATION_COUNT) {
         return -1;
     }
 
@@ -827,9 +868,32 @@ ArtFrame* frame_ptr(Art* art, int frame, int rotation)
         return NULL;
     }
 
-    ArtFrame* frm = (ArtFrame*)((unsigned char*)art + sizeof(*art) + art->dataOffsets[rotation] + art->padding[rotation]);
+    if (!art_validate_header(art)) {
+        return NULL;
+    }
+    // In-memory layout: header + dataSize file bytes + <=3 padding/frame/rotation.
+    long long limit = (long long)sizeof(*art) + art->dataSize + 3LL * art->frameCount * ROTATION_COUNT + 3;
+    long long offset = (long long)sizeof(*art) + art->dataOffsets[rotation] + art->padding[rotation];
+    if (art->padding[rotation] < 0 || art->padding[rotation] > 3 * art->frameCount * ROTATION_COUNT + 3
+        || offset < (long long)sizeof(*art) || offset + (long long)sizeof(ArtFrame) > limit) {
+        return NULL;
+    }
     for (int index = 0; index < frame; index++) {
-        frm = (ArtFrame*)((unsigned char*)frm + sizeof(*frm) + frm->size + paddingForSize(frm->size));
+        ArtFrame* cur = (ArtFrame*)((unsigned char*)art + offset);
+        if (cur->width < 0 || cur->height < 0 || cur->size < 0
+            || (long long)cur->size != (long long)cur->width * cur->height) {
+            return NULL;
+        }
+        offset += (long long)sizeof(*cur) + cur->size + paddingForSize(cur->size);
+        if (offset + (long long)sizeof(ArtFrame) > limit) {
+            return NULL;
+        }
+    }
+    ArtFrame* frm = (ArtFrame*)((unsigned char*)art + offset);
+    if (frm->width < 0 || frm->height < 0 || frm->size < 0
+        || (long long)frm->size != (long long)frm->width * frm->height
+        || offset + (long long)sizeof(*frm) + frm->size > limit) {
+        return NULL;
     }
     return frm;
 }
@@ -891,6 +955,9 @@ bool art_fid_valid(int fid)
 // 0x419120
 int art_alias_num(int index)
 {
+    if (anon_alias == NULL || index < 0 || index >= art[OBJ_TYPE_CRITTER].fileNamesLength) {
+        return art_vault_guy_num;
+    }
     return anon_alias[index];
 }
 
@@ -911,6 +978,9 @@ int art_alias_fid(int fid)
             // NOTE: Original code is slightly different. It uses many mutually
             // mirrored bitwise operators. Probably result of some macros for
             // getting/setting individual bits on fid.
+            if (anon_alias == NULL || (fid & 0xFFF) >= art[OBJ_TYPE_CRITTER].fileNamesLength) {
+                return -1;
+            }
             return (fid & 0x70000000) | ((anim << 16) & 0xFF0000) | 0x1000000 | (fid & 0xF000) | (anon_alias[fid & 0xFFF] & 0xFFF);
         }
     }
@@ -936,9 +1006,13 @@ int art_data_size(int fid, int* sizePtr)
         stream = db_fopen(artFilePath, "rb");
         if (stream != NULL) {
             Art art;
-            if (art_readFrameData(&art, stream) == 0) {
-                *sizePtr = artGetDataSize(&art);
-                result = 0;
+            memset(&art, 0, sizeof(art));
+            if (sizePtr != NULL && art_readFrameData(&art, stream) == 0) {
+                int sz = artGetDataSize(&art);
+                if (sz > 0) {
+                    *sizePtr = sz;
+                    result = 0;
+                }
             }
             db_fclose(stream);
         }
@@ -964,9 +1038,12 @@ int art_data_load(int fid, int* sizePtr, unsigned char* data)
 
     char* artFileName = art_get_name(fid);
     if (artFileName != NULL) {
-        if (load_frame_into(artFileName, data) == 0) {
-            *sizePtr = artGetDataSize((Art*)data);
-            result = 0;
+        if (data != NULL && sizePtr != NULL && load_frame_into(artFileName, data) == 0) {
+            int sz = artGetDataSize((Art*)data);
+            if (sz > 0) {
+                *sizePtr = sz;
+                result = 0;
+            }
         }
     }
 
@@ -1024,12 +1101,35 @@ out:
     return ((v10 << 28) & 0x70000000) | (objectType << 24) | ((animType << 16) & 0xFF0000) | ((a3 << 12) & 0xF000) | (frmId & 0xFFF);
 }
 
+// Validate FRM header fields before they size allocations or offsets (C1).
+// Valid FRMs: 1..4096 frames, dataSize covers every distinct rotation's
+// frame records, offsets are monotonic and inside dataSize.
+static bool art_validate_header(const Art* art)
+{
+    if (art == NULL) return false;
+    if (art->frameCount < 1 || art->frameCount > 4096) return false;
+    if (art->dataSize < 0 || art->dataSize > 64 * 1024 * 1024) return false;
+    // Each distinct rotation needs at least frameCount record headers.
+    int distinct = 0;
+    for (int i = 0; i < ROTATION_COUNT; i++) {
+        if (art->dataOffsets[i] < 0 || art->dataOffsets[i] > art->dataSize) return false;
+        if (i > 0 && art->dataOffsets[i] < art->dataOffsets[i - 1]) return false;
+        if (i == 0 || art->dataOffsets[i] != art->dataOffsets[i - 1]) distinct++;
+    }
+    if (art->dataOffsets[0] != 0) return false;
+    long long minData = (long long)distinct * art->frameCount * 12; // file record header
+    if ((long long)art->dataSize < minData) return false;
+    return true;
+}
+
 // 0x4193A0
-static int art_readSubFrameData(unsigned char* data, DB_FILE* stream, int count, int* paddingPtr)
+static int art_readSubFrameData(unsigned char* data, unsigned char* end, DB_FILE* stream, int count, int* paddingPtr, int* consumedPtr)
 {
     unsigned char* ptr = data;
     int padding = 0;
+    int consumed = 0;
     for (int index = 0; index < count; index++) {
+        if (ptr == NULL || end == NULL || end - ptr < (long)sizeof(ArtFrame)) return -1;
         ArtFrame* frame = (ArtFrame*)ptr;
 
         if (db_freadInt16(stream, &(frame->width)) == -1) return -1;
@@ -1037,21 +1137,30 @@ static int art_readSubFrameData(unsigned char* data, DB_FILE* stream, int count,
         if (db_freadInt32(stream, &(frame->size)) == -1) return -1;
         if (db_freadInt16(stream, &(frame->x)) == -1) return -1;
         if (db_freadInt16(stream, &(frame->y)) == -1) return -1;
-        if (db_fread(ptr + sizeof(ArtFrame), frame->size, 1, stream) != 1) return -1;
+        if (frame->width < 0 || frame->height < 0 || frame->size < 0
+            || (long long)frame->size != (long long)frame->width * frame->height) return -1;
+        if (end - ptr - (long)sizeof(ArtFrame) < frame->size) return -1;
+        if (frame->size > 0 && db_fread(ptr + sizeof(ArtFrame), frame->size, 1, stream) != 1) return -1;
 
+        consumed += 12 + frame->size;
         ptr += sizeof(ArtFrame) + frame->size;
-        ptr += paddingForSize(frame->size);
-        padding += paddingForSize(frame->size);
+        int pad = paddingForSize(frame->size);
+        if (end - ptr < pad) return -1;
+        memset(ptr, 0, pad);
+        ptr += pad;
+        padding += pad;
     }
 
     *paddingPtr = padding;
-
+    *consumedPtr = consumed;
     return 0;
 }
 
 // 0x41945C
 static int art_readFrameData(Art* art, DB_FILE* stream)
 {
+    if (art == NULL || stream == NULL) return -1;
+    memset(art->padding, 0, sizeof(art->padding));
     if (db_freadInt32(stream, &(art->field_0)) == -1) return -1;
     if (db_freadInt16(stream, &(art->framesPerSecond)) == -1) return -1;
     if (db_freadInt16(stream, &(art->actionFrame)) == -1) return -1;
@@ -1060,32 +1169,37 @@ static int art_readFrameData(Art* art, DB_FILE* stream)
     if (db_freadInt16List(stream, art->yOffsets, ROTATION_COUNT) == -1) return -1;
     if (db_freadInt32List(stream, art->dataOffsets, ROTATION_COUNT) == -1) return -1;
     if (db_freadInt32(stream, &(art->dataSize)) == -1) return -1;
-
+    if (!art_validate_header(art)) return -1;
+    // The file must actually contain the claimed data (header is 62 bytes).
+    long fileLength = db_filelength(stream);
+    if (fileLength >= 0 && fileLength < 62L + art->dataSize) return -1;
     return 0;
 }
 
 // 0x419500
 Art* load_frame(const char* path)
 {
-    DB_FILE* stream;
-    Art header;
-
-    stream = db_fopen(path, "rb");
+    if (path == NULL) return nullptr;
+    DB_FILE* stream = db_fopen(path, "rb");
     if (stream == NULL) {
         return nullptr;
     }
 
+    Art header;
+    memset(&header, 0, sizeof(header));
     if (art_readFrameData(&header, stream) != 0) {
         db_fclose(stream);
         return nullptr;
     }
-
     db_fclose(stream);
 
-    unsigned char* data = reinterpret_cast<unsigned char*>(mem_malloc(artGetDataSize(&header)));
+    int size = artGetDataSize(&header);
+    if (size <= 0) return nullptr;
+    unsigned char* data = reinterpret_cast<unsigned char*>(mem_malloc(size));
     if (data == NULL) {
         return nullptr;
     }
+    memset(data, 0, size);
 
     if (load_frame_into(path, data) != 0) {
         mem_free(data);
@@ -1098,6 +1212,7 @@ Art* load_frame(const char* path)
 // 0x419600
 int load_frame_into(const char* path, unsigned char* data)
 {
+    if (path == NULL || data == NULL) return -2;
     DB_FILE* stream = db_fopen(path, "rb");
     if (stream == NULL) {
         return -2;
@@ -1109,16 +1224,40 @@ int load_frame_into(const char* path, unsigned char* data)
         return -3;
     }
 
+    int capacity = artGetDataSize(art);
+    if (capacity <= 0) {
+        db_fclose(stream);
+        return -3;
+    }
+    unsigned char* end = data + capacity;
+
     int currentPadding = paddingForSize(sizeof(Art));
     int previousPadding = 0;
+    int consumedTotal = 0;
 
     for (int index = 0; index < ROTATION_COUNT; index++) {
         art->padding[index] = currentPadding;
 
         if (index == 0 || art->dataOffsets[index - 1] != art->dataOffsets[index]) {
+            // Offsets must match the sequential layout actually in the file.
+            if (art->dataOffsets[index] != consumedTotal) {
+                db_fclose(stream);
+                return -4;
+            }
             art->padding[index] += previousPadding;
             currentPadding += previousPadding;
-            if (art_readSubFrameData(data + sizeof(Art) + art->dataOffsets[index] + art->padding[index], stream, art->frameCount, &previousPadding) != 0) {
+            long long destOffset = (long long)sizeof(Art) + art->dataOffsets[index] + art->padding[index];
+            if (destOffset < (long long)sizeof(Art) || destOffset >= capacity) {
+                db_fclose(stream);
+                return -4;
+            }
+            int consumed = 0;
+            if (art_readSubFrameData(data + destOffset, end, stream, art->frameCount, &previousPadding, &consumed) != 0) {
+                db_fclose(stream);
+                return -5;
+            }
+            consumedTotal += consumed;
+            if (consumedTotal > art->dataSize) {
                 db_fclose(stream);
                 return -5;
             }
@@ -1126,6 +1265,7 @@ int load_frame_into(const char* path, unsigned char* data)
     }
 
     db_fclose(stream);
+    if (consumedTotal != art->dataSize) return -6;
     return 0;
 }
 
@@ -1135,13 +1275,15 @@ static int art_writeSubFrameData(unsigned char* data, DB_FILE* stream, int count
     unsigned char* ptr = data;
     for (int index = 0; index < count; index++) {
         ArtFrame* frame = (ArtFrame*)ptr;
+        if (frame->width < 0 || frame->height < 0 || frame->size < 0
+            || (long long)frame->size != (long long)frame->width * frame->height) return -1;
 
         if (db_fwriteInt16(stream, frame->width) == -1) return -1;
         if (db_fwriteInt16(stream, frame->height) == -1) return -1;
         if (db_fwriteInt32(stream, frame->size) == -1) return -1;
         if (db_fwriteInt16(stream, frame->x) == -1) return -1;
         if (db_fwriteInt16(stream, frame->y) == -1) return -1;
-        if (db_fwrite(ptr + sizeof(ArtFrame), frame->size, 1, stream) != 1) return -1;
+        if (frame->size > 0 && db_fwrite(ptr + sizeof(ArtFrame), frame->size, 1, stream) != 1) return -1;
 
         ptr += sizeof(ArtFrame) + frame->size;
         ptr += paddingForSize(frame->size);
@@ -1178,6 +1320,10 @@ int save_frame(const char* path, unsigned char* data)
     }
 
     Art* art = (Art*)data;
+    if (!art_validate_header(art)) {
+        db_fclose(stream);
+        return -1;
+    }
     if (art_writeFrameData(art, stream) == -1) {
         db_fclose(stream);
         return -1;
@@ -1198,21 +1344,21 @@ int save_frame(const char* path, unsigned char* data)
 
 static int artGetDataSize(Art* art)
 {
-    int dataSize = sizeof(*art) + art->dataSize;
-
+    if (!art_validate_header(art)) return -1;
+    long long dataSize = (long long)sizeof(*art) + art->dataSize;
     for (int index = 0; index < ROTATION_COUNT; index++) {
         if (index == 0 || art->dataOffsets[index - 1] != art->dataOffsets[index]) {
-            // Assume worst case - every frame is unaligned and need
-            // max padding.
-            dataSize += (sizeof(int) - 1) * art->frameCount;
+            dataSize += 3LL * art->frameCount;
         }
     }
-
-    return dataSize;
+    dataSize += 3; // header padding
+    if (dataSize <= 0 || dataSize > 128LL * 1024 * 1024) return -1;
+    return (int)dataSize;
 }
 
 static int paddingForSize(int size)
 {
+    if (size < 0) return 0;
     return (sizeof(int) - size % sizeof(int)) % sizeof(int);
 }
 

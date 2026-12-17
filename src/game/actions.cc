@@ -1,4 +1,5 @@
 #include "game/actions.h"
+#include "game/safe_text.h"
 
 #include <limits.h>
 #include <string.h>
@@ -600,7 +601,7 @@ static int action_melee(Attack* attack, int anim)
         sfx_name = gsnd_build_character_sfx_name(attack->attacker, anim, CHARACTER_SOUND_EFFECT_UNUSED);
     }
 
-    strcpy(sfx_name_temp, sfx_name);
+    bounded_copy(sfx_name_temp, sizeof(sfx_name_temp), sfx_name);
 
     combatai_msg(attack->attacker, attack, AI_MESSAGE_TYPE_ATTACK, 0);
 
@@ -612,7 +613,7 @@ static int action_melee(Attack* attack, int anim)
             sfx_name = gsnd_build_character_sfx_name(attack->attacker, anim, CHARACTER_SOUND_EFFECT_CONTACT);
         }
 
-        strcpy(sfx_name_temp, sfx_name);
+        bounded_copy(sfx_name_temp, sizeof(sfx_name_temp), sfx_name);
 
         register_object_animate(attack->attacker, anim, 0);
         register_object_play_sfx(attack->attacker, sfx_name_temp, v17);

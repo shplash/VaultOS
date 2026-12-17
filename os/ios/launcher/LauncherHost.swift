@@ -24,6 +24,12 @@ final class LauncherHost {
     private var window: UIWindow?
     private var launcherModel: LauncherModel?
     private var finished = false
+    /// An engine has run in this process. The engines share global symbol
+    /// names/state and are documented as one-per-process (H1): if the host
+    /// loop presents the launcher again instead of restarting the process,
+    /// Play is disabled with a restart message rather than relaunching or
+    /// switching engines over stale state.
+    private var engineHasRun = false
     private var resignObserver: NSObjectProtocol?
     private var activeObserver: NSObjectProtocol?
     private var sizeObservers: [NSObjectProtocol] = []
@@ -52,8 +58,15 @@ final class LauncherHost {
     /// nothing is left reading an engine that has shut itself down, and the
     /// launcher is shown again by the next pass of the host's loop.
     func gameEnded() {
+        if !Thread.isMainThread {
+            DispatchQueue.main.async { [weak self] in
+                self?.gameEnded()
+            }
+            return
+        }
         GameControlsOverlay.stop()
         finished = false
+        engineHasRun = true
         LauncherMusic.shared.playIfAvailable()
     }
 
@@ -94,6 +107,7 @@ final class LauncherHost {
         }
 
         let model = LauncherModel()
+        model.relaunchBlocked = engineHasRun
         launcherModel = model
         let root = LauncherView(model: model, onPlay: { [weak self] in
             self?.finish(launchGame: true)
@@ -188,10 +202,19 @@ final class LauncherHost {
     }
 
     private func finish(launchGame: Bool) {
+        if !Thread.isMainThread {
+            DispatchQueue.main.async { [weak self] in
+                self?.finish(launchGame: launchGame)
+            }
+            return
+        }
         guard !finished else {
             return
         }
         finished = true
+        if launchGame {
+            engineHasRun = true
+        }
 
         // The track belongs to the launcher: nothing else stops it.
         LauncherMusic.shared.stop()
@@ -214,6 +237,53 @@ final class LauncherHost {
                 fallout_ios_request_load_slot(Int32(slot))
             }
             fallout_launcher_finish(Int32(launchGame ? 1 : 0))
+        }
+    }
+}
+
+/// Haptics with reused generators, coalesced so rapid events cannot
+/// backlog main-queue blocks or arrive bunched, and always fired on the
+/// main thread (L18/M16).
+enum LauncherHaptics {
+    private static let selectionGenerator = UISelectionFeedbackGenerator()
+    private static let impactGenerator = UIImpactFeedbackGenerator(style: .light)
+    private static let notificationGenerator = UINotificationFeedbackGenerator()
+    private static var lastFired: [String: Date] = [:]
+    private static let lock = NSLock()
+
+    private static func fire(_ kind: String, minimumInterval: TimeInterval, _ work: @escaping () -> Void) {
+        lock.lock()
+        let now = Date()
+        let allowed = lastFired[kind].map { now.timeIntervalSince($0) >= minimumInterval } ?? true
+        if allowed {
+            lastFired[kind] = now
+        }
+        lock.unlock()
+        guard allowed else {
+            return
+        }
+        if Thread.isMainThread {
+            work()
+        } else {
+            DispatchQueue.main.async(execute: work)
+        }
+    }
+
+    static func selection() {
+        fire("selection", minimumInterval: 0.06) {
+            selectionGenerator.selectionChanged()
+        }
+    }
+
+    static func impact() {
+        fire("impact", minimumInterval: 0.06) {
+            impactGenerator.impactOccurred()
+        }
+    }
+
+    static func notification(_ type: UINotificationFeedbackGenerator.FeedbackType) {
+        fire("notification", minimumInterval: 0.25) {
+            notificationGenerator.notificationOccurred(type)
         }
     }
 }
@@ -503,7 +573,7 @@ enum LayoutProfile: String {
 
 enum ControlLayout {
     private static let layoutVersionKey = "launcher.controlLayoutVersion"
-    private static let layoutVersion = 24
+    private static let layoutVersion = 25
     private static let sideSuffix = ".side"
     private static let xSuffix = ".x"
     private static let ySuffix = ".y"
@@ -532,16 +602,32 @@ enum ControlLayout {
         let game = activeGame()
         let native = LauncherModel.nativeResolution()
         let half = LauncherModel.displayResolution(divisor: 3, native: native)
-        let width = defaults.object(forKey: LauncherModel.optionKey("width", for: game)) as? Int ?? 0
-        let height = defaults.object(forKey: LauncherModel.optionKey("height", for: game)) as? Int ?? 0
-        return (width == half.0 && height == half.1) ? .half : .full
+        let full = LauncherModel.displayResolution(divisor: 2, native: native)
+        let width = defaults.object(forKey: LauncherModel.optionKey("width", for: game)) as? Int ?? half.0
+        let height = defaults.object(forKey: LauncherModel.optionKey("height", for: game)) as? Int ?? half.1
+        // Tolerant matching, as the model's preset selection already is: a
+        // size a few pixels off (saved on another screen, or rounded) still
+        // means the preset it is nearest, instead of falling through to
+        // FULL (L5).
+        let halfDistance = abs(width - half.0) + abs(height - half.1)
+        let fullDistance = abs(width - full.0) + abs(height - full.1)
+        return halfDistance <= fullDistance ? .half : .full
+    }
+
+    /// Finite-safe clamp for values read from defaults or an import file:
+    /// min/max alone propagate NaN into centres, scales and frame sizes.
+    static func sanitised(_ value: Double, _ lower: Double, _ upper: Double, fallback: Double) -> Double {
+        guard value.isFinite else {
+            return fallback
+        }
+        return min(max(value, lower), upper)
     }
 
     /// The player's opacity setting for the in-game controls.
     static func controlsOpacity() -> CGFloat {
         let value = UserDefaults.standard.object(
             forKey: LauncherModel.optionKey("controlsOpacity", for: activeGame())) as? Double ?? 1
-        return CGFloat(min(max(value, 0.10), 1))
+        return CGFloat(sanitised(value, 0.10, 1, fallback: 1))
     }
 
     /// Whether the in-game controls are drawn; on unless switched off for this
@@ -563,45 +649,43 @@ enum ControlLayout {
     /// HALF from its own defaults.
     static func migrateIfNeeded() {
         let defaults = UserDefaults.standard
-        guard defaults.integer(forKey: layoutVersionKey) < layoutVersion else {
+        let previous = defaults.integer(forKey: layoutVersionKey)
+        guard previous < layoutVersion else {
             return
         }
 
+        // Legacy (pre-profile) and previous (pre-game-qualified) keys are
+        // copied only for the versions they were written by, only where the
+        // current key is absent — never over a newer layout — and are
+        // removed in every migration so stale values cannot resurface on a
+        // later version bump (L4). Version 25 exists to run this cleanup
+        // on installs that already passed the older steps.
+        let copyLegacy = previous < 11
         for control in TouchControl.allCases {
-            for (legacy, target) in [
-                (legacyKey(control, xSuffix), key(control, xSuffix, profile: .full, game: .fallout1)),
-                (legacyKey(control, ySuffix), key(control, ySuffix, profile: .full, game: .fallout1)),
-                (legacyKey(control, scaleSuffix), key(control, scaleSuffix, profile: .full, game: .fallout1)),
-            ] {
-                if let value = defaults.object(forKey: legacy) {
+            for suffix in [xSuffix, ySuffix, scaleSuffix] {
+                let legacy = legacyKey(control, suffix)
+                let target = key(control, suffix, profile: .full, game: .fallout1)
+                if copyLegacy, defaults.object(forKey: target) == nil,
+                   let value = defaults.object(forKey: legacy) {
                     defaults.set(value, forKey: target)
                 }
                 defaults.removeObject(forKey: legacy)
-            }
 
-            // Version 10 stored one layout for Fallout 1; move it to the
-            // game-qualified key so Fallout 2 can own its own.
-            for (suffix, target) in [
-                (xSuffix, key(control, xSuffix, profile: .full, game: .fallout1)),
-                (ySuffix, key(control, ySuffix, profile: .full, game: .fallout1)),
-                (scaleSuffix, key(control, scaleSuffix, profile: .full, game: .fallout1)),
-            ] {
-                if let value = defaults.object(forKey: previousKey(control, suffix, profile: .full)) {
-                    defaults.set(value, forKey: target)
+                for profile in [LayoutProfile.full, .half] {
+                    let previousKey = previousKey(control, suffix, profile: profile)
+                    let qualified = key(control, suffix, profile: profile, game: .fallout1)
+                    if copyLegacy, defaults.object(forKey: qualified) == nil,
+                       let value = defaults.object(forKey: previousKey) {
+                        defaults.set(value, forKey: qualified)
+                    }
+                    defaults.removeObject(forKey: previousKey)
                 }
             }
-            for (suffix, target) in [
-                (xSuffix, key(control, xSuffix, profile: .half, game: .fallout1)),
-                (ySuffix, key(control, ySuffix, profile: .half, game: .fallout1)),
-                (scaleSuffix, key(control, scaleSuffix, profile: .half, game: .fallout1)),
-            ] {
-                if let value = defaults.object(forKey: previousKey(control, suffix, profile: .half)) {
-                    defaults.set(value, forKey: target)
-                }
+            defaults.removeObject(forKey: legacyKey(control, sideSuffix))
+            for profile in [LayoutProfile.full, .half] {
+                defaults.removeObject(forKey: previousKey(control, sideSuffix, profile: profile))
             }
         }
-
-        let previous = defaults.integer(forKey: layoutVersionKey)
 
         // Version 17 put every control back on the original layout, so stored
         // positions are cleared; the player's sizes keep their meaning.
@@ -688,16 +772,23 @@ enum ControlLayout {
     static func center(for control: TouchControl, profile: LayoutProfile, game: FalloutGame) -> CGPoint {
         let defaults = UserDefaults.standard
         guard let x = defaults.object(forKey: key(control, xSuffix, profile: profile, game: game)) as? Double,
-              let y = defaults.object(forKey: key(control, ySuffix, profile: profile, game: game)) as? Double else {
+              let y = defaults.object(forKey: key(control, ySuffix, profile: profile, game: game)) as? Double,
+              x.isFinite, y.isFinite else {
             return control.defaultCenter(for: profile)
         }
-        return CGPoint(x: min(max(x, 0), 1), y: min(max(y, 0), 1))
+        return CGPoint(x: sanitised(x, 0, 1, fallback: 0.5),
+                       y: sanitised(y, 0, 1, fallback: 0.5))
     }
 
     static func setCenter(_ point: CGPoint, for control: TouchControl, profile: LayoutProfile, game: FalloutGame) {
+        // A non-finite centre is refused rather than persisted, where it
+        // would make the control vanish (L3/L5).
+        guard point.x.isFinite, point.y.isFinite else {
+            return
+        }
         let defaults = UserDefaults.standard
-        defaults.set(Double(min(max(point.x, 0), 1)), forKey: key(control, xSuffix, profile: profile, game: game))
-        defaults.set(Double(min(max(point.y, 0), 1)), forKey: key(control, ySuffix, profile: profile, game: game))
+        defaults.set(sanitised(Double(point.x), 0, 1, fallback: 0.5), forKey: key(control, xSuffix, profile: profile, game: game))
+        defaults.set(sanitised(Double(point.y), 0, 1, fallback: 0.5), forKey: key(control, ySuffix, profile: profile, game: game))
     }
 
     static func defaultScale(for control: TouchControl, profile: LayoutProfile) -> CGFloat {
@@ -724,25 +815,34 @@ enum ControlLayout {
     }
 
     static func scale(for control: TouchControl, profile: LayoutProfile, game: FalloutGame) -> CGFloat {
-        if let value = UserDefaults.standard.object(forKey: key(control, scaleSuffix, profile: profile, game: game)) as? Double {
-            return CGFloat(min(max(value, 0.55), 2.0))
+        if let value = UserDefaults.standard.object(forKey: key(control, scaleSuffix, profile: profile, game: game)) as? Double,
+           value.isFinite {
+            return CGFloat(sanitised(value, 0.55, 2.0, fallback: 1))
         }
         return defaultScale(for: control, profile: profile)
     }
 
     static func setScale(_ scale: CGFloat, for control: TouchControl, profile: LayoutProfile, game: FalloutGame) {
-        UserDefaults.standard.set(Double(min(max(scale, 0.55), 2.0)), forKey: key(control, scaleSuffix, profile: profile, game: game))
+        guard scale.isFinite else {
+            return
+        }
+        UserDefaults.standard.set(sanitised(Double(scale), 0.55, 2.0, fallback: 1), forKey: key(control, scaleSuffix, profile: profile, game: game))
     }
 
     static func displaySize(for control: TouchControl, in bounds: CGSize, profile: LayoutProfile, game: FalloutGame) -> CGSize {
         let defaults = UserDefaults.standard
         let name = control == .joystick ? "joystickScale" : "buttonScale"
-        let global = CGFloat(defaults.object(forKey: LauncherModel.optionKey(name, for: game)) as? Double ?? 1.0)
+        let storedGlobal = defaults.object(forKey: LauncherModel.optionKey(name, for: game)) as? Double ?? 1.0
+        let global = CGFloat(sanitised(storedGlobal, 0.55, 2.0, fallback: 1))
         let base = control.defaultSize(in: bounds, profile: profile)
-        let factor = max(0.55, global) * scale(for: control, profile: profile, game: game)
+        let factor = global * scale(for: control, profile: profile, game: game)
+        let safeBounds = CGSize(width: bounds.width.isFinite ? max(bounds.width, 0) : 0,
+                                height: bounds.height.isFinite ? max(bounds.height, 0) : 0)
+        let width = base.width.isFinite ? base.width * factor : 22
+        let height = base.height.isFinite ? base.height * factor : 22
         return CGSize(
-            width: max(22, min(bounds.width * 0.45, base.width * factor)),
-            height: max(22, min(bounds.height * 0.45, base.height * factor))
+            width: max(22, min(max(safeBounds.width * 0.45, 22), width.isFinite ? width : 22)),
+            height: max(22, min(max(safeBounds.height * 0.45, 22), height.isFinite ? height : 22))
         )
     }
 
@@ -788,11 +888,37 @@ enum ControlLayout {
 
     static func reset(profile: LayoutProfile, game: FalloutGame) {
         let defaults = UserDefaults.standard
-        for control in TouchControl.controls(for: game) {
+        // Every control, not only this game's: a layout imported from the
+        // other game may have stored values for controls this game lacks.
+        for control in TouchControl.allCases {
             defaults.removeObject(forKey: key(control, xSuffix, profile: profile, game: game))
             defaults.removeObject(forKey: key(control, ySuffix, profile: profile, game: game))
             defaults.removeObject(forKey: key(control, scaleSuffix, profile: profile, game: game))
             defaults.removeObject(forKey: key(control, sideSuffix, profile: profile, game: game))
+        }
+    }
+
+    /// Both profiles of one game: the CONTROLS page reset.
+    static func resetAllProfiles(game: FalloutGame) {
+        for profile in [LayoutProfile.full, .half] {
+            reset(profile: profile, game: game)
+        }
+    }
+
+    /// Every stored layout: both games, both profiles, plus any legacy or
+    /// previous keys still lying around. RESET ALL (L1).
+    static func resetEverything() {
+        let defaults = UserDefaults.standard
+        for game in FalloutGame.allCases {
+            resetAllProfiles(game: game)
+        }
+        for control in TouchControl.allCases {
+            for suffix in [xSuffix, ySuffix, scaleSuffix, sideSuffix] {
+                defaults.removeObject(forKey: legacyKey(control, suffix))
+                for profile in [LayoutProfile.full, .half] {
+                    defaults.removeObject(forKey: previousKey(control, suffix, profile: profile))
+                }
+            }
         }
     }
 
@@ -1035,10 +1161,32 @@ final class GameControlsOverlay: UIView {
     /// come back at once instead of after the animation.
     private var aimChosen = false
 
+    /// Coalesces off-main refresh requests so an engine thread calling in
+    /// a few times a second cannot backlog the main queue (M16).
+    private static var refreshPending = false
+    private static let refreshLock = NSLock()
+
     /// Refreshes what the overlay offers. Called from the engine's own loop
     /// between frames, and also where the overlay is first built: that is the
     /// one moment the engine is neither creating its window nor loading a map.
     static func refreshInstalled() {
+        if !Thread.isMainThread {
+            refreshLock.lock()
+            let alreadyPending = refreshPending
+            refreshPending = true
+            refreshLock.unlock()
+            guard !alreadyPending else {
+                return
+            }
+            DispatchQueue.main.async {
+                refreshLock.lock()
+                refreshPending = false
+                refreshLock.unlock()
+                refreshInstalled()
+            }
+            return
+        }
+
         guard let window = sdlWindow() else {
             return
         }
@@ -1048,8 +1196,11 @@ final class GameControlsOverlay: UIView {
         } else if let overlay = installedOverlay {
             if overlay.superview !== window {
                 attach(to: window)
-            } else if window.subviews.last !== overlay {
-                window.bringSubviewToFront(overlay)
+            } else {
+                removeStaleTaggedViews(in: window, keeping: overlay)
+                if window.subviews.last !== overlay {
+                    window.bringSubviewToFront(overlay)
+                }
             }
         }
 
@@ -1057,16 +1208,28 @@ final class GameControlsOverlay: UIView {
     }
 
     static func autoSaveFailed() {
+        if !Thread.isMainThread {
+            DispatchQueue.main.async {
+                autoSaveFailed()
+            }
+            return
+        }
         installedOverlay?.showAutoSaveNotice()
     }
 
     static func install() {
+        if !Thread.isMainThread {
+            DispatchQueue.main.async {
+                install()
+            }
+            return
+        }
         ControlLayout.migrateIfNeeded()
 
         // Fallout 1 calls this from svga_init, once its SDL window exists, so
         // the overlay can be built at once. Fallout 2 calls it before its
         // window exists, and the engine's first refresh builds it there.
-        if installedOverlay == nil, let window = sdlWindow() {
+        if let window = sdlWindow() {
             attach(to: window)
         }
     }
@@ -1074,32 +1237,80 @@ final class GameControlsOverlay: UIView {
     /// The game has ended: the overlay goes with it, so nothing is left reading
     /// an engine that has shut itself down.
     static func stop() {
+        if !Thread.isMainThread {
+            DispatchQueue.main.async {
+                stop()
+            }
+            return
+        }
         installedOverlay?.removeFromSuperview()
         installedOverlay = nil
+        // No tagged view is left behind in any scene window, even one this
+        // class did not install (L20).
+        for window in sceneWindows() {
+            removeStaleTaggedViews(in: window, keeping: nil)
+        }
     }
 
-    /// SDL's window is the only visible one at the normal level once the engine
-    /// starts: the launcher is above it and hidden, and SDL's launch screen is
-    /// one level up.
+    /// Every window of every connected scene, foreground-active scene first.
+    private static func sceneWindows() -> [UIWindow] {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let ordered = scenes.sorted { lhs, rhs in
+            let rank: (UIWindowScene) -> Int = { scene in
+                switch scene.activationState {
+                case .foregroundActive: return 0
+                case .foregroundInactive: return 1
+                default: return 2
+                }
+            }
+            return rank(lhs) < rank(rhs)
+        }
+        return ordered.flatMap { $0.windows }
+    }
+
+    /// SDL's window: a visible normal-level window in the foreground scene
+    /// (the launcher is above it and hidden, SDL's launch screen is one
+    /// level up). Resolved through scenes rather than the deprecated global
+    /// window list, preferring the key window, then the largest (L20).
     private static func sdlWindow() -> UIWindow? {
-        return UIApplication.shared.windows.first {
-            !$0.isHidden && $0.windowLevel == .normal
+        let candidates = sceneWindows().filter {
+            !$0.isHidden && $0.windowLevel == .normal && $0.alpha > 0
+        }
+        if let key = candidates.first(where: { $0.isKeyWindow }) {
+            return key
+        }
+        return candidates.max {
+            $0.bounds.width * $0.bounds.height < $1.bounds.width * $1.bounds.height
+        }
+    }
+
+    /// Removes tagged views that are not the tracked overlay, so a stale
+    /// view with the overlay's tag can never strand or shadow it.
+    private static func removeStaleTaggedViews(in window: UIWindow, keeping overlay: GameControlsOverlay?) {
+        for subview in window.subviews where subview.tag == overlayTag && subview !== overlay {
+            subview.removeFromSuperview()
         }
     }
 
     private static func attach(to window: UIWindow) {
-        guard window.viewWithTag(overlayTag) == nil else {
-            return
+        // Adopt a tagged overlay left by an earlier attach if none is
+        // tracked; remove any other tagged view. Identity is always the
+        // tracked instance afterwards (L20).
+        if installedOverlay == nil,
+           let existing = window.subviews.first(where: { $0.tag == overlayTag }) as? GameControlsOverlay {
+            installedOverlay = existing
         }
-
         let overlay = installedOverlay ?? GameControlsOverlay(frame: window.bounds)
         installedOverlay = overlay
+        removeStaleTaggedViews(in: window, keeping: overlay)
         overlay.tag = overlayTag
         overlay.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         if overlay.frame != window.bounds {
             overlay.frame = window.bounds
         }
-        window.addSubview(overlay)
+        if overlay.superview !== window {
+            window.addSubview(overlay)
+        }
         window.bringSubviewToFront(overlay)
         overlay.setNeedsLayout()
     }
@@ -2146,7 +2357,7 @@ final class GameControlsOverlay: UIView {
             showSaveNotice(L.t("Save failed") + "\n" + L.t("Clear one in SAVES."))
         }
         if saveHaptics {
-            UINotificationFeedbackGenerator().notificationOccurred(saved ? .success : .error)
+            LauncherHaptics.notification(saved ? .success : .error)
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) { [weak self] in
             self?.quickSaveButton.set(symbol: "bolt.fill", title: TouchControl.quickSave.label,
@@ -2178,19 +2389,19 @@ final class GameControlsOverlay: UIView {
 
     private func selectionFeedback() {
         if buttonHaptics {
-            UISelectionFeedbackGenerator().selectionChanged()
+            LauncherHaptics.selection()
         }
     }
 
     private func impactFeedback() {
         if buttonHaptics {
-            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            LauncherHaptics.impact()
         }
     }
 
     private func successFeedback() {
         if buttonHaptics {
-            UINotificationFeedbackGenerator().notificationOccurred(.success)
+            LauncherHaptics.notification(.success)
         }
     }
 
@@ -3384,7 +3595,23 @@ final class LauncherMusic {
         }
         set {
             UserDefaults.standard.set(newValue, forKey: mutedKey)
-            LauncherMusic.shared.player?.volume = newValue ? 0 : LauncherMusic.volume
+            // The player is main-thread state (M16).
+            LauncherMusic.onMain {
+                LauncherMusic.shared.player?.volume = newValue ? 0 : LauncherMusic.volume
+                if newValue {
+                    LauncherMusic.shared.player?.pause()
+                }
+            }
+        }
+    }
+
+    /// Runs player work on the main thread, in order, without blocking an
+    /// engine thread that called in.
+    private static func onMain(_ work: @escaping () -> Void) {
+        if Thread.isMainThread {
+            work()
+        } else {
+            DispatchQueue.main.async(execute: work)
         }
     }
 
@@ -3412,13 +3639,24 @@ final class LauncherMusic {
 
             let next = try AVAudioPlayer(contentsOf: url)
             next.numberOfLoops = -1
-            next.volume = LauncherMusic.isMuted ? 0 : LauncherMusic.volume
+            next.volume = LauncherMusic.volume
             // Preparing the buffers now keeps the first second from being late;
             // an MP3 starts at once, unlike the game's ACMs.
             next.prepareToPlay()
-            next.play()
 
-            player?.stop()
+            // The old track stops only once the new one is ready, and is
+            // kept if the new one refuses to play: no overlap, and no
+            // silence after a failed switch (L10).
+            let previous = player
+            let previousTrack = trackName
+            previous?.pause()
+            guard next.play() else {
+                if let previous = previous, previousTrack != nil {
+                    previous.play()
+                }
+                return
+            }
+            previous?.stop()
             player = next
             trackName = track
         } catch {
@@ -3427,26 +3665,45 @@ final class LauncherMusic {
     }
 
     func playIfAvailable() {
-        guard let track = LauncherMusic.themeName(for: ControlLayout.activeGame()) else {
-            return
-        }
-
-        if let player = player, trackName == track {
-            if !player.isPlaying {
-                player.play()
+        LauncherMusic.onMain { [weak self] in
+            guard let self = self else {
+                return
             }
-            return
-        }
+            // Muted means silent and not playing, not playing at volume 0.
+            guard !LauncherMusic.isMuted else {
+                self.player?.pause()
+                return
+            }
+            guard let track = LauncherMusic.themeName(for: ControlLayout.activeGame()) else {
+                return
+            }
 
-        play(track: track)
+            if let player = self.player, self.trackName == track {
+                player.volume = LauncherMusic.volume
+                if !player.isPlaying {
+                    player.play()
+                }
+                return
+            }
+
+            self.play(track: track)
+        }
     }
 
     func stop() {
-        player?.stop()
-        player = nil
-        trackName = nil
+        LauncherMusic.onMain { [weak self] in
+            guard let self = self else {
+                return
+            }
+            let hadPlayer = self.player != nil
+            self.player?.stop()
+            self.player = nil
+            self.trackName = nil
 
-        try? AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])
+            if hadPlayer {
+                try? AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])
+            }
+        }
     }
 }
 
@@ -3821,7 +4078,7 @@ private final class TutorialCard: UIView {
 
         let row = rows[sender.tag]
         apply(ticked: !row.ticked, to: row)
-        UISelectionFeedbackGenerator().selectionChanged()
+        LauncherHaptics.selection()
 
         // The third tick ends it, so there is no button to press afterwards.
         if !rows.isEmpty, rows.allSatisfy({ $0.ticked }) {

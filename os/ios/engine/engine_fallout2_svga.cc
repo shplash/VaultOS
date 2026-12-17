@@ -27,6 +27,28 @@ namespace fallout {
 static bool createRenderer(int width, int height);
 static void destroyRenderer();
 
+// f2_res.ini is user-supplied: every value from it is clamped before it can
+// reach a division, an SDL window or a surface. The bounds keep any real
+// display mode working while rejecting negative/huge geometry.
+static int clampDimension(int value, int minimum, int maximum)
+{
+    if (value < minimum) {
+        return minimum;
+    }
+    if (value > maximum) {
+        return maximum;
+    }
+    return value;
+}
+
+// Geometry the existing SDL window/renderer were built for, so a relaunch
+// asking for a different size/scale/fullscreen rebuilds instead of silently
+// keeping the previous run's.
+static int gWindowLogicalWidth = 0;
+static int gWindowLogicalHeight = 0;
+static int gWindowScale = 0;
+static bool gWindowFullscreen = false;
+
 // screen rect
 Rect _scr_size;
 
@@ -132,7 +154,9 @@ int _GNW95_init_mode_ex(int width, int height, int bpp)
 
             int scaleValue;
             if (configGetInt(&resolutionConfig, "MAIN", "SCALE_2X", &scaleValue)) {
-                scale = scaleValue + 1; // 0 = 1x, 1 = 2x
+                // Clamp before the +1: SCALE_2X=-1 used to make scale 0 and
+                // divide by it below; a huge value overflowed.
+                scale = clampDimension(scaleValue, 0, 3) + 1; // 0 = 1x, 1 = 2x
                 // Only allow scaling if resulting game resolution is >= 640x480
                 if ((width / scale) < 640 || (height / scale) < 480) {
                     scale = 1;
@@ -143,12 +167,21 @@ int _GNW95_init_mode_ex(int width, int height, int bpp)
             }
 
             configGetBool(&resolutionConfig, "IFACE", "IFACE_BAR_MODE", &gInterfaceBarMode);
-            configGetInt(&resolutionConfig, "IFACE", "IFACE_BAR_WIDTH", &gInterfaceBarWidth);
-            configGetInt(&resolutionConfig, "IFACE", "IFACE_BAR_SIDE_ART", &gInterfaceSidePanelsImageId);
+            if (configGetInt(&resolutionConfig, "IFACE", "IFACE_BAR_WIDTH", &gInterfaceBarWidth)) {
+                gInterfaceBarWidth = clampDimension(gInterfaceBarWidth, 0, 4096);
+            }
+            if (configGetInt(&resolutionConfig, "IFACE", "IFACE_BAR_SIDE_ART", &gInterfaceSidePanelsImageId)
+                && gInterfaceSidePanelsImageId < 0) {
+                gInterfaceSidePanelsImageId = 0;
+            }
             configGetBool(&resolutionConfig, "IFACE", "IFACE_BAR_SIDES_ORI", &gInterfaceSidePanelsExtendFromScreenEdge);
         }
         configFree(&resolutionConfig);
     }
+
+    width = clampDimension(width, 320, 4096);
+    height = clampDimension(height, 200, 4096);
+    scale = clampDimension(scale, 1, 4);
 
     if (_GNW95_init_window(width, height, fullscreen, scale) == -1) {
         return -1;
@@ -180,29 +213,69 @@ int _init_vesa_mode(int width, int height)
 // 0x4CAEDC
 int _GNW95_init_window(int width, int height, bool fullscreen, int scale)
 {
-    if (gSdlWindow == nullptr) {
-        SDL_SetHint(SDL_HINT_RENDER_DRIVER, "opengl");
+    width = clampDimension(width, 320, 4096);
+    height = clampDimension(height, 200, 4096);
+    scale = clampDimension(scale, 1, 4);
 
-        Uint32 windowFlags = SDL_WINDOW_OPENGL | SDL_WINDOW_ALLOW_HIGHDPI;
-
-        if (fullscreen) {
-            windowFlags |= SDL_WINDOW_FULLSCREEN;
+    if (gSdlWindow != nullptr) {
+        const bool geometryMatches = gWindowLogicalWidth == width
+            && gWindowLogicalHeight == height
+            && gWindowScale == scale
+            && gWindowFullscreen == fullscreen;
+        if (geometryMatches && gSdlRenderer != nullptr && gSdlTexture != nullptr
+            && gSdlTextureSurface != nullptr) {
+            return 0;
         }
 
-        gSdlWindow = SDL_CreateWindow(gProgramWindowTitle, SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED, width * scale, height * scale, windowFlags);
-        if (gSdlWindow == nullptr) {
-            return -1;
-        }
-
+        // Same-process relaunch with different geometry (or a renderer that
+        // failed last time): resize/recreate instead of keeping stale
+        // resolution state. The window itself is kept, as SDL and the
+        // launcher overlay are shared across engines.
+        destroyRenderer();
+        SDL_SetWindowSize(gSdlWindow, width * scale, height * scale);
+        SDL_SetWindowFullscreen(gSdlWindow, fullscreen ? SDL_WINDOW_FULLSCREEN : 0);
         if (!createRenderer(width, height)) {
             destroyRenderer();
-
             SDL_DestroyWindow(gSdlWindow);
             gSdlWindow = nullptr;
-
+            gWindowLogicalWidth = 0;
+            gWindowLogicalHeight = 0;
+            gWindowScale = 0;
             return -1;
         }
+        gWindowLogicalWidth = width;
+        gWindowLogicalHeight = height;
+        gWindowScale = scale;
+        gWindowFullscreen = fullscreen;
+        return 0;
     }
+
+    SDL_SetHint(SDL_HINT_RENDER_DRIVER, "opengl");
+
+    Uint32 windowFlags = SDL_WINDOW_OPENGL | SDL_WINDOW_ALLOW_HIGHDPI;
+
+    if (fullscreen) {
+        windowFlags |= SDL_WINDOW_FULLSCREEN;
+    }
+
+    gSdlWindow = SDL_CreateWindow(gProgramWindowTitle, SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED, width * scale, height * scale, windowFlags);
+    if (gSdlWindow == nullptr) {
+        return -1;
+    }
+
+    if (!createRenderer(width, height)) {
+        destroyRenderer();
+
+        SDL_DestroyWindow(gSdlWindow);
+        gSdlWindow = nullptr;
+
+        return -1;
+    }
+
+    gWindowLogicalWidth = width;
+    gWindowLogicalHeight = height;
+    gWindowScale = scale;
+    gWindowFullscreen = fullscreen;
 
     return 0;
 }
@@ -210,6 +283,10 @@ int _GNW95_init_window(int width, int height, bool fullscreen, int scale)
 // 0x4CAF9C
 int directDrawInit(int width, int height, int bpp)
 {
+    if (width <= 0 || height <= 0 || width > 4096 || height > 4096 || bpp != 8) {
+        return -1;
+    }
+
     if (gSdlSurface != nullptr) {
         unsigned char* palette = directDrawGetPalette();
         directDrawFree();
@@ -224,6 +301,14 @@ int directDrawInit(int width, int height, int bpp)
     }
 
     gSdlSurface = SDL_CreateRGBSurface(0, width, height, bpp, 0, 0, 0, 0);
+    if (gSdlSurface == nullptr || gSdlSurface->format == nullptr
+        || gSdlSurface->format->palette == nullptr) {
+        if (gSdlSurface != nullptr) {
+            SDL_FreeSurface(gSdlSurface);
+            gSdlSurface = nullptr;
+        }
+        return -1;
+    }
 
     SDL_Color colors[256];
     for (int index = 0; index < 256; index++) {
@@ -250,27 +335,41 @@ void directDrawFree()
 // 0x4CB310
 void directDrawSetPaletteInRange(unsigned char* palette, int start, int count)
 {
-    if (gSdlSurface != nullptr && gSdlSurface->format->palette != nullptr) {
+    if (palette == nullptr) {
+        return;
+    }
+
+    // Callers derive count from start/end values that can be out of range;
+    // clamp to the 256-entry palette before touching the stack array.
+    start = clampDimension(start, 0, 255);
+    count = clampDimension(count, 0, 256 - start);
+    if (count == 0) {
+        return;
+    }
+
+    if (gSdlSurface != nullptr && gSdlSurface->format != nullptr
+        && gSdlSurface->format->palette != nullptr) {
         SDL_Color colors[256];
 
-        if (count != 0) {
-            for (int index = 0; index < count; index++) {
-                colors[index].r = palette[index * 3] << 2;
-                colors[index].g = palette[index * 3 + 1] << 2;
-                colors[index].b = palette[index * 3 + 2] << 2;
-                colors[index].a = 255;
-            }
+        for (int index = 0; index < count; index++) {
+            colors[index].r = palette[index * 3] << 2;
+            colors[index].g = palette[index * 3 + 1] << 2;
+            colors[index].b = palette[index * 3 + 2] << 2;
+            colors[index].a = 255;
         }
 
         SDL_SetPaletteColors(gSdlSurface->format->palette, colors, start, count);
-        SDL_BlitSurface(gSdlSurface, nullptr, gSdlTextureSurface, nullptr);
+        if (gSdlTextureSurface != nullptr) {
+            SDL_BlitSurface(gSdlSurface, nullptr, gSdlTextureSurface, nullptr);
+        }
     }
 }
 
 // 0x4CB568
 void directDrawSetPalette(unsigned char* palette)
 {
-    if (gSdlSurface != nullptr && gSdlSurface->format->palette != nullptr) {
+    if (palette != nullptr && gSdlSurface != nullptr && gSdlSurface->format != nullptr
+        && gSdlSurface->format->palette != nullptr) {
         SDL_Color colors[256];
 
         for (int index = 0; index < 256; index++) {
@@ -281,7 +380,9 @@ void directDrawSetPalette(unsigned char* palette)
         }
 
         SDL_SetPaletteColors(gSdlSurface->format->palette, colors, 0, 256);
-        SDL_BlitSurface(gSdlSurface, nullptr, gSdlTextureSurface, nullptr);
+        if (gSdlTextureSurface != nullptr) {
+            SDL_BlitSurface(gSdlSurface, nullptr, gSdlTextureSurface, nullptr);
+        }
     }
 }
 
@@ -291,7 +392,9 @@ unsigned char* directDrawGetPalette()
     // 0x6ACA24
     static unsigned char palette[768];
 
-    if (gSdlSurface != nullptr && gSdlSurface->format->palette != nullptr) {
+    if (gSdlSurface != nullptr && gSdlSurface->format != nullptr
+        && gSdlSurface->format->palette != nullptr
+        && gSdlSurface->format->palette->colors != nullptr) {
         SDL_Color* colors = gSdlSurface->format->palette->colors;
 
         for (int index = 0; index < 256; index++) {
@@ -308,7 +411,48 @@ unsigned char* directDrawGetPalette()
 // 0x4CB850
 void _GNW95_ShowRect(unsigned char* src, int srcPitch, int a3, int srcX, int srcY, int srcWidth, int srcHeight, int destX, int destY)
 {
-    blitBufferToBuffer(src + srcPitch * srcY + srcX, srcWidth, srcHeight, srcPitch, (unsigned char*)gSdlSurface->pixels + gSdlSurface->pitch * destY + destX, gSdlSurface->pitch);
+    (void)a3;
+    if (src == nullptr || gSdlSurface == nullptr || gSdlSurface->pixels == nullptr
+        || srcPitch <= 0 || srcWidth <= 0 || srcHeight <= 0) {
+        return;
+    }
+
+    // Clip the destination rect to the surface, moving the source origin
+    // with it, so a partially off-screen blit cannot write outside.
+    if (destX < 0) {
+        srcX -= destX;
+        srcWidth += destX;
+        destX = 0;
+    }
+    if (destY < 0) {
+        srcY -= destY;
+        srcHeight += destY;
+        destY = 0;
+    }
+    if (srcX < 0 || srcY < 0 || srcWidth <= 0 || srcHeight <= 0
+        || destX >= gSdlSurface->w || destY >= gSdlSurface->h) {
+        return;
+    }
+    if (srcWidth > gSdlSurface->w - destX) {
+        srcWidth = gSdlSurface->w - destX;
+    }
+    if (srcHeight > gSdlSurface->h - destY) {
+        srcHeight = gSdlSurface->h - destY;
+    }
+    if (srcWidth > srcPitch - srcX) {
+        srcWidth = srcPitch - srcX;
+    }
+    if (srcWidth <= 0 || srcHeight <= 0) {
+        return;
+    }
+
+    blitBufferToBuffer(src + (size_t)srcPitch * srcY + srcX, srcWidth, srcHeight, srcPitch,
+        (unsigned char*)gSdlSurface->pixels + (size_t)gSdlSurface->pitch * destY + destX,
+        gSdlSurface->pitch);
+
+    if (gSdlTextureSurface == nullptr) {
+        return;
+    }
 
     SDL_Rect srcRect;
     srcRect.x = destX;
@@ -319,6 +463,8 @@ void _GNW95_ShowRect(unsigned char* src, int srcPitch, int a3, int srcX, int src
     SDL_Rect destRect;
     destRect.x = destX;
     destRect.y = destY;
+    destRect.w = srcWidth;
+    destRect.h = srcHeight;
     SDL_BlitSurface(gSdlSurface, &srcRect, gSdlTextureSurface, &destRect);
 }
 
@@ -327,7 +473,7 @@ void _GNW95_ShowRect(unsigned char* src, int srcPitch, int a3, int srcX, int src
 // 0x4CBBC8
 void _GNW95_zero_vid_mem()
 {
-    if (!gProgramIsActive) {
+    if (!gProgramIsActive || gSdlSurface == nullptr || gSdlSurface->pixels == nullptr) {
         return;
     }
 
@@ -337,7 +483,9 @@ void _GNW95_zero_vid_mem()
         surface += gSdlSurface->pitch;
     }
 
-    SDL_BlitSurface(gSdlSurface, nullptr, gSdlTextureSurface, nullptr);
+    if (gSdlTextureSurface != nullptr) {
+        SDL_BlitSurface(gSdlSurface, nullptr, gSdlTextureSurface, nullptr);
+    }
 }
 
 int screenGetWidth()
@@ -359,11 +507,16 @@ int screenGetVisibleHeight()
     if (!gInterfaceBarMode) {
         windowBottomMargin = INTERFACE_BAR_HEIGHT;
     }
-    return screenGetHeight() - windowBottomMargin;
+    const int visibleHeight = screenGetHeight() - windowBottomMargin;
+    return visibleHeight > 0 ? visibleHeight : 0;
 }
 
 static bool createRenderer(int width, int height)
 {
+    if (gSdlWindow == nullptr || width <= 0 || height <= 0 || width > 4096 || height > 4096) {
+        return false;
+    }
+
     gSdlRenderer = SDL_CreateRenderer(gSdlWindow, -1, 0);
     if (gSdlRenderer == nullptr) {
         return false;
@@ -412,7 +565,11 @@ static void destroyRenderer()
 void handleWindowSizeChanged()
 {
     destroyRenderer();
-    createRenderer(screenGetWidth(), screenGetHeight());
+    if (!createRenderer(screenGetWidth(), screenGetHeight())) {
+        // renderPresent() is a no-op until a later init recreates the
+        // renderer; log so a black screen leaves a trail.
+        SDL_Log("VaultOS: renderer recreation failed: %s", SDL_GetError());
+    }
 }
 
 void renderPresent()
@@ -426,6 +583,11 @@ void renderPresent()
         return;
     }
 #endif
+
+    if (gSdlRenderer == nullptr || gSdlTexture == nullptr
+        || gSdlTextureSurface == nullptr || gSdlTextureSurface->pixels == nullptr) {
+        return;
+    }
 
     SDL_UpdateTexture(gSdlTexture, nullptr, gSdlTextureSurface->pixels, gSdlTextureSurface->pitch);
     SDL_RenderClear(gSdlRenderer);

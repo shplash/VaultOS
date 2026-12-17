@@ -1,5 +1,8 @@
 #include "mouse.h"
 
+#include <stddef.h>
+#include <string.h>
+
 #include "color.h"
 #include "dinput.h"
 #include "engine_glue.h"
@@ -18,6 +21,18 @@ bool iosItemScreen();
 bool iosMenuScreen();
 bool iosDirectTouchScreen();
 void touch_set_immediate_press(bool enabled);
+// Defined in engine_fallout2_touch.cc; declared here because touch.h is an
+// upstream header this layer does not own. A declaration there is an
+// integration need if other files should call these.
+void touch_reset_state();
+void touch_flush_gestures();
+// Window ids for the game view and interface bar, and the window-manager
+// probe menu_rect uses. Declared here rather than guessing which upstream
+// header carries them; identical redeclarations are harmless.
+extern int gIsoWindow;
+extern int gInterfaceBarWindow;
+int windowGetAtPoint(int x, int y);
+extern SDL_Window* gSdlWindow;
 
 // Set by the INSPECT button: an item screen then takes a touch as a click
 // instead of a drag, which is the press Fallout keeps as a look at the item.
@@ -62,6 +77,7 @@ static void iosDragReset()
     iosDragHoverPasses = 0;
     iosDragClick = false;
     iosDragClickEnds = false;
+    iosDoneFrames = 0;
 }
 
 static void iosDragBegin(bool click, bool clickEnds)
@@ -87,7 +103,7 @@ static void _mouse_clip();
 // - 15: black
 //
 // 0x51E250
-static unsigned char gMouseDefaultCursor[MOUSE_DEFAULT_CURSOR_SIZE] = {
+static const unsigned char gMouseDefaultCursorPristine[MOUSE_DEFAULT_CURSOR_SIZE] = {
     // clang-format off
     1,  1,  1,  1,  1,  1,  1, 0,
     1, 15, 15, 15, 15, 15,  1, 0,
@@ -99,6 +115,12 @@ static unsigned char gMouseDefaultCursor[MOUSE_DEFAULT_CURSOR_SIZE] = {
     0,  0,  0,  0,  1,  1,  1, 1,
     // clang-format on
 };
+
+// Working copy whose colour codes mousePrepareDefaultCursor replaces with
+// palette indices. Kept separate from the pristine codes above so a second
+// mouseInit in the same process (relaunch/game switch) starts from the codes
+// again instead of reinterpreting already-replaced palette indices.
+static unsigned char gMouseDefaultCursor[MOUSE_DEFAULT_CURSOR_SIZE];
 
 // 0x51E290
 static int _mouse_idling = 0;
@@ -123,6 +145,22 @@ static bool gCursorIsHidden;
 
 static int gIosClickButtons = 0;
 static int gIosClickRelease = 0;
+// When the queued overlay click was queued, so one that could not be
+// consumed promptly (movie, transition, hidden cursor) expires instead of
+// landing in whatever screen comes next.
+static unsigned int gIosClickQueuedMs = 0;
+#define IOS_CLICK_EXPIRY_MS 1000
+
+// Previous gesture position for trackpad deltas; file scope so a reset can
+// clear it instead of leaving a stale origin for the next session.
+static int iosPrevGestureX = 0;
+static int iosPrevGestureY = 0;
+
+// Owned copy of the current cursor shape. _mouse_shape used to borrow the
+// caller's buffer, so a caller freeing or reusing it left the cursor reading
+// stale memory.
+static unsigned char* gMouseShapeData = nullptr;
+static size_t gMouseShapeDataSize = 0;
 
 // 0x6AC794
 static int _raw_x;
@@ -187,11 +225,71 @@ static char _mouse_trans;
 static int gMouseWheelX = 0;
 static int gMouseWheelY = 0;
 
+static void iosListReset();
+
+// Force every held button up and drop drag/list/queued-click state. Used on
+// hide, focus loss, screen change and start/stop: a release that happens
+// while the cursor is hidden must not strand a drag, and a queued overlay
+// click must not land in the next context. The button-up bits are left in
+// gMouseEvent so the game observes the release.
+static void mouseForceRelease()
+{
+    if ((last_buttons & MOUSE_STATE_LEFT_BUTTON_DOWN) != 0) {
+        gMouseEvent |= MOUSE_EVENT_LEFT_BUTTON_UP;
+    }
+    if ((last_buttons & MOUSE_STATE_RIGHT_BUTTON_DOWN) != 0) {
+        gMouseEvent |= MOUSE_EVENT_RIGHT_BUTTON_UP;
+    }
+    gMouseEvent &= ~MOUSE_EVENT_WHEEL;
+    _raw_buttons = gMouseEvent;
+    last_buttons = 0;
+    gMouseWheelX = 0;
+    gMouseWheelY = 0;
+    gIosClickButtons = 0;
+    gIosClickRelease = 0;
+    gIosClickQueuedMs = 0;
+    iosDragReset();
+    iosListReset();
+    iosPrevGestureX = 0;
+    iosPrevGestureY = 0;
+}
+
+// Reset all transient mouse/touch input state. Called by the input layer on
+// focus loss, quit, queue reset and engine start/stop. Declared locally
+// there; a declaration in mouse.h is an integration need for other callers.
+void mouseIosResetInputState()
+{
+    mouseForceRelease();
+    touch_reset_state();
+}
+
 // 0x4C9F40
 int mouseInit()
 {
+    // A relaunch in the same process must not inherit the previous
+    // session's drag, buttons, queued clicks or cursor geometry.
+    mouseForceRelease();
+    touch_reset_state();
+    iosInspect = false;
+    iosWaitCursorWasUp = false;
+
     gMouseInitialized = false;
     _mouse_disabled = 0;
+    _mouse_idling = 0;
+    gMouseEvent = 0;
+    _raw_buttons = 0;
+    last_buttons = 0;
+    _mouse_hotx = 0;
+    _mouse_hoty = 0;
+    _mouse_curr_frame = 0;
+    _mouse_num_frames = 0;
+    _mouse_speed = 0;
+    _mouse_trans = 0;
+    if (_mouse_fptr != nullptr) {
+        tickersRemove(_mouse_anim);
+        _mouse_fptr = nullptr;
+    }
+    _mouse_shape = nullptr;
 
     gCursorIsHidden = true;
 
@@ -218,6 +316,11 @@ int mouseInit()
 // 0x4C9FD8
 void mouseFree()
 {
+    mouseForceRelease();
+    touch_reset_state();
+    iosInspect = false;
+    iosWaitCursorWasUp = false;
+
     mouseDeviceUnacquire();
 
     if (gMouseCursorData != nullptr) {
@@ -225,16 +328,42 @@ void mouseFree()
         gMouseCursorData = nullptr;
     }
 
+    if (gMouseShapeData != nullptr) {
+        internal_free(gMouseShapeData);
+        gMouseShapeData = nullptr;
+        gMouseShapeDataSize = 0;
+    }
+
     if (_mouse_fptr != nullptr) {
         tickersRemove(_mouse_anim);
         _mouse_fptr = nullptr;
     }
+
+    // Nothing may read as live after free: a stale shape/dimension pair was
+    // drawn by the next session before its first mouseSetFrame.
+    gMouseInitialized = false;
+    gCursorIsHidden = true;
+    _mouse_disabled = 0;
+    _mouse_idling = 0;
+    _mouse_shape = nullptr;
+    gMouseCursorWidth = 0;
+    gMouseCursorHeight = 0;
+    gMouseCursorPitch = 0;
+    _mouse_hotx = 0;
+    _mouse_hoty = 0;
+    _mouse_curr_frame = 0;
+    _mouse_num_frames = 0;
+    gMouseEvent = 0;
+    _raw_buttons = 0;
+    last_buttons = 0;
 }
 
 // 0x4CA01C
 static void mousePrepareDefaultCursor()
 {
-    for (int index = 0; index < 64; index++) {
+    memcpy(gMouseDefaultCursor, gMouseDefaultCursorPristine,
+        sizeof(gMouseDefaultCursor));
+    for (int index = 0; index < MOUSE_DEFAULT_CURSOR_SIZE; index++) {
         switch (gMouseDefaultCursor[index]) {
         case 0:
             gMouseDefaultCursor[index] = _colorTable[0];
@@ -252,20 +381,34 @@ static void mousePrepareDefaultCursor()
 // 0x4CA0AC
 int mouseSetFrame(unsigned char* a1, int width, int height, int pitch, int a5, int a6, char a7)
 {
-    Rect rect;
-    unsigned char* v9;
-    int v11, v12;
-    int v7, v8;
-
-    v7 = a5;
-    v8 = a6;
-    v9 = a1;
-
     if (a1 == nullptr) {
         // NOTE: Original code looks tail recursion optimization.
         return mouseSetFrame(gMouseDefaultCursor, MOUSE_DEFAULT_CURSOR_WIDTH, MOUSE_DEFAULT_CURSOR_HEIGHT, MOUSE_DEFAULT_CURSOR_WIDTH, 1, 1, _colorTable[0]);
     }
 
+    // Validate geometry before mutating any state: a negative or overflowing
+    // width * height used to size the cursor buffer, and a pitch narrower
+    // than the width made mouseShowCursor read across rows.
+    if (width <= 0 || height <= 0 || pitch < width
+        || width > 4096 || height > 4096 || pitch > 65536
+        || a5 < -width || a5 > width || a6 < -height || a6 > height) {
+        return -1;
+    }
+    const size_t cursorSize = (size_t)width * (size_t)height;
+    const size_t shapeSize = (size_t)pitch * (size_t)height;
+    if (cursorSize > (size_t)4 * 1024 * 1024
+        || shapeSize > (size_t)16 * 1024 * 1024) {
+        return -1;
+    }
+
+    // Copy the shape: the caller's buffer is borrowed no longer.
+    unsigned char* shapeCopy = (unsigned char*)internal_malloc(shapeSize);
+    if (shapeCopy == nullptr) {
+        return -1;
+    }
+    memcpy(shapeCopy, a1, shapeSize);
+
+    Rect rect;
     bool cursorWasHidden = gCursorIsHidden;
     if (!gCursorIsHidden && gMouseInitialized) {
         gCursorIsHidden = true;
@@ -273,10 +416,12 @@ int mouseSetFrame(unsigned char* a1, int width, int height, int pitch, int a5, i
         windowRefreshAll(&rect);
     }
 
-    if (width != gMouseCursorWidth || height != gMouseCursorHeight) {
-        unsigned char* buf = (unsigned char*)internal_malloc(width * height);
+    if (width != gMouseCursorWidth || height != gMouseCursorHeight
+        || gMouseCursorData == nullptr) {
+        unsigned char* buf = (unsigned char*)internal_malloc(cursorSize);
         if (buf == nullptr) {
-            if (!cursorWasHidden) {
+            internal_free(shapeCopy);
+            if (!cursorWasHidden && gMouseInitialized) {
                 mouseShowCursor();
             }
             return -1;
@@ -289,10 +434,16 @@ int mouseSetFrame(unsigned char* a1, int width, int height, int pitch, int a5, i
         gMouseCursorData = buf;
     }
 
+    if (gMouseShapeData != nullptr) {
+        internal_free(gMouseShapeData);
+    }
+    gMouseShapeData = shapeCopy;
+    gMouseShapeDataSize = shapeSize;
+
     gMouseCursorWidth = width;
     gMouseCursorHeight = height;
     gMouseCursorPitch = pitch;
-    _mouse_shape = v9;
+    _mouse_shape = gMouseShapeData;
     _mouse_trans = a7;
 
     if (_mouse_fptr) {
@@ -300,13 +451,13 @@ int mouseSetFrame(unsigned char* a1, int width, int height, int pitch, int a5, i
         _mouse_fptr = nullptr;
     }
 
-    v11 = _mouse_hotx - v7;
-    _mouse_hotx = v7;
+    const int v11 = _mouse_hotx - a5;
+    _mouse_hotx = a5;
 
     gMouseCursorX += v11;
 
-    v12 = _mouse_hoty - v8;
-    _mouse_hoty = v8;
+    const int v12 = _mouse_hoty - a6;
+    _mouse_hoty = a6;
 
     gMouseCursorY += v12;
 
@@ -330,14 +481,21 @@ static void _mouse_anim()
     // 0x51E2A8
     static unsigned int ticker = 0;
 
+    if (_mouse_fptr == nullptr || _mouse_num_frames <= 0
+        || gMouseCursorWidth <= 0 || gMouseCursorHeight <= 0) {
+        return;
+    }
+
     if (getTicksSince(ticker) >= _mouse_speed) {
         ticker = getTicks();
 
-        if (++_mouse_curr_frame == _mouse_num_frames) {
+        if (++_mouse_curr_frame >= _mouse_num_frames) {
             _mouse_curr_frame = 0;
         }
 
-        _mouse_shape = gMouseCursorWidth * _mouse_curr_frame * gMouseCursorHeight + _mouse_fptr;
+        _mouse_shape = _mouse_fptr
+            + (size_t)gMouseCursorWidth * (size_t)_mouse_curr_frame
+                * (size_t)gMouseCursorHeight;
 
         if (!gCursorIsHidden) {
             mouseShowCursor();
@@ -368,7 +526,9 @@ void mouseShowCursor()
 
     v2 = gMouseCursorData;
 
-    if (gMouseCursorData == NULL || _mouse_shape == NULL) {
+    if (gMouseCursorData == NULL || _mouse_shape == NULL
+        || gMouseCursorWidth <= 0 || gMouseCursorHeight <= 0
+        || gMouseCursorPitch < gMouseCursorWidth) {
         gCursorIsHidden = true;
         return;
     }
@@ -416,11 +576,28 @@ void mouseShowCursor()
             v10 = gMouseCursorHeight - (_scr_size.top - gMouseCursorY);
         }
 
+        // Fully off-screen (or degenerate screen rect): nothing to blit,
+        // and a negative extent must never reach the blitters.
+        if (v8 <= 0 || v10 <= 0 || v7 < 0 || v9 < 0
+            || v7 >= gMouseCursorWidth || v9 >= gMouseCursorHeight) {
+            gCursorIsHidden = true;
+            return;
+        }
+        if (v8 > gMouseCursorWidth - v7) {
+            v8 = gMouseCursorWidth - v7;
+        }
+        if (v10 > gMouseCursorHeight - v9) {
+            v10 = gMouseCursorHeight - v9;
+        }
+
         gMouseCursorData = v2;
         if (_mouse_blit_trans && gCursorIsHidden) {
             _mouse_blit_trans(_mouse_shape, gMouseCursorPitch, gMouseCursorHeight, v7, v9, v8, v10, v7 + gMouseCursorX, v9 + gMouseCursorY, _mouse_trans);
-        } else {
+        } else if (_mouse_blit != nullptr) {
             _mouse_blit(gMouseCursorData, gMouseCursorWidth, gMouseCursorHeight, v7, v9, v8, v10, v7 + gMouseCursorX, v9 + gMouseCursorY);
+        } else {
+            gCursorIsHidden = true;
+            return;
         }
 
         v2 = gMouseCursorData;
@@ -434,6 +611,14 @@ void mouseHideCursor()
 {
     Rect rect;
 
+    // Hiding ends the touch context (movie, loading, menu transition):
+    // queued gestures are flushed and any held button/drag is released, so
+    // neither replays when the cursor comes back. Internal redraw hides in
+    // mouseSetFrame set gCursorIsHidden directly and do not pass through
+    // here, so a cursor-shape change does not drop a drag.
+    mouseForceRelease();
+    touch_reset_state();
+
     if (gMouseInitialized) {
         if (!gCursorIsHidden) {
             rect.left = gMouseCursorX;
@@ -444,6 +629,8 @@ void mouseHideCursor()
             gCursorIsHidden = true;
             windowRefreshAll(&rect);
         }
+    } else {
+        gCursorIsHidden = true;
     }
 }
 
@@ -561,6 +748,49 @@ static bool iosListHit(int x, int y, int left, int top, int rows, int scrollX, i
     return true;
 }
 
+// The actual window under a point, if it is a panel rather than the game
+// view or the interface bar. List geometry below is mirrored layout
+// constants; where the real window can be asked, its origin wins over the
+// computed one, so a layout/pin change that moves a window does not silently
+// misalign hit-testing.
+static Window* iosPanelWindowAt(int x, int y)
+{
+    const int id = windowGetAtPoint(x, y);
+    if (id < 0 || id == gIsoWindow || id == gInterfaceBarWindow) {
+        return nullptr;
+    }
+    Window* window = windowGetWindow(id);
+    if (window == nullptr || window->width < 8 || window->height < 8) {
+        return nullptr;
+    }
+    return window;
+}
+
+// Origin of the window of the expected size under/near the computed origin,
+// falling back to the computed origin when no such window is found.
+static void iosActualWindowOrigin(int expectedWidth, int expectedHeight,
+    int fallbackLeft, int fallbackTop, int* left, int* top)
+{
+    *left = fallbackLeft;
+    *top = fallbackTop;
+
+    const int probes[3][2] = {
+        { fallbackLeft + expectedWidth / 2, fallbackTop + expectedHeight / 2 },
+        { fallbackLeft + 8, fallbackTop + 8 },
+        { fallbackLeft + expectedWidth - 8, fallbackTop + expectedHeight - 8 },
+    };
+    for (int index = 0; index < 3; index++) {
+        Window* window = iosPanelWindowAt(probes[index][0], probes[index][1]);
+        if (window != nullptr
+            && window->width == expectedWidth
+            && window->height == expectedHeight) {
+            *left = window->rect.left;
+            *top = window->rect.top;
+            return;
+        }
+    }
+}
+
 static bool iosListPoint(int x, int y, int* slotHeight)
 {
     const int current = iosScreenValue();
@@ -572,8 +802,13 @@ static bool iosListPoint(int x, int y, int* slotHeight)
     const int screenHeight = screenGetHeight();
 
     if (current == 3) {
-        const int left = (screenWidth - IOS_TRADE_BACKGROUND_WIDTH) / 2 + IOS_TRADE_WINDOW_X;
-        const int top = (screenHeight - IOS_TRADE_BACKGROUND_HEIGHT) / 2 + IOS_TRADE_WINDOW_Y;
+        int backgroundLeft = (screenWidth - IOS_TRADE_BACKGROUND_WIDTH) / 2;
+        int backgroundTop = (screenHeight - IOS_TRADE_BACKGROUND_HEIGHT) / 2;
+        iosActualWindowOrigin(IOS_TRADE_BACKGROUND_WIDTH,
+            IOS_TRADE_BACKGROUND_HEIGHT, backgroundLeft, backgroundTop,
+            &backgroundLeft, &backgroundTop);
+        const int left = backgroundLeft + IOS_TRADE_WINDOW_X;
+        const int top = backgroundTop + IOS_TRADE_WINDOW_Y;
 
         return iosListHit(x, y, left + IOS_TRADE_LEFT_SCROLLER_X, top + IOS_TRADE_SCROLLER_TRACKING_Y, IOS_TRADE_LIST_ROWS, left + IOS_TRADE_LEFT_WHEEL_X, slotHeight)
             || iosListHit(x, y, left + IOS_TRADE_INNER_LEFT_SCROLLER_X, top + IOS_TRADE_SCROLLER_TRACKING_Y, IOS_TRADE_LIST_ROWS, -1, slotHeight)
@@ -584,24 +819,28 @@ static bool iosListPoint(int x, int y, int* slotHeight)
     if (current == 2) {
         // Loot keeps the game's own corner at the original resolution and is
         // centred on anything else.
-        const int left = screenWidth != IOS_ORIGINAL_SCREEN_WIDTH
+        int left = screenWidth != IOS_ORIGINAL_SCREEN_WIDTH
             ? (screenWidth - IOS_LOOT_WINDOW_WIDTH) / 2
             : IOS_INVENTORY_WINDOW_X;
-        const int top = screenHeight != IOS_ORIGINAL_SCREEN_HEIGHT
+        int top = screenHeight != IOS_ORIGINAL_SCREEN_HEIGHT
             ? (screenHeight - IOS_LOOT_WINDOW_HEIGHT) / 2
             : IOS_INVENTORY_WINDOW_Y;
+        iosActualWindowOrigin(IOS_LOOT_WINDOW_WIDTH, IOS_LOOT_WINDOW_HEIGHT,
+            left, top, &left, &top);
 
         return iosListHit(x, y, left + IOS_LOOT_LEFT_SCROLLER_X, top + IOS_LOOT_LEFT_SCROLLER_Y, IOS_INVENTORY_LIST_ROWS, -1, slotHeight)
             || iosListHit(x, y, left + IOS_LOOT_RIGHT_SCROLLER_X, top + IOS_LOOT_RIGHT_SCROLLER_Y, IOS_INVENTORY_LIST_ROWS, -1, slotHeight);
     }
 
     if (current == 1) {
-        const int left = screenWidth != IOS_ORIGINAL_SCREEN_WIDTH
+        int left = screenWidth != IOS_ORIGINAL_SCREEN_WIDTH
             ? (screenWidth - IOS_INVENTORY_WINDOW_WIDTH) / 2
             : IOS_INVENTORY_WINDOW_X;
-        const int top = screenHeight != IOS_ORIGINAL_SCREEN_HEIGHT
+        int top = screenHeight != IOS_ORIGINAL_SCREEN_HEIGHT
             ? (screenHeight - IOS_INVENTORY_WINDOW_HEIGHT) / 2
             : IOS_INVENTORY_WINDOW_Y;
+        iosActualWindowOrigin(IOS_INVENTORY_WINDOW_WIDTH,
+            IOS_INVENTORY_WINDOW_HEIGHT, left, top, &left, &top);
 
         return iosListHit(x, y, left + IOS_INVENTORY_SCROLLER_X, top + IOS_INVENTORY_SCROLLER_Y, IOS_INVENTORY_LIST_ROWS, -1, slotHeight);
     }
@@ -614,7 +853,21 @@ static bool iosListPoint(int x, int y, int* slotHeight)
         return false;
     }
 
-    if (x < left || x >= left + width || y < top || y >= top + height) {
+    if (width <= 0 || height <= 0
+        || x < left || x >= left + width || y < top || y >= top + height) {
+        return false;
+    }
+
+    // Belt and braces with menu_rect's own interface-bar skip: a point whose
+    // actual window is the bar (or the game view) is not on a list panel,
+    // whatever rect was reported.
+    const int id = windowGetAtPoint(x, y);
+    if (id == gIsoWindow || id == gInterfaceBarWindow) {
+        return false;
+    }
+    Window* bar = windowGetWindow(gInterfaceBarWindow);
+    if (bar != nullptr && left == bar->rect.left && top == bar->rect.top
+        && width == bar->width && height == bar->height) {
         return false;
     }
 
@@ -625,7 +878,15 @@ static bool iosListPoint(int x, int y, int* slotHeight)
 
 static int iosListSlop()
 {
-    SDL_Window* window = SDL_GetWindowFromID(1);
+    // The shared SDL window, whichever engine created it: a hard-coded ID 1
+    // names the wrong (or no) window after a game switch.
+    SDL_Window* window = SDL_GetKeyboardFocus();
+    if (window == nullptr) {
+        window = SDL_GetMouseFocus();
+    }
+    if (window == nullptr) {
+        window = gSdlWindow;
+    }
     int width = 0;
     int height = 0;
     if (window != NULL) {
@@ -669,12 +930,10 @@ void _mouse_info()
 
     if (iosListScreen != iosScreenValue()) {
         iosListScreen = iosScreenValue();
-        iosListReset();
-
-        if (iosDragState != IOS_DRAG_IDLE) {
-            iosDragReset();
-            _mouse_simulate_input(0, 0, 0);
-        }
+        // A new screen is a new touch context: nothing queued or held in
+        // the old one may land here.
+        mouseForceRelease();
+        touch_reset_state();
     }
 
     if (iosListWheel) {
@@ -683,16 +942,22 @@ void _mouse_info()
         _raw_buttons &= ~MOUSE_EVENT_WHEEL;
     }
 
-    if (!gMouseInitialized) {
+    if (!gMouseInitialized || gCursorIsHidden || _mouse_disabled) {
+        // Not consuming gestures here used to let them accumulate and
+        // replay (in reverse) when the cursor came back. Flush them and
+        // release anything held instead; the finger must land again in the
+        // new context.
+        mouseForceRelease();
+        touch_reset_state();
         return;
     }
 
-    if (gCursorIsHidden) {
-        return;
-    }
-
-    if (_mouse_disabled) {
-        return;
+    // A queued overlay click that was not consumed promptly has missed its
+    // context; expire it rather than playing it on the next screen.
+    if (gIosClickButtons != 0
+        && SDL_GetTicks() - gIosClickQueuedMs > IOS_CLICK_EXPIRY_MS) {
+        gIosClickButtons = 0;
+        gIosClickQueuedMs = 0;
     }
 
     if (iosDragState == IOS_DRAG_PRESSED) {
@@ -706,6 +971,7 @@ void _mouse_info()
     if (gIosClickButtons != 0) {
         gIosClickRelease = gIosClickButtons;
         gIosClickButtons = 0;
+        gIosClickQueuedMs = 0;
         _mouse_simulate_input(0, 0, gIosClickRelease);
         return;
     }
@@ -729,8 +995,6 @@ void _mouse_info()
 
     Gesture gesture;
     bool handledGesture = false;
-    static int prevx;
-    static int prevy;
 
     // Every gesture queued this frame is applied, not one per frame: touches
     // arrive faster than frames, and leaving a backlog made the cursor follow
@@ -827,8 +1091,8 @@ void _mouse_info()
 
             if (iosDirectTouchScreen() && gesture.numberOfTouches == 1) {
                 iosListFollow(gesture.x, gesture.y);
-                prevx = gesture.x;
-                prevy = gesture.y;
+                iosPrevGestureX = gesture.x;
+                iosPrevGestureY = gesture.y;
 
                 if (iosDragState == IOS_DRAG_PRESSED) {
                     _mouse_simulate_input(0, 0, MOUSE_STATE_LEFT_BUTTON_DOWN);
@@ -914,22 +1178,22 @@ void _mouse_info()
             }
 
             if (gesture.state == kBegan) {
-                prevx = gesture.x;
-                prevy = gesture.y;
+                iosPrevGestureX = gesture.x;
+                iosPrevGestureY = gesture.y;
             }
 
             if (gesture.type == kLongPress) {
                 if (gesture.numberOfTouches == 1) {
-                    _mouse_simulate_input(gesture.x - prevx, gesture.y - prevy, MOUSE_STATE_LEFT_BUTTON_DOWN);
+                    _mouse_simulate_input(gesture.x - iosPrevGestureX, gesture.y - iosPrevGestureY, MOUSE_STATE_LEFT_BUTTON_DOWN);
                 } else if (gesture.numberOfTouches == 2) {
-                    _mouse_simulate_input(gesture.x - prevx, gesture.y - prevy, MOUSE_STATE_RIGHT_BUTTON_DOWN);
+                    _mouse_simulate_input(gesture.x - iosPrevGestureX, gesture.y - iosPrevGestureY, MOUSE_STATE_RIGHT_BUTTON_DOWN);
                 }
             } else if (gesture.type == kPan) {
                 if (gesture.numberOfTouches == 1) {
-                    _mouse_simulate_input(gesture.x - prevx, gesture.y - prevy, 0);
+                    _mouse_simulate_input(gesture.x - iosPrevGestureX, gesture.y - iosPrevGestureY, 0);
                 } else if (gesture.numberOfTouches == 2) {
-                    gMouseWheelX = (prevx - gesture.x) / 2;
-                    gMouseWheelY = (gesture.y - prevy) / 2;
+                    gMouseWheelX = (iosPrevGestureX - gesture.x) / 2;
+                    gMouseWheelY = (gesture.y - iosPrevGestureY) / 2;
 
                     if (gMouseWheelX != 0 || gMouseWheelY != 0) {
                         gMouseEvent |= MOUSE_EVENT_WHEEL;
@@ -938,8 +1202,8 @@ void _mouse_info()
                 }
             }
 
-            prevx = gesture.x;
-            prevy = gesture.y;
+            iosPrevGestureX = gesture.x;
+            iosPrevGestureY = gesture.y;
             break;
         }
     }
@@ -1010,8 +1274,9 @@ void _mouse_info()
     int y;
     int buttons = 0;
 
-    MouseData mouseData;
-    if (mouseDeviceGetData(&mouseData)) {
+    MouseData mouseData = {};
+    const bool haveMouseData = mouseDeviceGetData(&mouseData);
+    if (haveMouseData) {
         x = mouseData.x;
         y = mouseData.y;
 
@@ -1033,9 +1298,10 @@ void _mouse_info()
 
     _mouse_simulate_input(x, y, buttons);
 
-    // TODO: Move to `_mouse_simulate_input`.
-    gMouseWheelX = mouseData.wheelX;
-    gMouseWheelY = mouseData.wheelY;
+    // Wheel state is only meaningful when device data was actually read;
+    // on the failure path it used to be read uninitialised.
+    gMouseWheelX = haveMouseData ? mouseData.wheelX : 0;
+    gMouseWheelY = haveMouseData ? mouseData.wheelY : 0;
 
     if (gMouseWheelX != 0 || gMouseWheelY != 0) {
         gMouseEvent |= MOUSE_EVENT_WHEEL;
@@ -1045,6 +1311,12 @@ void _mouse_info()
 
 void mouseIosClick(int state)
 {
+    if (state == 0) {
+        return;
+    }
+    if (gIosClickButtons == 0) {
+        gIosClickQueuedMs = SDL_GetTicks();
+    }
     gIosClickButtons |= state;
 }
 
@@ -1054,6 +1326,7 @@ void mouseIosDiscardClicks()
 {
     gIosClickButtons = 0;
     gIosClickRelease = 0;
+    gIosClickQueuedMs = 0;
 }
 
 // 0x4CA698
@@ -1068,7 +1341,19 @@ void _mouse_simulate_input(int delta_x, int delta_y, int buttons)
     // 0x6AC7EC
     static int previousEvent;
 
-    if (!gMouseInitialized || gCursorIsHidden) {
+    if (!gMouseInitialized) {
+        last_buttons = 0;
+        _raw_buttons = 0;
+        gMouseEvent = 0;
+        iosDragReset();
+        return;
+    }
+
+    if (gCursorIsHidden || _mouse_disabled) {
+        // Update/release button state even while hidden: dropping the call
+        // used to lose a release and replay stale buttons when shown. A
+        // press while hidden is not recorded as held, so it cannot strand.
+        mouseForceRelease();
         return;
     }
 
@@ -1178,6 +1463,9 @@ bool _mouse_click_in(int left, int top, int right, int bottom)
 // 0x4CA9A0
 void mouseGetRect(Rect* rect)
 {
+    if (rect == nullptr) {
+        return;
+    }
     rect->left = gMouseCursorX;
     rect->top = gMouseCursorY;
     rect->right = gMouseCursorWidth + gMouseCursorX - 1;
@@ -1187,6 +1475,9 @@ void mouseGetRect(Rect* rect)
 // 0x4CA9DC
 void mouseGetPosition(int* xPtr, int* yPtr)
 {
+    if (xPtr == nullptr || yPtr == nullptr) {
+        return;
+    }
     *xPtr = _mouse_hotx + gMouseCursorX;
     *yPtr = _mouse_hoty + gMouseCursorY;
 }
@@ -1204,6 +1495,11 @@ void _mouse_set_position(int x, int y)
 // 0x4CAA38
 static void _mouse_clip()
 {
+    if (_scr_size.right < _scr_size.left
+        || _scr_size.bottom < _scr_size.top) {
+        return;
+    }
+
     if (_mouse_hotx + gMouseCursorX < _scr_size.left) {
         gMouseCursorX = _scr_size.left - _mouse_hotx;
     } else if (_mouse_hotx + gMouseCursorX > _scr_size.right) {
@@ -1232,7 +1528,11 @@ bool cursorIsHidden()
 // 0x4CAB5C
 void _mouse_get_raw_state(int* out_x, int* out_y, int* out_buttons)
 {
-    MouseData mouseData;
+    if (out_x == nullptr || out_y == nullptr || out_buttons == nullptr) {
+        return;
+    }
+
+    MouseData mouseData = {};
     if (!mouseDeviceGetData(&mouseData)) {
         mouseData.x = 0;
         mouseData.y = 0;
@@ -1267,6 +1567,10 @@ void mouseSetSensitivity(double value)
 
 void mouseGetPositionInWindow(int win, int* x, int* y)
 {
+    if (x == nullptr || y == nullptr) {
+        return;
+    }
+
     mouseGetPosition(x, y);
 
     Window* window = windowGetWindow(win);
@@ -1291,12 +1595,19 @@ bool mouseHitTestInWindow(int win, int left, int top, int right, int bottom)
 
 void mouseGetWheel(int* x, int* y)
 {
+    if (x == nullptr || y == nullptr) {
+        return;
+    }
     *x = gMouseWheelX;
     *y = gMouseWheelY;
 }
 
 void convertMouseWheelToArrowKey(int* keyCodePtr)
 {
+    if (keyCodePtr == nullptr) {
+        return;
+    }
+
     if (*keyCodePtr == -1) {
         if ((mouseGetEvent() & MOUSE_EVENT_WHEEL) != 0) {
             int wheelX;

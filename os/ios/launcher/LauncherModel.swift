@@ -178,6 +178,22 @@ final class LauncherModel: ObservableObject {
     @Published private(set) var installInfos: [FalloutGame: LauncherInstallInfo] = [:]
     @Published private(set) var installedGames: Set<FalloutGame> = []
     @Published var isInstalling = false
+    /// Set when an engine has already run in this process. The engines share
+    /// global state and are documented as one-per-process, so a second launch
+    /// (same game or the other) is refused until the app is restarted rather
+    /// than risking stale engine/SDL state. Browsing, imports and backups
+    /// remain available.
+    @Published var relaunchBlocked = false
+
+    /// The only route the view uses to switch games: switching mid-operation
+    /// would let a completion land on the wrong game's page (M1).
+    func selectGame(_ game: FalloutGame) {
+        guard !isInstalling else {
+            return
+        }
+        selectedGame = game
+    }
+
     @Published var progress: Double = 0
     @Published var statusText = ""
     @Published var errorMessage: String?
@@ -206,7 +222,7 @@ final class LauncherModel: ObservableObject {
 
     /// A fresh installation starts in the device's language; the GAME page's own
     /// choice overrides it from then on.
-    private static let deviceLanguage: Int = {
+    static let deviceLanguage: Int = {
         for tag in Locale.preferredLanguages {
             switch String(tag.prefix(2)).lowercased() {
             case "fr": return 1
@@ -227,6 +243,24 @@ final class LauncherModel: ObservableObject {
         LauncherModel.applyDefaultAutoTarget()
         documentsDirectory = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         LauncherModel.prepareInstallFolders(documents: documentsDirectory)
+        // A fresh install starts both games in the device language. Persist
+        // that fallback now: loadSettings runs with store() suppressed, and
+        // the launcher text reads the stored value directly, so without this
+        // a French/German/Italian/Spanish device showed an English launcher
+        // over a device-language game (L2).
+        for game in FalloutGame.allCases
+        where UserDefaults.standard.object(forKey: LauncherModel.optionKey("language", for: game)) == nil {
+            UserDefaults.standard.set(LauncherModel.deviceLanguage,
+                                      forKey: LauncherModel.optionKey("language", for: game))
+        }
+        // Put back saves an interrupted save import left beside the active
+        // folder, before anything scans or imports over them (H4).
+        for game in FalloutGame.allCases {
+            let folder = game.installFolder.isEmpty
+                ? documentsDirectory
+                : documentsDirectory.appendingPathComponent(game.installFolder, isDirectory: true)
+            LauncherModel.recoverInterruptedSaveImport(installDirectory: folder)
+        }
         selectedGame = FalloutGame(rawValue: UserDefaults.standard.string(forKey: "launcher.game") ?? "") ?? .fallout1
         loadSettings(for: selectedGame)
         settingsLoaded = true
@@ -401,6 +435,9 @@ final class LauncherModel: ObservableObject {
         "subtitles",
         "alwaysRun",
         "targetHighlight",
+        "gameDifficulty",
+        "combatDifficulty",
+        "tutorialShown",
         "glowDistance",
         "joystickScale",
         "buttonScale",
@@ -507,20 +544,21 @@ final class LauncherModel: ObservableObject {
         sound = storedBool("sound", for: game, fallback: true)
         music = storedBool("music", for: game, fallback: true)
         speech = storedBool("speech", for: game, fallback: true)
-        masterVolume = storedDouble("masterVolume", for: game, fallback: 70)
-        musicVolume = storedDouble("musicVolume", for: game, fallback: 70)
-        sfxVolume = storedDouble("sfxVolume", for: game, fallback: 70)
-        speechVolume = storedDouble("speechVolume", for: game, fallback: 70)
-        language = storedInt("language", for: game, fallback: LauncherModel.deviceLanguage)
+        masterVolume = LauncherModel.clamped(storedDouble("masterVolume", for: game, fallback: 70), 0, 100, fallback: 70)
+        musicVolume = LauncherModel.clamped(storedDouble("musicVolume", for: game, fallback: 70), 0, 100, fallback: 70)
+        sfxVolume = LauncherModel.clamped(storedDouble("sfxVolume", for: game, fallback: 70), 0, 100, fallback: 70)
+        speechVolume = LauncherModel.clamped(storedDouble("speechVolume", for: game, fallback: 70), 0, 100, fallback: 70)
+        language = min(max(storedInt("language", for: game, fallback: LauncherModel.deviceLanguage), 0),
+                       LauncherModel.languageNames.count - 1)
         subtitles = storedBool("subtitles", for: game, fallback: true)
         alwaysRun = storedBool("alwaysRun", for: game, fallback: true)
         targetHighlight = min(max(storedInt("targetHighlight", for: game, fallback: 1), 0), 2)
         gameDifficulty = min(max(storedInt("gameDifficulty", for: game, fallback: 1), 0), 2)
         combatDifficulty = min(max(storedInt("combatDifficulty", for: game, fallback: 1), 0), 2)
         glowDistance = min(max(storedInt("glowDistance", for: game, fallback: 4), 0), 6)
-        joystickScale = storedDouble("joystickScale", for: game, fallback: 1)
-        buttonScale = storedDouble("buttonScale", for: game, fallback: 1)
-        controlsOpacity = min(max(storedDouble("controlsOpacity", for: game, fallback: 1), 0.10), 1)
+        joystickScale = LauncherModel.clamped(storedDouble("joystickScale", for: game, fallback: 1), 0.55, 2.0, fallback: 1)
+        buttonScale = LauncherModel.clamped(storedDouble("buttonScale", for: game, fallback: 1), 0.55, 2.0, fallback: 1)
+        controlsOpacity = LauncherModel.clamped(storedDouble("controlsOpacity", for: game, fallback: 1), 0.10, 1, fallback: 1)
         touchControls = storedBool("touchControls", for: game, fallback: true)
         autoTarget = storedBool("autoTarget", for: game, fallback: true)
         autoSaveMinutes = min(max(storedInt("autoSaveMinutes", for: game, fallback: 5), 0), 10)
@@ -529,7 +567,8 @@ final class LauncherModel: ObservableObject {
         imageScaling = min(max(storedInt("imageScaling", for: game, fallback: 2), 0), 2)
         frameRate = storedInt("frameRate", for: game, fallback: 60) == 30 ? 30 : 60
         shaderVibrant = storedBool("shaderVibrant", for: game, fallback: false)
-        buttonColour = storedInt("buttonColour", for: game, fallback: ControlColour.white.rawValue)
+        let storedColour = storedInt("buttonColour", for: game, fallback: ControlColour.white.rawValue)
+        buttonColour = ControlColour(rawValue: storedColour)?.rawValue ?? ControlColour.white.rawValue
     }
 
     private func saveSettings(for game: FalloutGame) {
@@ -572,7 +611,18 @@ final class LauncherModel: ObservableObject {
     }
 
     private func storedDouble(_ name: String, for game: FalloutGame, fallback: Double) -> Double {
-        return defaults.object(forKey: LauncherModel.optionKey(name, for: game)) as? Double ?? fallback
+        let value = defaults.object(forKey: LauncherModel.optionKey(name, for: game)) as? Double ?? fallback
+        // A corrupted NaN/infinity must never reach a slider, a frame size or
+        // an Int32 conversion (which traps on NaN).
+        return value.isFinite ? value : fallback
+    }
+
+    /// Finite-safe clamp: min/max alone propagate NaN.
+    static func clamped(_ value: Double, _ lower: Double, _ upper: Double, fallback: Double) -> Double {
+        guard value.isFinite else {
+            return fallback
+        }
+        return min(max(value, lower), upper)
     }
 
     // MARK: - Installation
@@ -622,10 +672,12 @@ final class LauncherModel: ObservableObject {
             return
         }
 
-        let options = makeRawOptions()
-        let destination = installDirectory.path
+        let game = selectedGame
+        LauncherModel.recoverInterruptedSaveImport(installDirectory: installDirectory(for: game))
+        let options = makeRawOptions(for: game)
+        let destination = installDirectory(for: game).path
         let accessed = url.startAccessingSecurityScopedResource()
-        LauncherLog.write("import game: \(url.path) scope: \(accessed) readable: \(FileManager.default.isReadableFile(atPath: url.path))")
+        LauncherLog.write("import game: \(url.lastPathComponent) scope: \(accessed) readable: \(FileManager.default.isReadableFile(atPath: url.path))")
 
         isInstalling = true
         progress = 0
@@ -654,6 +706,15 @@ final class LauncherModel: ObservableObject {
                 self.isInstalling = false
                 self.refreshInstall()
 
+                // Completion state belongs to the game the import was
+                // started for, never to whichever game is on screen now.
+                guard self.selectedGame == game else {
+                    self.statusText = ""
+                    if result != 0 {
+                        self.errorMessage = failure.isEmpty ? "Installation failed." : failure
+                    }
+                    return
+                }
                 if result == 0 {
                     self.progress = 1
                     self.statusText = "Game data installed."
@@ -672,9 +733,11 @@ final class LauncherModel: ObservableObject {
             return
         }
 
-        let destination = installDirectory.path
+        let game = selectedGame
+        LauncherModel.recoverInterruptedSaveImport(installDirectory: installDirectory(for: game))
+        let destination = installDirectory(for: game).path
         let accessed = url.startAccessingSecurityScopedResource()
-        LauncherLog.write("import language: \(url.path) scope: \(accessed) readable: \(FileManager.default.isReadableFile(atPath: url.path))")
+        LauncherLog.write("import language: \(url.lastPathComponent) scope: \(accessed) readable: \(FileManager.default.isReadableFile(atPath: url.path))")
 
         isInstalling = true
         progress = 0
@@ -704,10 +767,16 @@ final class LauncherModel: ObservableObject {
                 self.refreshInstall()
 
                 if result == 0 {
+                    // The pack's language is selected for the game it was
+                    // imported into, even if another game is on screen.
+                    let chosen = self.selectInstalledLanguage(mask: languages, for: game)
+                    guard self.selectedGame == game else {
+                        self.statusText = ""
+                        return
+                    }
                     self.progress = 1
                     self.statusText = "Language files added."
-                    self.selectInstalledLanguage(mask: languages)
-                    self.importSummary = LauncherModel.languagePackSummary(language: self.language)
+                    self.importSummary = LauncherModel.languagePackSummary(language: chosen)
                 } else {
                     self.errorMessage = failure.isEmpty ? "Installation failed." : failure
                     self.statusText = ""
@@ -716,12 +785,19 @@ final class LauncherModel: ObservableObject {
         }
     }
 
-    /// Picks the language the pack carried: the one already selected, else the
-    /// only one in the pack, else the device's. A pack with several leaves the
-    /// choice alone.
-    private func selectInstalledLanguage(mask: Int32) {
+    /// Picks the language the pack carried for `game`: the one already
+    /// selected for that game, else the only one in the pack, else the
+    /// device's. A pack with several leaves the choice alone. The choice is
+    /// persisted against `game`; the on-screen language only changes when
+    /// that game is the selected one.
+    @discardableResult
+    private func selectInstalledLanguage(mask: Int32, for game: FalloutGame) -> Int {
+        let current = game == selectedGame
+            ? language
+            : min(max(storedInt("language", for: game, fallback: LauncherModel.deviceLanguage), 0),
+                  LauncherModel.languageNames.count - 1)
         guard mask != 0 else {
-            return
+            return current
         }
 
         func has(_ index: Int) -> Bool {
@@ -729,16 +805,22 @@ final class LauncherModel: ObservableObject {
             return mask & bit != 0
         }
 
-        if has(language) {
-            return
+        var chosen = current
+        if !has(current) {
+            let carried = [0, 1, 2, 3, 4].filter { has($0) }
+            if carried.count == 1 {
+                chosen = carried[0]
+            } else if has(LauncherModel.deviceLanguage) {
+                chosen = LauncherModel.deviceLanguage
+            }
         }
 
-        let carried = [0, 1, 2, 3, 4].filter { has($0) }
-        if carried.count == 1 {
-            language = carried[0]
-        } else if has(LauncherModel.deviceLanguage) {
-            language = LauncherModel.deviceLanguage
+        if game == selectedGame {
+            language = chosen
+        } else {
+            defaults.set(chosen, forKey: LauncherModel.optionKey("language", for: game))
         }
+        return chosen
     }
 
     /// A confirmation that takes the Savegames subtitle's place while it lasts,
@@ -754,14 +836,20 @@ final class LauncherModel: ObservableObject {
     /// Zips this game's SAVEGAME folder into a file beside the game data, so it
     /// can be copied out of the app, kept, or brought back later.
     func backupSaves() {
-        guard !isInstalling, install.has_saves == 1 else {
+        guard !isInstalling else {
+            return
+        }
+        LauncherModel.recoverInterruptedSaveImport(installDirectory: installDirectory)
+        refreshInstall()
+        guard install.has_saves == 1 else {
             return
         }
 
-        let destination = installDirectory.path
+        let capturedGame = selectedGame
+        let destination = installDirectory(for: capturedGame).path
         // The archive is named after the game, so a Fallout and a Fallout 2
         // backup are told apart at a glance in the Files app.
-        let game = Int32(selectedGame == .fallout2 ? LAUNCHER_GAME_FALLOUT2 : LAUNCHER_GAME_FALLOUT1)
+        let game = Int32(capturedGame == .fallout2 ? LAUNCHER_GAME_FALLOUT2 : LAUNCHER_GAME_FALLOUT1)
 
         isInstalling = true
         errorMessage = nil
@@ -782,6 +870,11 @@ final class LauncherModel: ObservableObject {
                 self.statusText = ""
 
                 if result == 0 {
+                    // The notice and share sheet belong to the backed-up
+                    // game's page; the file itself is on disk either way.
+                    guard self.selectedGame == capturedGame else {
+                        return
+                    }
                     self.notice("Saves backed up.")
 
                     let created = String(cString: path)
@@ -801,9 +894,14 @@ final class LauncherModel: ObservableObject {
             return
         }
 
-        let destination = installDirectory.path
+        let game = selectedGame
+        // An earlier interrupted import may have left the only copy of the
+        // saves beside the active folder: put it back before this import
+        // can replace or delete it (H4).
+        LauncherModel.recoverInterruptedSaveImport(installDirectory: installDirectory(for: game))
+        let destination = installDirectory(for: game).path
         let accessed = url.startAccessingSecurityScopedResource()
-        LauncherLog.write("import saves: \(url.path) scope: \(accessed) readable: \(FileManager.default.isReadableFile(atPath: url.path))")
+        LauncherLog.write("import saves: \(url.lastPathComponent) scope: \(accessed) readable: \(FileManager.default.isReadableFile(atPath: url.path))")
 
         isInstalling = true
         errorMessage = nil
@@ -829,11 +927,18 @@ final class LauncherModel: ObservableObject {
                 self.statusText = ""
                 self.refreshInstall()
                 // The slots just changed on disk: read them again so the new
-                // saves show without restarting the app.
-                self.refreshSaves()
+                // saves show without restarting the app. Only the imported
+                // game's list and notice are touched.
+                if self.selectedGame == game {
+                    self.refreshSaves()
+                } else {
+                    self.saveFolders.removeValue(forKey: game)
+                }
 
                 if result == 0 {
-                    self.notice("Saves restored.")
+                    if self.selectedGame == game {
+                        self.notice("Saves restored.")
+                    }
                 } else {
                     self.errorMessage = failure.isEmpty ? "Installation failed." : failure
                 }
@@ -909,24 +1014,29 @@ final class LauncherModel: ObservableObject {
     // MARK: - Settings
 
     func makeRawOptions() -> LauncherOptions {
+        return makeRawOptions(for: selectedGame)
+    }
+
+    func makeRawOptions(for game: FalloutGame) -> LauncherOptions {
         var raw = LauncherOptions()
-        raw.width = Int32(width)
-        raw.height = Int32(height)
+        raw.width = Int32(min(max(width, 640), 4096))
+        raw.height = Int32(min(max(height, 480), 4096))
         raw.scale_2x = 0
         raw.sound = sound ? 1 : 0
         raw.music = music ? 1 : 0
         raw.speech = speech ? 1 : 0
-        raw.master_volume = Int32(masterVolume.rounded())
-        raw.music_volume = Int32(musicVolume.rounded())
-        raw.sfx_volume = Int32(sfxVolume.rounded())
-        raw.speech_volume = Int32(speechVolume.rounded())
+        // Clamped before conversion: Int32(NaN) traps.
+        raw.master_volume = Int32(LauncherModel.clamped(masterVolume, 0, 100, fallback: 70).rounded())
+        raw.music_volume = Int32(LauncherModel.clamped(musicVolume, 0, 100, fallback: 70).rounded())
+        raw.sfx_volume = Int32(LauncherModel.clamped(sfxVolume, 0, 100, fallback: 70).rounded())
+        raw.speech_volume = Int32(LauncherModel.clamped(speechVolume, 0, 100, fallback: 70).rounded())
         raw.subtitles = subtitles ? 1 : 0
         raw.always_run = alwaysRun ? 1 : 0
-        raw.target_highlight = Int32(targetHighlight)
-        raw.game_difficulty = Int32(gameDifficulty)
-        raw.combat_difficulty = Int32(combatDifficulty)
-        raw.language = Int32(language)
-        raw.game = Int32(selectedGame == .fallout2 ? LAUNCHER_GAME_FALLOUT2 : LAUNCHER_GAME_FALLOUT1)
+        raw.target_highlight = Int32(min(max(targetHighlight, 0), 2))
+        raw.game_difficulty = Int32(min(max(gameDifficulty, 0), 2))
+        raw.combat_difficulty = Int32(min(max(combatDifficulty, 0), 2))
+        raw.language = Int32(min(max(language, 0), LauncherModel.languageNames.count - 1))
+        raw.game = Int32(game == .fallout2 ? LAUNCHER_GAME_FALLOUT2 : LAUNCHER_GAME_FALLOUT1)
         return raw
     }
 
@@ -955,7 +1065,13 @@ final class LauncherModel: ObservableObject {
 
     /// A save on disk, as the launcher shows it.
     struct LauncherSave: Identifiable {
-        let id: Int
+        /// Game plus slot: unique across both games, and canonical slots
+        /// (SLOT01-SLOT10 only) make it unique within a game too.
+        let id: String
+        let game: FalloutGame
+        /// The exact folder this save was read from; deletion removes this
+        /// folder and no other.
+        let folder: URL
         let slot: Int
         let name: String
         let detail: String
@@ -988,6 +1104,9 @@ final class LauncherModel: ObservableObject {
     var launchSlot: Int?
 
     func refreshSaves() {
+        if !isInstalling {
+            LauncherModel.recoverInterruptedSaveImport(installDirectory: installDirectory)
+        }
         let known = saveFolders[selectedGame].flatMap {
             LauncherModel.hasSlots(in: $0) ? $0 : nil
         }
@@ -1000,7 +1119,7 @@ final class LauncherModel: ObservableObject {
             saveFolders.removeValue(forKey: selectedGame)
         }
 
-        let found = LauncherModel.readSaves(folder: folder)
+        let found = LauncherModel.readSaves(folder: folder, game: selectedGame)
 
         // A folder that cannot be listed for a moment is not an empty one: the
         // same game's list stands until it can be read again, and another
@@ -1016,24 +1135,47 @@ final class LauncherModel: ObservableObject {
         savesFolder = "\(folder?.path.replacingOccurrences(of: documents, with: "") ?? "no SAVEGAME") · \(saves.count)"
     }
 
+    /// Deletes exactly the folder the save was read from, for the game it
+    /// belongs to — never a canonical name rebuilt against whichever game
+    /// is selected now (M9).
     func delete(save: LauncherSave) {
-        if let root = saveFolders[selectedGame] ?? LauncherModel.saveFolder(installDirectory: installDirectory,
-                                                                            game: selectedGame,
-                                                                            known: nil) {
-            let folder = root.appendingPathComponent(String(format: "SLOT%02d", save.slot), isDirectory: true)
+        guard !isInstalling, LauncherModel.saveSlots.contains(save.slot) else {
+            return
+        }
+        let folder = save.folder.standardizedFileURL
+        let install = installDirectory(for: save.game).standardizedFileURL
+        guard folder.lastPathComponent.uppercased() == String(format: "SLOT%02d", save.slot),
+              folder.path.hasPrefix(install.path + "/") else {
+            errorMessage = "The save could not be removed."
+            return
+        }
 
-            do {
-                try FileManager.default.removeItem(at: folder)
-            } catch {
-                errorMessage = "The save could not be removed."
-                return
-            }
+        do {
+            try FileManager.default.removeItem(at: folder)
+        } catch {
+            errorMessage = "The save could not be removed."
+            return
         }
 
         // The save is gone from the list at once, so the row does not show it
         // again if the folder cannot be read for a moment.
-        saves = saves.filter { $0.slot != save.slot }
-        refreshSaves()
+        saves = saves.filter { $0.id != save.id }
+        if selectedGame == save.game {
+            refreshSaves()
+        }
+    }
+
+    /// Finishes or rolls back a save import the app stopped before it ended,
+    /// through the core's journal-aware recovery. Called before save
+    /// discovery, import, and backup so a surviving `.previous` copy is
+    /// restored — never deleted while it is the only copy (H4).
+    static func recoverInterruptedSaveImport(installDirectory: URL) {
+        if launcher_recover_saves(installDirectory.path) != 0 {
+            let message = String(cString: launcher_last_error())
+            LauncherLog.write(message.isEmpty
+                ? "could not recover an interrupted save import"
+                : "could not recover an interrupted save import: \(message)")
+        }
     }
 
     /// The folder the game writes its saves into. The game can leave an empty
@@ -1070,7 +1212,7 @@ final class LauncherModel: ObservableObject {
             includingPropertiesForKeys: nil,
             options: [.skipsHiddenFiles])
 
-        return (entries ?? []).contains { $0.lastPathComponent.uppercased().hasPrefix("SLOT") }
+        return (entries ?? []).contains { LauncherModel.canonicalSlotNumber($0.lastPathComponent) != nil }
     }
 
     /// The folders inside one, down to a depth and no further: the game's data
@@ -1086,7 +1228,13 @@ final class LauncherModel: ObservableObject {
 
         var result: [URL] = []
         for case let url as URL in enumerator {
-            guard (try? url.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true else {
+            // A crafted data folder must not turn discovery into an
+            // unbounded walk.
+            if result.count >= 512 {
+                break
+            }
+            let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+            guard values?.isDirectory == true, values?.isSymbolicLink != true else {
                 continue
             }
 
@@ -1121,37 +1269,55 @@ final class LauncherModel: ObservableObject {
     /// save, and converting one the engine cannot hold would trap.
     private static let saveSlots = 1...10
 
-    private static func readSaves(folder: URL?) -> [LauncherSave]? {
+    /// The slot a folder name means, or nil unless it is exactly the
+    /// canonical SLOT01-SLOT10 (any case). SLOT1 and SLOT001 are not saves:
+    /// accepting them gave several folders one identity and let deletion
+    /// remove a different folder from the one shown (M9).
+    static func canonicalSlotNumber(_ name: String) -> Int? {
+        let upper = name.uppercased()
+        guard upper.hasPrefix("SLOT"), upper.count == 6,
+              let number = Int(upper.dropFirst(4)),
+              saveSlots.contains(number),
+              upper == String(format: "SLOT%02d", number) else {
+            return nil
+        }
+        return number
+    }
+
+    private static func readSaves(folder: URL?, game: FalloutGame) -> [LauncherSave]? {
         guard let root = folder else {
             return []
         }
 
         guard let entries = try? FileManager.default.contentsOfDirectory(
             at: root,
-            includingPropertiesForKeys: [.contentModificationDateKey],
+            includingPropertiesForKeys: [.contentModificationDateKey, .isDirectoryKey, .isSymbolicLinkKey],
             options: [.skipsHiddenFiles]) else {
             return nil
         }
 
         var result: [LauncherSave] = []
+        var seenSlots: Set<Int> = []
         for entry in entries {
-            let folder = entry.lastPathComponent.uppercased()
-            guard folder.hasPrefix("SLOT"),
-                  let number = Int(folder.dropFirst(4)),
-                  LauncherModel.saveSlots.contains(number) else {
+            // Ten canonical slots exist; nothing beyond them can be a save.
+            if result.count >= saveSlots.count {
+                break
+            }
+            guard let slot = LauncherModel.canonicalSlotNumber(entry.lastPathComponent),
+                  !seenSlots.contains(slot) else {
                 continue
             }
-            let slot = number
-
-            let file = (try? FileManager.default.contentsOfDirectory(at: entry, includingPropertiesForKeys: nil))?.first {
-                $0.lastPathComponent.uppercased() == "SAVE.DAT"
+            let values = try? entry.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+            guard values?.isDirectory == true, values?.isSymbolicLink != true else {
+                continue
             }
 
             // The file is what makes a slot a save. A header that cannot be
             // read for a moment is read again next time rather than dropped.
-            guard let saveFile = file else {
+            guard let saveFile = LauncherModel.saveFile(in: entry) else {
                 continue
             }
+            seenSlots.insert(slot)
 
             let data = LauncherModel.readHead(of: saveFile, length: 91)
 
@@ -1169,7 +1335,8 @@ final class LauncherModel: ObservableObject {
                 + LauncherModel.saveDay.string(from: modified)
 
             // The game writes a PNG; the BMP an earlier build wrote is still
-            // read.
+            // read. Decoding is bounded, downsampled, cached and off the
+            // main thread in the view (M8); here only the URL is carried.
             let previewPNG = entry.appendingPathComponent("preview.png")
             let previewBMP = entry.appendingPathComponent("preview.bmp")
             let preview: URL?
@@ -1181,7 +1348,9 @@ final class LauncherModel: ObservableObject {
                 preview = nil
             }
 
-            result.append(LauncherSave(id: slot,
+            result.append(LauncherSave(id: "\(game.rawValue)-\(slot)",
+                                       game: game,
+                                       folder: entry,
                                        slot: slot,
                                        name: saveName.isEmpty ? character : saveName,
                                        detail: character,
@@ -1195,6 +1364,36 @@ final class LauncherModel: ObservableObject {
         }
 
         return result.sorted { $0.modified > $1.modified }
+    }
+
+    /// SAVE.DAT in a slot folder, found without listing an unbounded
+    /// directory: the usual names first, then a shallow scan capped at
+    /// 1024 entries for an unusual case spelling.
+    private static func saveFile(in folder: URL) -> URL? {
+        for name in ["SAVE.DAT", "save.dat", "Save.dat"] {
+            let candidate = folder.appendingPathComponent(name)
+            if FileManager.default.fileExists(atPath: candidate.path) {
+                return candidate
+            }
+        }
+        guard let enumerator = FileManager.default.enumerator(
+            at: folder,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles, .skipsSubdirectoryDescendants],
+            errorHandler: { _, _ in true }) else {
+            return nil
+        }
+        var scanned = 0
+        for case let url as URL in enumerator {
+            scanned += 1
+            if scanned > 1024 {
+                break
+            }
+            if url.lastPathComponent.uppercased() == "SAVE.DAT" {
+                return url
+            }
+        }
+        return nil
     }
 
     /// The part of SAVE.DAT the launcher reads, rather than the whole save: a
@@ -1216,17 +1415,36 @@ final class LauncherModel: ObservableObject {
         return String(decoding: bytes.prefix { $0 != 0 }, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    /// Sidecars already parsed, keyed by path and invalidated by size and
+    /// modification date, so a foreground refresh does not re-read them.
+    private static var sidecarCache: [String: (size: Int, modified: Date, played: String?, level: Int)] = [:]
+
     /// Time and level as the game wrote them. A save from before it kept them
-    /// has neither, said by the time being absent rather than `0:00`.
+    /// has neither, said by the time being absent rather than `0:00`. Only a
+    /// bounded prefix is ever read: a crafted VaultOS.json cannot hang or
+    /// exhaust the launcher on refresh (M8).
     private static func readSidecar(_ folder: URL) -> (played: String?, level: Int) {
         let file = folder.appendingPathComponent("VaultOS.json")
-        guard let data = try? Data(contentsOf: file),
-              let text = String(data: data, encoding: .utf8) else {
+        let values = try? file.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey, .isSymbolicLinkKey])
+        guard values?.isSymbolicLink != true else {
+            return (nil, 0)
+        }
+        let size = values?.fileSize ?? 0
+        let modified = values?.contentModificationDate ?? Date.distantPast
+        let cacheKey = file.path + "|" + LauncherLanguage.selected.rawValue
+        if let cached = sidecarCache[cacheKey], cached.size == size, cached.modified == modified {
+            return (cached.played, cached.level)
+        }
+
+        let limit = 64 * 1024
+        let data = LauncherModel.readHead(of: file, length: limit)
+        guard !data.isEmpty, let text = String(data: data, encoding: .utf8) else {
             return (nil, 0)
         }
 
-        let seconds = number(in: text, key: "playSeconds")
-        let level = number(in: text, key: "level")
+        // Sane bounds: a crafted sidecar cannot print absurd values.
+        let seconds = min(max(number(in: text, key: "playSeconds"), 0), 10 * 365 * 24 * 3600)
+        let level = min(max(number(in: text, key: "level"), 0), 999)
 
         // Minutes alone until the first hour, then tenths of an hour: 20.6 HRS
         // at 37 minutes past the twentieth hour, never a rounded 21.
@@ -1240,6 +1458,10 @@ final class LauncherModel: ObservableObject {
             played = String(format: "%d.%d ", hours, tenths) + L.t("HRS")
         }
 
+        if sidecarCache.count >= 64 {
+            sidecarCache.removeAll()
+        }
+        sidecarCache[cacheKey] = (size, modified, played, level)
         return (played, level)
     }
 
@@ -1261,6 +1483,11 @@ final class LauncherModel: ObservableObject {
             }
 
             if character.isNumber {
+                // More digits than any real value: stop rather than build
+                // an unbounded string.
+                if digits.count >= 12 {
+                    break
+                }
                 digits.append(character)
             } else if !digits.isEmpty {
                 break
@@ -1270,32 +1497,60 @@ final class LauncherModel: ObservableObject {
         return Int(digits) ?? 0
     }
 
-    func play(onPlay: () -> Void) {
-        play(onPlay: onPlay, loadSlot: nil)
+    @discardableResult
+    func play(onPlay: () -> Void) -> Bool {
+        return play(onPlay: onPlay, loadSlot: nil)
     }
 
-    func play(onPlay: () -> Void, loadSlot: Int?) {
-        guard install.installed == 1, !isInstalling else {
-            return
+    /// Starts the game if the options apply. The launcher music is stopped
+    /// only once success is known (and resumed if applying fails), so a
+    /// failed Play never leaves a silent launcher (L10). A second engine in
+    /// one process is refused outright (H1).
+    @discardableResult
+    func play(onPlay: () -> Void, loadSlot: Int?) -> Bool {
+        guard install.installed == 1, !isInstalling, !relaunchBlocked else {
+            return false
+        }
+        if let loadSlot = loadSlot, !LauncherModel.saveSlots.contains(loadSlot) {
+            return false
         }
         launchSlot = loadSlot
         importSummary = nil
         if applyOptions() {
             stopProgressUpdates()
+            LauncherMusic.shared.stop()
             onPlay()
+            return true
         }
+        launchSlot = nil
+        if !LauncherMusic.isMuted {
+            LauncherMusic.shared.playIfAvailable()
+        }
+        return false
     }
 
     func dismissError() {
         errorMessage = nil
     }
 
+    /// RESET ALL: every launcher setting for both games, as its warning
+    /// promises — per-game options (difficulties and tutorial flags
+    /// included, via optionNames), both games' control layouts in both
+    /// profiles, launcher-music mute, the update-check opt-out/skip and
+    /// the swipe hint. Game files and saves are untouched. The selected
+    /// game itself is kept; its language returns to the device default
+    /// through loadSettings' fallback.
     func resetEverything() {
         for game in FalloutGame.allCases {
             for name in LauncherModel.optionNames {
                 defaults.removeObject(forKey: LauncherModel.optionKey(name, for: game))
             }
         }
+        ControlLayout.resetEverything()
+        LauncherMusic.isMuted = false
+        defaults.removeObject(forKey: "launcher.updateCheckEnabled")
+        defaults.removeObject(forKey: "launcher.updateSkipped")
+        defaults.removeObject(forKey: "launcher.swipeHintShown")
 
         loadSettings(for: selectedGame)
         saveSettings(for: selectedGame)

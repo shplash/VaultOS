@@ -4,6 +4,12 @@
 # with their entry points, the right ARM64/iOS architecture, and a Fallout 2
 # framework that resolves its SDL symbols from the application. It covers the
 # build up to packaging, not whether either game boots on a device.
+#
+# Usage: verify-ipa.sh <path-to-ipa>
+#   The IPA path is taken as given (relative to the caller's directory). The
+#   repository checks resolve the repository root from this script's own
+#   location, so the script works from any working directory; set
+#   VAULTOS_REPO_ROOT to override that root.
 
 set -euo pipefail
 
@@ -12,6 +18,15 @@ if [ -z "$IPA" ] || [ ! -f "$IPA" ]; then
     echo "usage: $0 <path-to-ipa>" >&2
     exit 2
 fi
+
+# Repository root from the script location (.github/scripts/verify-ipa.sh),
+# not the caller's working directory.
+script_dir="$(cd "$(dirname "$0")" && pwd)"
+repo_root="${VAULTOS_REPO_ROOT:-$(cd "$script_dir/../.." && pwd)}"
+[ -d "$repo_root" ] || {
+    echo "verify-ipa: repository root $repo_root does not exist" >&2
+    exit 2
+}
 
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
@@ -23,6 +38,12 @@ fail() {
 
 note() {
     echo "verify-ipa: $*"
+}
+
+# Prints a plist value, or nothing when the key is absent, so a missing key
+# fails with the check's own message instead of PlistBuddy's.
+plist_get() {
+    /usr/libexec/PlistBuddy -c "Print :$2" "$1" 2>/dev/null || true
 }
 
 defined_symbols() {
@@ -87,8 +108,11 @@ check_platform() {
     local minos
     minos="$(awk '/minos/ { print $2; exit }' "$work/vtool.txt")"
     [ -n "$minos" ] || fail "$label has no minimum OS version"
-    awk -v have="$minos" -v want="14.0" 'BEGIN { exit (have + 0 < want + 0) }' \
-        || fail "$label targets iOS $minos, below the launcher's iOS 14.0"
+    # Exactly 14.0, not merely at least: a deployment target that drifts
+    # upward silently drops the iOS 14 devices the launcher promises to run
+    # on, and one that drifts down outruns the SwiftUI/file-importer floor.
+    [ "$minos" = "14.0" ] \
+        || fail "$label targets iOS $minos, not the launcher's iOS 14.0"
 
     echo "$minos"
 }
@@ -109,43 +133,83 @@ if [ -n "$(find "$work" -name '*.dSYM' -print -quit)" ]; then
     fail "the IPA contains debug symbols"
 fi
 
-exe_name="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Info.plist")"
+app_plist="$app/Info.plist"
+[ -f "$app_plist" ] || fail "the application bundle has no Info.plist"
+
+exe_name="$(plist_get "$app_plist" CFBundleExecutable)"
 [ -n "$exe_name" ] || fail "the application Info.plist has no CFBundleExecutable"
 
 # The two keys that put the app's Documents folder in the Files app and let a
 # document picker hand over a file: without them the folder never appears and
 # the picker delivers nothing outside LiveContainer.
-[ "$(/usr/libexec/PlistBuddy -c 'Print :UIFileSharingEnabled' "$app/Info.plist")" = "true" ] \
+[ "$(plist_get "$app_plist" UIFileSharingEnabled)" = "true" ] \
     || fail "the application does not expose its Documents folder (UIFileSharingEnabled missing)"
-[ "$(/usr/libexec/PlistBuddy -c 'Print :LSSupportsOpeningDocumentsInPlace' "$app/Info.plist")" = "true" ] \
+[ "$(plist_get "$app_plist" LSSupportsOpeningDocumentsInPlace)" = "true" ] \
     || fail "the application cannot open picked files (LSSupportsOpeningDocumentsInPlace missing)"
 
-identity="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Info.plist")"
+identity="$(plist_get "$app_plist" CFBundleIdentifier)"
 [ "$identity" = "com.shplash.vaultos" ] \
     || fail "the application bundle identifier is $identity"
 
-display_name="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleDisplayName' "$app/Info.plist")"
+display_name="$(plist_get "$app_plist" CFBundleDisplayName)"
 [ "$display_name" = "VaultOS" ] \
     || fail "the application display name is $display_name"
 
-app_version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Info.plist")"
+app_version="$(plist_get "$app_plist" CFBundleShortVersionString)"
 case "$app_version" in
     ''|*'$'*|*MACOSX_BUNDLE*) fail "the application version is $app_version" ;;
 esac
+printf '%s' "$app_version" | grep -Eq '^[0-9]+(\.[0-9]+){0,2}$' \
+    || fail "the application version $app_version is not a numeric bundle version"
 
-app_build="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$app/Info.plist")"
+app_build="$(plist_get "$app_plist" CFBundleVersion)"
 case "$app_build" in
     ''|*'$'*|*MACOSX_BUNDLE*) fail "the application build number is $app_build" ;;
 esac
+printf '%s' "$app_build" | grep -Eq '^[0-9]+(\.[0-9]+){0,2}$' \
+    || fail "the application build number $app_build is not numeric"
+
+# Keys the source Info.plist leaves to Xcode's injection from build settings
+# (DEPLOYMENT_TARGET, TARGETED_DEVICE_FAMILY "1,2", the AppIcon asset
+# catalog). Assert them in the final plist so a generator or toolchain change
+# that stops injecting them ships no further than here (B14).
+app_plist_minos="$(plist_get "$app_plist" MinimumOSVersion)"
+[ "$app_plist_minos" = "14.0" ] \
+    || fail "the application Info.plist MinimumOSVersion is '${app_plist_minos:-missing}', not 14.0"
+
+device_family="$(plist_get "$app_plist" UIDeviceFamily)"
+for family in 1 2; do
+    printf '%s\n' "$device_family" | grep -Eq "^[[:space:]]*$family[[:space:]]*$" \
+        || fail "the application Info.plist UIDeviceFamily does not include $family (iPhone and iPad): ${device_family:-missing}"
+done
+
+supported_platforms="$(plist_get "$app_plist" CFBundleSupportedPlatforms)"
+printf '%s\n' "$supported_platforms" | grep -Eq '^[[:space:]]*iPhoneOS[[:space:]]*$' \
+    || fail "the application Info.plist CFBundleSupportedPlatforms does not include iPhoneOS: ${supported_platforms:-missing}"
+
+icon_name="$(plist_get "$app_plist" CFBundleIconName)"
+[ "$icon_name" = "AppIcon" ] \
+    || fail "the application Info.plist CFBundleIconName is '${icon_name:-missing}', not AppIcon"
+
+# UIRequiredDeviceCapabilities is only checked when present: Xcode may or may
+# not inject it, but if it does, it must not exclude the arm64 devices the
+# binary is built for.
+required_capabilities="$(plist_get "$app_plist" UIRequiredDeviceCapabilities)"
+if [ -n "$required_capabilities" ]; then
+    printf '%s\n' "$required_capabilities" | grep -Eq '^[[:space:]]*arm64[[:space:]]*$' \
+        || fail "the application Info.plist UIRequiredDeviceCapabilities does not include arm64: $required_capabilities"
+fi
+
+note "application Info.plist: MinimumOSVersion 14.0, UIDeviceFamily 1+2, iPhoneOS, AppIcon"
 
 note "application identity: $identity, version $app_version ($app_build)"
 
 # Both engine adapters have to reject the (Object*)-1 the interface parks in the
 # hand slots. The Fallout 1 one was missed once and it cost a crash on the main
 # menu; this keeps it from being removed again by accident.
-grep -q 'reinterpret_cast<fallout::Object\*>(-1)' os/ios/engine/engine_fallout1.cc \
+grep -q 'reinterpret_cast<fallout::Object\*>(-1)' "$repo_root/os/ios/engine/engine_fallout1.cc" \
     || fail "the Fallout 1 adapter does not guard the interface's -1 hand slot"
-grep -q 'reinterpret_cast<fallout::Object\*>(-1)' os/ios/engine/engine_fallout2.cc \
+grep -q 'reinterpret_cast<fallout::Object\*>(-1)' "$repo_root/os/ios/engine/engine_fallout2.cc" \
     || fail "the Fallout 2 adapter does not guard the interface's -1 hand slot"
 
 binary="$app/$exe_name"
@@ -199,13 +263,74 @@ if [ ! -f "$framework_info" ]; then
 fi
 [ -f "$framework_info" ] || fail "the Fallout 2 framework has no Info.plist"
 
-[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$framework_info")" = "Fallout2Engine" ] \
+[ "$(plist_get "$framework_info" CFBundleExecutable)" = "Fallout2Engine" ] \
     || fail "the Fallout 2 framework Info.plist has the wrong CFBundleExecutable"
-[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundlePackageType' "$framework_info")" = "FMWK" ] \
+[ "$(plist_get "$framework_info" CFBundlePackageType)" = "FMWK" ] \
     || fail "the Fallout 2 framework is not packaged as a framework"
+framework_plist_minos="$(plist_get "$framework_info" MinimumOSVersion)"
+[ "$framework_plist_minos" = "14.0" ] \
+    || fail "the Fallout 2 framework Info.plist MinimumOSVersion is '${framework_plist_minos:-missing}', not 14.0"
 
 framework_minos="$(check_platform "$framework_binary" "the Fallout 2 framework")"
 note "framework minimum iOS: $framework_minos"
+
+# --- Install name, runpath and signature state ------------------------------
+#
+# The framework is dlopen'ed from the application's Frameworks folder, so its
+# install name must be the @rpath one CMake asks for (INSTALL_NAME_DIR
+# "@rpath") and the application must carry the matching runpath. The IPA is
+# unsigned by design for sideload resigning: no provisioning profile and no
+# signing identity may sneak in. otool/codesign are skipped gracefully where
+# they are unavailable (non-macOS), rather than failing the whole check.
+
+if command -v otool >/dev/null 2>&1; then
+    install_name="$(otool -D "$framework_binary" | tail -n 1)"
+    [ "$install_name" = "@rpath/Fallout2Engine.framework/Fallout2Engine" ] \
+        || fail "the Fallout 2 framework install name is '$install_name', not @rpath/Fallout2Engine.framework/Fallout2Engine"
+
+    otool -L "$framework_binary" > "$work/f2-otool-L.txt"
+    grep -q '@rpath/Fallout2Engine.framework/Fallout2Engine' "$work/f2-otool-L.txt" \
+        || fail "the Fallout 2 framework does not reference itself by its @rpath install name"
+
+    otool -l "$binary" > "$work/app-otool-l.txt"
+    grep -q '@executable_path/Frameworks' "$work/app-otool-l.txt" \
+        || fail "the application executable has no @executable_path/Frameworks runpath"
+
+    # The framework is loaded with dlopen, never linked: a load command for it
+    # in the executable would change when (and whether) the second engine's
+    # globals come alive.
+    otool -L "$binary" > "$work/app-otool-L.txt"
+    if grep -q 'Fallout2Engine' "$work/app-otool-L.txt"; then
+        fail "the application executable links the Fallout 2 framework instead of dlopen'ing it"
+    fi
+    note "install name: @rpath/Fallout2Engine.framework/Fallout2Engine, application runpath covers Frameworks/"
+else
+    note "otool unavailable: install name and runpath checks skipped"
+fi
+
+[ ! -e "$app/embedded.mobileprovision" ] \
+    || fail "the application bundle contains a provisioning profile; the IPA must ship unsigned"
+
+if command -v codesign >/dev/null 2>&1; then
+    for signed in "$app" "$framework"; do
+        # codesign -dv exits non-zero for a wholly unsigned bundle and prints
+        # Authority=/TeamIdentifier= lines for a really signed one. A
+        # linker-added ad-hoc signature (Signature=adhoc, no authority) is
+        # still unsigned for distribution purposes and is accepted.
+        signature_info="$(codesign -dv "$signed" 2>&1 || true)"
+        if printf '%s\n' "$signature_info" | grep -q '^Authority='; then
+            fail "$(basename "$signed") is signed with an identity; the IPA must ship unsigned"
+        fi
+        team_id="$(printf '%s\n' "$signature_info" | sed -n 's/^TeamIdentifier=//p' | head -n 1)"
+        case "$team_id" in
+            ''|'not set') ;;
+            *) fail "$(basename "$signed") carries TeamIdentifier $team_id; the IPA must ship unsigned" ;;
+        esac
+    done
+    note "signature: no signing identity or provisioning profile (unsigned by design)"
+else
+    note "codesign unavailable: signature checks skipped"
+fi
 
 defined_symbols "$framework_binary" > "$work/f2-defined.txt"
 exported_symbols "$framework_binary" > "$work/f2-exported.txt"
@@ -295,6 +420,46 @@ for artwork in fallout1.webp fallout2.jpeg; do
 done
 note "artwork: both game stills are bundled"
 
+# --- Privacy manifest, fonts, music and icon --------------------------------
+#
+# The launcher uses UserDefaults, an Apple required-reason API, so the bundle
+# must carry PrivacyInfo.xcprivacy (B6). It lands at the bundle root (or under
+# Resources/ in a versioned layout); either is accepted, a copy inside the
+# framework is not the application's manifest and does not count.
+if [ ! -f "$app/PrivacyInfo.xcprivacy" ] && [ ! -f "$app/Resources/PrivacyInfo.xcprivacy" ]; then
+    fail "the application bundle is missing PrivacyInfo.xcprivacy"
+fi
+note "privacy manifest: PrivacyInfo.xcprivacy is bundled"
+
+# Every font and music file in the repository is bundled by glob in
+# CMakeLists.txt (assets/fonts/*, assets/audio/*.mp3) and looked up by name
+# at runtime (Anton-Regular.ttf via UIAppFonts, "intro music.mp3" as the
+# launcher theme), so each one has to be in the bundle under its own name.
+# Deriving the list from the repository keeps this check honest when a track
+# or font is added.
+font_count=0
+for font in "$repo_root"/assets/fonts/*.ttf "$repo_root"/assets/fonts/*.otf; do
+    [ -f "$font" ] || continue
+    name="$(basename "$font")"
+    [ -f "$app/$name" ] || fail "the application bundle is missing the font $name"
+    font_count=$((font_count + 1))
+done
+[ "$font_count" -gt 0 ] || fail "the repository holds no fonts to check"
+
+music_count=0
+for track in "$repo_root"/assets/audio/*.mp3; do
+    [ -f "$track" ] || continue
+    name="$(basename "$track")"
+    [ -f "$app/$name" ] || fail "the application bundle is missing the music track $name"
+    music_count=$((music_count + 1))
+done
+[ "$music_count" -gt 0 ] || fail "the repository holds no music tracks to check"
+note "fonts and music: $font_count font(s) and $music_count track(s) are bundled"
+
+# The compiled asset catalog is what carries the AppIcon the plist names.
+[ -f "$app/Assets.car" ] \
+    || fail "the application bundle is missing Assets.car (the compiled AppIcon catalog)"
+
 # --- Bundled notices --------------------------------------------------------
 
 # The licences the app carries ask for their text to travel with it, so every
@@ -304,7 +469,7 @@ notices="$app/Notices"
 [ -d "$notices" ] || fail "the application bundle has no Notices folder"
 
 notice_count=0
-for source in os/ios/Notices/*; do
+for source in "$repo_root"/os/ios/Notices/*; do
     [ -f "$source" ] || continue
     name="$(basename "$source")"
     [ -f "$notices/$name" ] || fail "the application bundle is missing the notice $name"

@@ -39,8 +39,11 @@ body:
   - type: input
     id: version
     attributes:
-      label: VaultOS version
-      placeholder: 1.0 (109), shown on the INFO page
+      label: VaultOS version and build
+      description: >-
+        Open the INFO page in VaultOS: the version and build number are shown
+        at the top of that page. Copy both here.
+      placeholder: Version and build from the top of the INFO page
 
   - type: dropdown
     id: game

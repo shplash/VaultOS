@@ -3,6 +3,8 @@
 #include <stdio.h>
 #include <string.h>
 
+#include <SDL.h>
+
 #include "color.h"
 #include "cycle.h"
 #include "debug.h"
@@ -27,6 +29,26 @@ namespace fallout {
 int gMovieCurrent = -1;
 
 static char* gameMovieBuildSubtitlesFilePath(char* movieFilePath);
+
+// The language setting is interpolated into art/text paths. Only a single
+// plain path component is accepted; anything else (separators, "..", an
+// over-long value) falls back to English instead of escaping the folder or
+// truncating the path into a different file.
+static const char* gameMovieLanguage()
+{
+    const char* language = settings.system.language.c_str();
+    if (language == nullptr || language[0] == '\0' || strlen(language) > 32) {
+        return ENGLISH;
+    }
+    for (const char* c = language; *c != '\0'; c++) {
+        const bool plain = (*c >= 'a' && *c <= 'z') || (*c >= 'A' && *c <= 'Z')
+            || (*c >= '0' && *c <= '9') || *c == '_' || *c == '-';
+        if (!plain) {
+            return ENGLISH;
+        }
+    }
+    return language;
+}
 
 // 0x50352A
 static const float flt_50352A = 0.032258064f;
@@ -139,24 +161,32 @@ int gameMoviesSave(File* stream)
 // 0x44E690
 int gameMoviePlay(int movie, int flags)
 {
+    if (movie < 0 || movie >= MOVIE_COUNT) {
+        return -1;
+    }
+
     gGameMovieIsPlaying = true;
+    gMovieCurrent = -1;
 
     const char* movieFileName = gMovieFileNames[movie];
     debugPrint("\nPlaying movie: %s\n", movieFileName);
 
-    const char* language = settings.system.language.c_str();
+    const char* language = gameMovieLanguage();
     char movieFilePath[COMPAT_MAX_PATH];
-    int movieFileSize;
+    movieFilePath[0] = '\0';
+    int movieFileSize = 0;
     bool movieFound = false;
 
     if (compat_stricmp(language, ENGLISH) != 0) {
-        snprintf(movieFilePath, sizeof(movieFilePath), "art\\%s\\cuts\\%s", language, gMovieFileNames[movie]);
-        movieFound = dbGetFileSize(movieFilePath, &movieFileSize) == 0;
+        int written = snprintf(movieFilePath, sizeof(movieFilePath), "art\\%s\\cuts\\%s", language, gMovieFileNames[movie]);
+        movieFound = written >= 0 && (size_t)written < sizeof(movieFilePath)
+            && dbGetFileSize(movieFilePath, &movieFileSize) == 0;
     }
 
     if (!movieFound) {
-        snprintf(movieFilePath, sizeof(movieFilePath), "art\\cuts\\%s", gMovieFileNames[movie]);
-        movieFound = dbGetFileSize(movieFilePath, &movieFileSize) == 0;
+        int written = snprintf(movieFilePath, sizeof(movieFilePath), "art\\cuts\\%s", gMovieFileNames[movie]);
+        movieFound = written >= 0 && (size_t)written < sizeof(movieFilePath)
+            && dbGetFileSize(movieFilePath, &movieFileSize) == 0;
     }
 
     if (!movieFound) {
@@ -177,7 +207,12 @@ int gameMoviePlay(int movie, int flags)
         0,
         WINDOW_MODAL);
     if (win == -1) {
+        if (gGameMovieFaded) {
+            paletteFadeTo(_cmap);
+            gGameMovieFaded = false;
+        }
         gGameMovieIsPlaying = false;
+        gMovieCurrent = -1;
         return -1;
     }
 
@@ -206,8 +241,8 @@ int gameMoviePlay(int movie, int flags)
 
     movieSetFlags(v1);
 
-    int oldTextColor;
-    int oldFont;
+    int oldTextColor = 0;
+    int oldFont = 0;
     if (subtitlesEnabled) {
         const char* subtitlesPaletteFilePath;
         if (gMoviePaletteFilePaths[movie] != nullptr) {
@@ -225,55 +260,84 @@ int gameMoviePlay(int movie, int flags)
         windowSetFont(101);
     }
 
-    bool cursorWasHidden = cursorIsHidden();
-    if (cursorWasHidden) {
-        gameMouseSetCursor(MOUSE_CURSOR_NONE);
-        mouseShowCursor();
-    }
+    // Cursor save/restore is symmetric: whatever visibility the movie was
+    // entered with is the visibility it is left with.
+    const bool cursorWasHidden = cursorIsHidden();
 
-    while (mouseGetEvent() != 0) {
+    // Drain everything that was already queued (the tap/key/gesture that
+    // launched the movie) so it cannot skip the first frame. Bounded, so a
+    // stuck queue cannot hang here.
+    for (int drained = 0; drained < 256 && mouseGetEvent() != 0; drained++) {
         _mouse_info();
     }
+    for (int drained = 0; drained < 256 && inputGetInput() != -1; drained++) {
+    }
+    {
+        Gesture gesture;
+        for (int drained = 0; drained < 256 && touch_get_gesture(&gesture); drained++) {
+        }
+    }
 
+    gameMouseSetCursor(MOUSE_CURSOR_NONE);
     mouseHideCursor();
     colorCycleDisable();
 
     movieEffectsLoad(movieFilePath);
 
     _zero_vid_mem();
-    _movieRun(win, movieFilePath);
+    const bool movieStarted = _movieRun(win, movieFilePath) == 0 && _moviePlaying() != 0;
 
+    // Skip grace period, mirroring Fallout 1: input in the first 300 ms is
+    // drained and ignored, so the launching tap cannot skip the movie. The
+    // wait also yields instead of busy-polling.
+    const Uint32 movieStartTicks = SDL_GetTicks();
     int v11 = 0;
-    int buttons;
-    do {
-        if (!_moviePlaying() || _game_user_wants_to_quit || inputGetInput() != -1) {
+    int buttons = 0;
+    while (movieStarted && _moviePlaying() && !_game_user_wants_to_quit) {
+        const bool inGrace = SDL_GetTicks() - movieStartTicks < 300;
+
+        const int keyCode = inputGetInput();
+        if (!inGrace && keyCode != -1) {
             break;
         }
 
         Gesture gesture;
-        if (touch_get_gesture(&gesture) && gesture.state == kEnded) {
+        if (touch_get_gesture(&gesture) && !inGrace && gesture.state == kEnded) {
             break;
         }
 
         int x;
         int y;
         _mouse_get_raw_state(&x, &y, &buttons);
+        if (!inGrace) {
+            v11 |= buttons;
+            // A press followed by its release skips, as before.
+            if (((v11 & 1) != 0 || (v11 & 2) != 0)
+                && (buttons & 1) == 0 && (buttons & 2) == 0) {
+                break;
+            }
+        }
 
-        v11 |= buttons;
-    } while (((v11 & 1) == 0 && (v11 & 2) == 0) || (buttons & 1) != 0 || (buttons & 2) != 0);
+        SDL_Delay(5);
+    }
 
     _movieStop();
     _moviefx_stop();
     _movieUpdate();
     paletteSetEntries(gPaletteBlack);
 
-    gGameMoviesSeen[movie] = 1;
+    // Only a movie that actually started counts as seen.
+    if (movieStarted) {
+        gGameMoviesSeen[movie] = 1;
+    }
 
     colorCycleEnable();
 
     gameMouseSetCursor(MOUSE_CURSOR_ARROW);
 
-    if (!cursorWasHidden) {
+    if (cursorWasHidden) {
+        mouseHideCursor();
+    } else {
         mouseShowCursor();
     }
 
@@ -330,6 +394,9 @@ void gameMovieFadeOut()
 // 0x44EB04
 bool gameMovieIsSeen(int movie)
 {
+    if (movie < 0 || movie >= MOVIE_COUNT) {
+        return false;
+    }
     return gGameMoviesSeen[movie] == 1;
 }
 
@@ -342,21 +409,44 @@ bool gameMovieIsPlaying()
 // 0x44EB1C
 static char* gameMovieBuildSubtitlesFilePath(char* movieFilePath)
 {
-    char* path = movieFilePath;
+    gGameMovieSubtitlesFilePath[0] = '\0';
+    if (movieFilePath == nullptr || movieFilePath[0] == '\0') {
+        return gGameMovieSubtitlesFilePath;
+    }
 
-    char* separator = strrchr(path, '\\');
+    const char* path = movieFilePath;
+
+    const char* separator = strrchr(path, '\\');
     if (separator != nullptr) {
         path = separator + 1;
     }
+    if (path[0] == '\0') {
+        return gGameMovieSubtitlesFilePath;
+    }
 
-    snprintf(gGameMovieSubtitlesFilePath, sizeof(gGameMovieSubtitlesFilePath), "text\\%s\\cuts\\%s", settings.system.language.c_str(), path);
+    int written = snprintf(gGameMovieSubtitlesFilePath, sizeof(gGameMovieSubtitlesFilePath),
+        "text\\%s\\cuts\\%s", gameMovieLanguage(), path);
+    if (written < 0 || (size_t)written >= sizeof(gGameMovieSubtitlesFilePath)) {
+        gGameMovieSubtitlesFilePath[0] = '\0';
+        return gGameMovieSubtitlesFilePath;
+    }
 
-    char* pch = strrchr(gGameMovieSubtitlesFilePath, '.');
-    if (*pch != '\0') {
+    // Strip the extension only if the dot is in the final component, and
+    // append the subtitle extension with a bounded write: no null strrchr
+    // dereference and no write past the buffer on a truncated path.
+    char* component = strrchr(gGameMovieSubtitlesFilePath, '\\');
+    component = component != nullptr ? component + 1 : gGameMovieSubtitlesFilePath;
+    char* pch = strrchr(component, '.');
+    if (pch != nullptr && pch != component) {
         *pch = '\0';
     }
 
-    strcpy(gGameMovieSubtitlesFilePath + strlen(gGameMovieSubtitlesFilePath), ".SVE");
+    const size_t length = strlen(gGameMovieSubtitlesFilePath);
+    written = snprintf(gGameMovieSubtitlesFilePath + length,
+        sizeof(gGameMovieSubtitlesFilePath) - length, ".SVE");
+    if (written < 0 || (size_t)written >= sizeof(gGameMovieSubtitlesFilePath) - length) {
+        gGameMovieSubtitlesFilePath[0] = '\0';
+    }
 
     return gGameMovieSubtitlesFilePath;
 }

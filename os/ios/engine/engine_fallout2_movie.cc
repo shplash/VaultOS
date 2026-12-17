@@ -186,6 +186,42 @@ static File* _alphaHandle;
 // 0x638EC0
 static unsigned char* _alphaBuf;
 
+// Capacity of _alphaBuf. The alpha file declares a size per frame; without
+// tracking capacity a later, larger size overflowed the first allocation.
+static size_t _alphaBufCapacity = 0;
+
+// Sanity cap for file-declared alpha frame sizes.
+static const int kMovieAlphaMaxSize = 64 * 1024 * 1024;
+
+// Checked width*height byte count, 0 when the geometry is invalid or the
+// product would overflow.
+static size_t movieCheckedByteCount(int width, int height)
+{
+    if (width <= 0 || height <= 0) {
+        return 0;
+    }
+    const size_t w = (size_t)width;
+    const size_t h = (size_t)height;
+    if (w > (size_t)-1 / h) {
+        return 0;
+    }
+    return w * h;
+}
+
+// True when the movie rect lies fully inside the window.
+static bool movieRectFitsWindow(int win, int x, int y, int width, int height)
+{
+    if (win == -1 || x < 0 || y < 0 || width <= 0 || height <= 0) {
+        return false;
+    }
+    const int windowWidth = windowGetWidth(win);
+    const int windowHeight = windowGetHeight(win);
+    if (windowWidth <= 0 || windowHeight <= 0) {
+        return false;
+    }
+    return x <= windowWidth - width && y <= windowHeight - height;
+}
+
 static unsigned char* MVE_lastBuffer = nullptr;
 
 static bool gMovieFitted = false;
@@ -193,7 +229,7 @@ static bool gMovieFitted = false;
 // 0x4865FC
 static void* movieMallocImpl(size_t size)
 {
-    return internal_malloc_safe(size, __FILE__, __LINE__); // "..\\int\\MOVIE.C", 209
+    return internal_malloc_safe(size != 0 ? size : 1, __FILE__, __LINE__); // "..\\int\\MOVIE.C", 209
 }
 
 // 0x486614
@@ -205,20 +241,38 @@ static void movieFreeImpl(void* ptr)
 // 0x48662C
 static bool movieReadImpl(void* handle, void* buf, int count)
 {
+    if (handle == nullptr || buf == nullptr || count < 0) {
+        return false;
+    }
     return fileRead(buf, 1, count, (File*)handle) == count;
 }
 
 static void movieDrawFitted(unsigned char* pixels, int src_width, int src_height, int src_x, int src_y, int dst_width, int dst_height)
 {
-    if (gSdlSurface == nullptr || gSdlTextureSurface == nullptr
+    if (pixels == nullptr || gSdlSurface == nullptr || gSdlTextureSurface == nullptr
         || src_width <= 0 || src_height <= 0
-        || dst_width <= 0 || dst_height <= 0) {
+        || dst_width <= 0 || dst_height <= 0
+        || src_x < 0 || src_y < 0
+        || dst_width > src_width - src_x
+        || dst_height > src_height - src_y) {
         return;
     }
 
     const int screenWidth = gSdlSurface->w;
     const int screenHeight = gSdlSurface->h;
-    const int margin = (gMovieFlags & MOVIE_EXTENDED_FLAG_0x10) != 0 ? _subtitleH : 0;
+    if (screenWidth <= 0 || screenHeight <= 0 || gSdlSurface->pitch < screenWidth) {
+        return;
+    }
+    // Margin from the same subtitle row rect the renderer uses, computed
+    // now, instead of last frame's _subtitleH (one-frame margin lag).
+    int margin = 0;
+    if ((gMovieFlags & MOVIE_EXTENDED_FLAG_0x10) != 0) {
+        const MovieSubtitleRect row = movieSubtitleRect(screenWidth, screenHeight, fontGetLineHeight());
+        margin = row.height > 0 ? row.height : 0;
+        if (margin >= screenHeight) {
+            margin = 0;
+        }
+    }
 
     int fitHeight = screenHeight - margin;
     if (fitHeight < 1) {
@@ -226,10 +280,16 @@ static void movieDrawFitted(unsigned char* pixels, int src_width, int src_height
     }
 
     int drawWidth = screenWidth;
-    int drawHeight = screenWidth * src_height / src_width;
+    int drawHeight = (int)((long long)screenWidth * src_height / src_width);
     if (drawHeight > fitHeight) {
         drawHeight = fitHeight;
-        drawWidth = fitHeight * src_width / src_height;
+        drawWidth = (int)((long long)fitHeight * src_width / src_height);
+    }
+    if (drawWidth > screenWidth) {
+        drawWidth = screenWidth;
+    }
+    if (drawHeight > fitHeight) {
+        drawHeight = fitHeight;
     }
 
     if (drawWidth < 1 || drawHeight < 1) {
@@ -244,12 +304,16 @@ static void movieDrawFitted(unsigned char* pixels, int src_width, int src_height
     }
 
     unsigned char* screen = (unsigned char*)gSdlSurface->pixels;
-    const unsigned char* source = pixels + src_width * src_y + src_x;
+    if (screen == nullptr) {
+        SDL_UnlockSurface(gSdlSurface);
+        return;
+    }
+    const unsigned char* source = pixels + (size_t)src_width * src_y + src_x;
     for (int y = 0; y < drawHeight; y++) {
-        const unsigned char* sourceRow = source + (y * dst_height / drawHeight) * src_width;
-        unsigned char* destRow = screen + gSdlSurface->pitch * (drawY + y) + drawX;
+        const unsigned char* sourceRow = source + (size_t)((long long)y * dst_height / drawHeight) * src_width;
+        unsigned char* destRow = screen + (size_t)gSdlSurface->pitch * (drawY + y) + drawX;
         for (int x = 0; x < drawWidth; x++) {
-            destRow[x] = sourceRow[x * dst_width / drawWidth];
+            destRow[x] = sourceRow[(int)((long long)x * dst_width / drawWidth)];
         }
     }
 
@@ -266,6 +330,11 @@ static void movieDrawFitted(unsigned char* pixels, int src_width, int src_height
 // 0x486654
 static void movieDirectImpl(unsigned char* pixels, int src_width, int src_height, int src_x, int src_y, int dst_width, int dst_height, int dst_x, int dst_y)
 {
+    if (pixels == nullptr || src_width <= 0 || src_height <= 0
+        || dst_width <= 0 || dst_height <= 0 || src_x < 0 || src_y < 0) {
+        return;
+    }
+
     int v14;
     int v15;
 
@@ -331,13 +400,17 @@ static void movieDirectImpl(unsigned char* pixels, int src_width, int src_height
 // 0x486900
 static void movieBufferedImpl(unsigned char* pixels, int src_width, int src_height, int src_x, int src_y, int dst_width, int dst_height, int dst_x, int dst_y)
 {
-    if (gMovieWindow == -1) {
+    if (gMovieWindow == -1 || pixels == nullptr
+        || src_width <= 0 || src_height <= 0
+        || dst_width <= 0 || dst_height <= 0) {
         return;
     }
 
     _lastMovieBW = src_width;
     MVE_lastBuffer = pixels;
-    _lastMovieBH = src_width;
+    // Frame height, not width: cleanup allocates/copies BW*BH from the MVE
+    // frame buffer, so recording the width here over-read it.
+    _lastMovieBH = src_height;
     _lastMovieW = dst_width;
     _lastMovieH = dst_height;
     _lastMovieX = src_x;
@@ -345,8 +418,11 @@ static void movieBufferedImpl(unsigned char* pixels, int src_width, int src_heig
     _lastMovieSX = src_x;
     _lastMovieSY = src_y;
 
-    MovieBlitFunc* func = gMovieBlitFuncs[_movieAlphaFlag][_movieScaleFlag][_movieSubRectFlag];
-    if (func(gMovieWindow, pixels, src_width, src_height, src_width) != 0) {
+    MovieBlitFunc* func = gMovieBlitFuncs[_movieAlphaFlag != 0 ? 1 : 0]
+                                         [_movieScaleFlag != 0 ? 1 : 0]
+                                         [_movieSubRectFlag ? 1 : 0];
+    if (func != nullptr
+        && func(gMovieWindow, pixels, src_width, src_height, src_width) != 0) {
         windowRefreshRect(gMovieWindow, &_movieRect);
     }
 }
@@ -354,12 +430,23 @@ static void movieBufferedImpl(unsigned char* pixels, int src_width, int src_heig
 // 0x486B68
 int _movieScaleSubRect(int win, unsigned char* data, int width, int height, int pitch)
 {
-    int windowWidth = windowGetWidth(win);
-    unsigned char* windowBuffer = windowGetBuffer(win) + windowWidth * _movieY + _movieX;
-    if (width * 4 / 3 > _movieW) {
+    if (data == nullptr || width <= 0 || height <= 0 || pitch < width
+        || !movieRectFitsWindow(win, _movieX, _movieY, _movieW, _movieH)
+        || height > _movieH
+        || windowGetBuffer(win) == nullptr) {
         gMovieFlags |= 0x01;
         return 0;
     }
+
+    int windowWidth = windowGetWidth(win);
+    // Bytes actually written per row: 4 per 3 input bytes plus the remainder.
+    const long long writtenWidth = (long long)(width / 3) * 4 + (width - (width / 3) * 3);
+    if (writtenWidth > _movieW || writtenWidth > windowWidth - _movieX) {
+        gMovieFlags |= 0x01;
+        return 0;
+    }
+
+    unsigned char* windowBuffer = windowGetBuffer(win) + (size_t)windowWidth * _movieY + _movieX;
 
     int v1 = width / 3;
     for (int y = 0; y < height; y++) {
@@ -404,17 +491,35 @@ int _movieScaleWindowAlpha(int win, unsigned char* data, int width, int height, 
 // 0x486C80
 int _blitAlpha(int win, unsigned char* data, int width, int height, int pitch)
 {
+    if (data == nullptr || _alphaWindowBuf == nullptr || _alphaBuf == nullptr
+        || width <= 0 || height <= 0 || pitch < width
+        || width > _movieW || height > _movieH
+        || !movieRectFitsWindow(win, _movieX, _movieY, _movieW, _movieH)
+        || windowGetBuffer(win) == nullptr) {
+        gMovieFlags |= 0x01;
+        return 0;
+    }
+
     int windowWidth = windowGetWidth(win);
     unsigned char* windowBuffer = windowGetBuffer(win);
-    _alphaBltBuf(data, width, height, pitch, _alphaWindowBuf, _alphaBuf, windowBuffer + windowWidth * _movieY + _movieX, windowWidth);
+    _alphaBltBuf(data, width, height, pitch, _alphaWindowBuf, _alphaBuf, windowBuffer + (size_t)windowWidth * _movieY + _movieX, windowWidth);
     return 1;
 }
 
 // 0x486CD4
 int _movieScaleWindow(int win, unsigned char* data, int width, int height, int pitch)
 {
+    if (data == nullptr || width <= 0 || height <= 0 || pitch < width
+        || windowGetBuffer(win) == nullptr) {
+        gMovieFlags |= 1;
+        return 0;
+    }
+
     int windowWidth = windowGetWidth(win);
-    if (width != 3 * windowWidth / 4) {
+    int windowHeight = windowGetHeight(win);
+    if (windowWidth <= 0 || height > windowHeight
+        || width != 3 * windowWidth / 4
+        || (width / 3) * 4 > windowWidth) {
         gMovieFlags |= 1;
         return 0;
     }
@@ -426,7 +531,9 @@ int _movieScaleWindow(int win, unsigned char* data, int width, int height, int p
             unsigned int value = data[0];
             value |= data[1] << 8;
             value |= data[2] << 16;
-            value |= data[3] << 24;
+            // Duplicate the third byte (as _movieScaleSubRect does) instead
+            // of reading data[3], which is one past the row at the end.
+            value |= data[2] << 24;
 
             *(unsigned int*)windowBuffer = value;
 
@@ -434,6 +541,7 @@ int _movieScaleWindow(int win, unsigned char* data, int width, int height, int p
             data += 3;
         }
         data += pitch - width;
+        windowBuffer += windowWidth - scaledWidth * 4;
     }
 
     return 1;
@@ -442,18 +550,35 @@ int _movieScaleWindow(int win, unsigned char* data, int width, int height, int p
 // 0x486D84
 int _blitNormal(int win, unsigned char* data, int width, int height, int pitch)
 {
+    if (data == nullptr || width <= 0 || height <= 0 || pitch < width
+        || !movieRectFitsWindow(win, _movieX, _movieY, _movieW, _movieH)
+        || windowGetBuffer(win) == nullptr) {
+        gMovieFlags |= 0x01;
+        return 0;
+    }
+
     int windowWidth = windowGetWidth(win);
     unsigned char* windowBuffer = windowGetBuffer(win);
-    _drawScaled(windowBuffer + windowWidth * _movieY + _movieX, _movieW, _movieH, windowWidth, data, width, height, pitch);
+    _drawScaled(windowBuffer + (size_t)windowWidth * _movieY + _movieX, _movieW, _movieH, windowWidth, data, width, height, pitch);
     return 1;
 }
 
 // 0x486DDC
 static void movieSetPaletteEntriesImpl(unsigned char* palette, int start, int end)
 {
-    if (end != 0) {
-        gMovieSetPaletteEntriesProc(palette + start * 3, start, end + start - 1);
+    if (palette == nullptr || gMovieSetPaletteEntriesProc == nullptr || end <= 0) {
+        return;
     }
+    if (start < 0) {
+        start = 0;
+    }
+    if (start > 255) {
+        return;
+    }
+    if (end > 256 - start) {
+        end = 256 - start;
+    }
+    gMovieSetPaletteEntriesProc(palette + start * 3, start, end + start - 1);
 }
 
 // initMovie
@@ -462,43 +587,60 @@ void movieInit()
 {
     MveSetMemory(movieMallocImpl, movieFreeImpl);
     MveSetPalette(movieSetPaletteEntriesImpl);
-    MveSetScreenSize(screenGetWidth(), screenGetHeight());
+    MveSetScreenSize(screenGetWidth() > 0 ? screenGetWidth() : 640,
+        screenGetHeight() > 0 ? screenGetHeight() : 480);
     MveSetIO(movieReadImpl);
 }
 
 // 0x486E98
 static void _cleanupMovie(int a1)
 {
-    if (!_running) {
-        return;
-    }
+    const bool wasRunning = _running != 0;
 
-    int frame;
-    int dropped;
-    MVE_rmFrameCounts(&frame, &dropped);
-    debugPrint("Frames %d, dropped %d\n", frame, dropped);
+    if (wasRunning) {
+        int frame;
+        int dropped;
+        MVE_rmFrameCounts(&frame, &dropped);
+        debugPrint("Frames %d, dropped %d\n", frame, dropped);
+    }
 
     if (_lastMovieBuffer != nullptr) {
         internal_free_safe(_lastMovieBuffer, __FILE__, __LINE__); // "..\\int\\MOVIE.C", 787
         _lastMovieBuffer = nullptr;
     }
 
-    if (MVE_lastBuffer != nullptr) {
-        _lastMovieBuffer = (unsigned char*)internal_malloc_safe(_lastMovieBH * _lastMovieBW, __FILE__, __LINE__); // "..\\int\\MOVIE.C", 802
-        memcpy(_lastMovieBuffer, MVE_lastBuffer, _lastMovieBW * _lastMovieBH);
+    if (wasRunning && MVE_lastBuffer != nullptr) {
+        const size_t byteCount = movieCheckedByteCount(_lastMovieBW, _lastMovieBH);
+        if (byteCount != 0) {
+            _lastMovieBuffer = (unsigned char*)internal_malloc_safe(byteCount, __FILE__, __LINE__); // "..\\int\\MOVIE.C", 802
+            if (_lastMovieBuffer != nullptr) {
+                memcpy(_lastMovieBuffer, MVE_lastBuffer, byteCount);
+            }
+        }
         MVE_lastBuffer = nullptr;
     }
 
-    if (a1) {
-        MVE_rmEndMovie();
+    if (wasRunning) {
+        if (a1) {
+            MVE_rmEndMovie();
+        }
+
+        MVE_ReleaseMem();
     }
 
-    MVE_ReleaseMem();
+    if (gMovieFileStream != nullptr) {
+        fileClose(gMovieFileStream);
+        gMovieFileStream = nullptr;
+    }
 
-    fileClose(gMovieFileStream);
-
-    if (_alphaWindowBuf != nullptr) {
-        blitBufferToBuffer(_alphaWindowBuf, _movieW, _movieH, _movieW, windowGetBuffer(gMovieWindow) + _movieY * windowGetWidth(gMovieWindow) + _movieX, windowGetWidth(gMovieWindow));
+    // Restore the alpha backdrop only into a window that still exists and
+    // still contains the movie rect.
+    if (_alphaWindowBuf != nullptr
+        && movieRectFitsWindow(gMovieWindow, _movieX, _movieY, _movieW, _movieH)
+        && windowGetBuffer(gMovieWindow) != nullptr) {
+        blitBufferToBuffer(_alphaWindowBuf, _movieW, _movieH, _movieW,
+            windowGetBuffer(gMovieWindow) + (size_t)_movieY * windowGetWidth(gMovieWindow) + _movieX,
+            windowGetWidth(gMovieWindow));
         windowRefreshRect(gMovieWindow, &_movieRect);
     }
 
@@ -511,6 +653,7 @@ static void _cleanupMovie(int a1)
         internal_free_safe(_alphaBuf, __FILE__, __LINE__); // "..\\int\\MOVIE.C", 840
         _alphaBuf = nullptr;
     }
+    _alphaBufCapacity = 0;
 
     if (_alphaWindowBuf != nullptr) {
         internal_free_safe(_alphaWindowBuf, __FILE__, __LINE__); // "..\\int\\MOVIE.C", 845
@@ -606,11 +749,19 @@ static void _cleanupLast()
     }
 
     MVE_lastBuffer = nullptr;
+    _lastMovieBW = 0;
+    _lastMovieBH = 0;
+    _lastMovieSX = 0;
+    _lastMovieSY = 0;
 }
 
 // 0x48731C
 static File* movieOpen(char* filePath)
 {
+    if (filePath == nullptr || filePath[0] == '\0') {
+        gMovieFileStream = nullptr;
+        return nullptr;
+    }
     gMovieFileStream = fileOpen(filePath, "rb");
     if (gMovieFileStream == nullptr) {
         debugPrint("Couldn't find movie file %s\n", filePath);
@@ -622,15 +773,29 @@ static File* movieOpen(char* filePath)
 // 0x487380
 static void movieLoadSubtitles(char* filePath)
 {
-    _subtitleW = windowGetWidth(gMovieWindow);
+    _subtitleW = gMovieWindow != -1 ? windowGetWidth(gMovieWindow) : 0;
     _subtitleH = fontGetLineHeight() + 4;
+
+    if (filePath == nullptr || filePath[0] == '\0') {
+        gMovieFlags &= ~MOVIE_EXTENDED_FLAG_0x10;
+        return;
+    }
 
     if (gMovieBuildSubtitleFilePathProc != nullptr) {
         filePath = gMovieBuildSubtitleFilePathProc(filePath);
+        if (filePath == nullptr || filePath[0] == '\0') {
+            gMovieFlags &= ~MOVIE_EXTENDED_FLAG_0x10;
+            return;
+        }
     }
 
     char path[COMPAT_MAX_PATH];
-    strcpy(path, filePath);
+    int written = snprintf(path, sizeof(path), "%s", filePath);
+    if (written < 0 || (size_t)written >= sizeof(path)) {
+        debugPrint("Subtitle file path too long\n");
+        gMovieFlags &= ~MOVIE_EXTENDED_FLAG_0x10;
+        return;
+    }
 
     debugPrint("Opening subtitle file %s\n", path);
     File* stream = fileOpen(path, "r");
@@ -642,18 +807,16 @@ static void movieLoadSubtitles(char* filePath)
 
     MovieSubtitleListNode* prev = nullptr;
     int subtitleCount = 0;
-    while (!fileEof(stream)) {
+    // Bounded line count: a crafted subtitle file cannot allocate without
+    // limit. Real subtitle files are a few hundred lines.
+    while (!fileEof(stream) && subtitleCount < 8192) {
         char string[260];
         string[0] = '\0';
         fileReadString(string, 259, stream);
+        string[sizeof(string) - 1] = '\0';
         if (*string == '\0') {
             break;
         }
-
-        MovieSubtitleListNode* subtitle = (MovieSubtitleListNode*)internal_malloc_safe(sizeof(*subtitle), __FILE__, __LINE__); // "..\\int\\MOVIE.C", 1050
-        subtitle->next = nullptr;
-
-        subtitleCount++;
 
         char* pch;
 
@@ -668,21 +831,37 @@ static void movieLoadSubtitles(char* filePath)
         }
 
         pch = strchr(string, ':');
-        if (pch != nullptr) {
-            *pch = '\0';
-            subtitle->num = atoi(string);
-            subtitle->text = strdup_safe(pch + 1, __FILE__, __LINE__); // "..\\int\\MOVIE.C", 1058
-
-            if (prev != nullptr) {
-                prev->next = subtitle;
-            } else {
-                gMovieSubtitleHead = subtitle;
-            }
-
-            prev = subtitle;
-        } else {
+        if (pch == nullptr) {
+            // No node is allocated for an unparseable line (it used to leak
+            // one, with uninitialised text, per bad line).
             debugPrint("subtitle: couldn't parse %s\n", string);
+            continue;
         }
+
+        MovieSubtitleListNode* subtitle = (MovieSubtitleListNode*)internal_malloc_safe(sizeof(*subtitle), __FILE__, __LINE__); // "..\\int\\MOVIE.C", 1050
+        if (subtitle == nullptr) {
+            break;
+        }
+        subtitle->next = nullptr;
+        subtitle->num = 0;
+        subtitle->text = nullptr;
+
+        *pch = '\0';
+        subtitle->num = atoi(string);
+        subtitle->text = strdup_safe(pch + 1, __FILE__, __LINE__); // "..\\int\\MOVIE.C", 1058
+        if (subtitle->text == nullptr) {
+            internal_free_safe(subtitle, __FILE__, __LINE__);
+            break;
+        }
+
+        if (prev != nullptr) {
+            prev->next = subtitle;
+        } else {
+            gMovieSubtitleHead = subtitle;
+        }
+
+        prev = subtitle;
+        subtitleCount++;
     }
 
     fileClose(stream);
@@ -698,6 +877,10 @@ static void movieRenderSubtitles()
     }
 
     if ((gMovieFlags & MOVIE_EXTENDED_FLAG_0x10) == 0) {
+        return;
+    }
+
+    if (gMovieWindow == -1) {
         return;
     }
 
@@ -732,14 +915,18 @@ static void movieRenderSubtitles()
 
         windowFill(gMovieWindow, row.x, row.y, row.width, row.height, 0);
 
-        int oldFont;
+        int oldFont = 0;
         if (gMovieSubtitlesFont != -1) {
             oldFont = fontGetCurrent();
             fontSetCurrent(gMovieSubtitlesFont);
         }
 
-        int colorIndex = (gMovieSubtitlesColorR << 10) | (gMovieSubtitlesColorG << 5) | gMovieSubtitlesColorB;
-        _windowWrapLine(gMovieWindow, gMovieSubtitleHead->text, row.width, row.height, row.x, row.y, _colorTable[colorIndex] | 0x2000000, TEXT_ALIGNMENT_CENTER);
+        const int colorR = gMovieSubtitlesColorR < 0 ? 0 : (gMovieSubtitlesColorR > 31 ? 31 : gMovieSubtitlesColorR);
+        const int colorG = gMovieSubtitlesColorG < 0 ? 0 : (gMovieSubtitlesColorG > 31 ? 31 : gMovieSubtitlesColorG);
+        const int colorB = gMovieSubtitlesColorB < 0 ? 0 : (gMovieSubtitlesColorB > 31 ? 31 : gMovieSubtitlesColorB);
+        int colorIndex = (colorR << 10) | (colorG << 5) | colorB;
+        _windowWrapLine(gMovieWindow, gMovieSubtitleHead->text != nullptr ? gMovieSubtitleHead->text : "",
+            row.width, row.height, row.x, row.y, _colorTable[colorIndex] | 0x2000000, TEXT_ALIGNMENT_CENTER);
 
         // Rect edges are inclusive, so the row ends on its last pixel rather
         // than one past it.
@@ -765,6 +952,12 @@ static void movieRenderSubtitles()
 static int _movieStart(int win, char* filePath)
 {
     if (_running) {
+        return 1;
+    }
+
+    if (win == -1 || windowGetWidth(win) <= 0 || windowGetHeight(win) <= 0
+        || filePath == nullptr || filePath[0] == '\0'
+        || !movieRectFitsWindow(win, _movieX, _movieY, _movieW, _movieH)) {
         return 1;
     }
 
@@ -802,18 +995,30 @@ static int _movieStart(int win, char* filePath)
     }
 
     if (_alphaHandle != nullptr) {
-        int size;
-        fileReadInt32(_alphaHandle, &size);
+        int size = 0;
+        short tmp = 0;
+        const size_t windowByteCount = movieCheckedByteCount(_movieW, _movieH);
+        if (fileReadInt32(_alphaHandle, &size) == -1
+            || fileReadInt16(_alphaHandle, &tmp) == -1
+            || fileReadInt16(_alphaHandle, &tmp) == -1
+            || size < 0 || size > kMovieAlphaMaxSize
+            || windowByteCount == 0
+            || windowGetBuffer(gMovieWindow) == nullptr) {
+            debugPrint("Movie alpha data invalid\n");
+            _cleanupMovie(1);
+            return 1;
+        }
 
-        short tmp;
-        fileReadInt16(_alphaHandle, &tmp);
-        fileReadInt16(_alphaHandle, &tmp);
-
-        _alphaBuf = (unsigned char*)internal_malloc_safe(size, __FILE__, __LINE__); // "..\\int\\MOVIE.C", 1178
-        _alphaWindowBuf = (unsigned char*)internal_malloc_safe(_movieH * _movieW, __FILE__, __LINE__); // "..\\int\\MOVIE.C", 1179
+        _alphaBuf = (unsigned char*)internal_malloc_safe(size != 0 ? (size_t)size : 1, __FILE__, __LINE__); // "..\\int\\MOVIE.C", 1178
+        _alphaWindowBuf = (unsigned char*)internal_malloc_safe(windowByteCount, __FILE__, __LINE__); // "..\\int\\MOVIE.C", 1179
+        if (_alphaBuf == nullptr || _alphaWindowBuf == nullptr) {
+            _cleanupMovie(1);
+            return 1;
+        }
+        _alphaBufCapacity = (size_t)size;
 
         unsigned char* windowBuffer = windowGetBuffer(gMovieWindow);
-        blitBufferToBuffer(windowBuffer + windowGetWidth(gMovieWindow) * _movieY + _movieX,
+        blitBufferToBuffer(windowBuffer + (size_t)windowGetWidth(gMovieWindow) * _movieY + _movieX,
             _movieW,
             _movieH,
             windowGetWidth(gMovieWindow),
@@ -821,10 +1026,18 @@ static int _movieStart(int win, char* filePath)
             _movieW);
     }
 
+    // Rect edges are inclusive (see movieRenderSubtitles), clamped to the
+    // window so a refresh can never address outside it.
     _movieRect.left = _movieX;
     _movieRect.top = _movieY;
-    _movieRect.right = _movieW + _movieX;
-    _movieRect.bottom = _movieH + _movieY;
+    _movieRect.right = _movieX + _movieW - 1;
+    _movieRect.bottom = _movieY + _movieH - 1;
+    if (_movieRect.right >= windowGetWidth(win)) {
+        _movieRect.right = windowGetWidth(win) - 1;
+    }
+    if (_movieRect.bottom >= windowGetHeight(win)) {
+        _movieRect.bottom = windowGetHeight(win) - 1;
+    }
 
     return 0;
 }
@@ -844,7 +1057,7 @@ static bool _localMovieCallback()
 // 0x487AC8
 int _movieRun(int win, char* filePath)
 {
-    if (_running) {
+    if (_running || win == -1) {
         return 1;
     }
 
@@ -860,13 +1073,13 @@ int _movieRun(int win, char* filePath)
 // 0x487B1C
 int _movieRunRect(int win, char* filePath, int a3, int a4, int a5, int a6)
 {
-    if (_running) {
+    if (_running || !movieRectFitsWindow(win, a3, a4, a5, a6)) {
         return 1;
     }
 
     _movieX = a3;
     _movieY = a4;
-    _movieOffset = a3 + a4 * windowGetWidth(win);
+    _movieOffset = (int)((long long)a3 + (long long)a4 * windowGetWidth(win));
     _movieW = a5;
     _movieH = a6;
     _movieSubRectFlag = 1;
@@ -878,9 +1091,33 @@ int _movieRunRect(int win, char* filePath, int a3, int a4, int a5, int a6)
 static int _stepMovie()
 {
     if (_alphaHandle != nullptr) {
-        int size;
-        fileReadInt32(_alphaHandle, &size);
-        fileRead(_alphaBuf, 1, size, _alphaHandle);
+        int size = 0;
+        if (fileReadInt32(_alphaHandle, &size) == -1
+            || size < 0 || size > kMovieAlphaMaxSize) {
+            gMovieFlags |= MOVIE_EXTENDED_FLAG_0x01;
+            return -1;
+        }
+
+        // The declared size is file-controlled and can grow between frames:
+        // grow the buffer to fit instead of reading past the first frame's
+        // allocation.
+        if ((size_t)size > _alphaBufCapacity) {
+            unsigned char* grown = (unsigned char*)internal_malloc_safe((size_t)size, __FILE__, __LINE__);
+            if (grown == nullptr) {
+                gMovieFlags |= MOVIE_EXTENDED_FLAG_0x01;
+                return -1;
+            }
+            if (_alphaBuf != nullptr) {
+                internal_free_safe(_alphaBuf, __FILE__, __LINE__);
+            }
+            _alphaBuf = grown;
+            _alphaBufCapacity = (size_t)size;
+        }
+
+        if (size > 0 && fileRead(_alphaBuf, 1, size, _alphaHandle) != size) {
+            gMovieFlags |= MOVIE_EXTENDED_FLAG_0x01;
+            return -1;
+        }
     }
 
     int v1 = _MVE_rmStepMovie();

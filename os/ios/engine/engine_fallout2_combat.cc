@@ -50,6 +50,31 @@ namespace fallout {
 
 void mouseIosDiscardClicks();
 
+// Bounded append for combat message text: always keeps dest NUL-terminated
+// within size bytes and truncates over-long (e.g. localised/modded) strings
+// instead of overflowing the caller's buffer.
+static void combatAppendText(char* dest, size_t size, const char* src)
+{
+    if (dest == nullptr || size == 0 || src == nullptr) {
+        return;
+    }
+
+    size_t length = 0;
+    while (length < size && dest[length] != '\0') {
+        length++;
+    }
+    if (length == size) {
+        dest[size - 1] = '\0';
+        return;
+    }
+
+    size_t index = 0;
+    while (length + 1 < size && src[index] != '\0') {
+        dest[length++] = src[index++];
+    }
+    dest[length] = '\0';
+}
+
 #define CALLED_SHOT_WINDOW_Y (20)
 #define CALLED_SHOT_WINDOW_WIDTH (504)
 #define CALLED_SHOT_WINDOW_HEIGHT (309)
@@ -124,7 +149,7 @@ static void _check_for_death(Object* a1, int a2, int* a3);
 static void _set_new_results(Object* a1, int a2);
 static void _damage_object(Object* a1, int damage, bool animated, int a4, Object* a5);
 static void combatCopyDamageAmountDescription(char* dest, size_t size, Object* critter_obj, int damage);
-static void combatAddDamageFlagsDescription(char* a1, int flags, Object* a3);
+static void combatAddDamageFlagsDescription(char* dest, size_t size, int flags, Object* critter);
 static void _combat_standup(Object* a1);
 static void _print_tohit(unsigned char* dest, int dest_pitch, int a3);
 static char* hitLocationGetName(Object* critter, int hitLocation);
@@ -1998,6 +2023,38 @@ static int gDamageCalculationType;
 static bool gBonusHthDamageFix;
 static bool gDisplayBonusDamage;
 
+static int hitLocationPenalty(int hitLocation)
+{
+    if (hitLocation >= 0 && hitLocation < HIT_LOCATION_COUNT) {
+        return hit_location_penalty[hitLocation];
+    }
+    return 0;
+}
+
+static bool aiInfoIndexValid(int cid)
+{
+    return _aiInfoList != nullptr && cid >= 0 && cid < _list_total;
+}
+
+// Frees the combatant list / aiInfo array if present and clears the counts
+// that describe them. objectListFree is only called with a non-null list,
+// so an empty (zero-critter) list cannot leak or be double-freed.
+static void combatFreeLists()
+{
+    if (_combat_list != nullptr) {
+        objectListFree(_combat_list);
+        _combat_list = nullptr;
+    }
+    if (_aiInfoList != nullptr) {
+        internal_free(_aiInfoList);
+        _aiInfoList = nullptr;
+    }
+    _list_com = 0;
+    _list_noncom = 0;
+    _list_total = 0;
+    _combat_turn_obj = nullptr;
+}
+
 // combat_init
 // 0x420CC0
 int combatInit()
@@ -2007,11 +2064,7 @@ int combatInit()
 
     _combat_turn_running = 0;
     _combatNumTurns = 0;
-    _combat_list = nullptr;
-    _aiInfoList = nullptr;
-    _list_com = 0;
-    _list_noncom = 0;
-    _list_total = 0;
+    combatFreeLists();
     _gcsd = nullptr;
     _combat_call_display = 0;
     gCombatState = COMBAT_STATE_0x02;
@@ -2019,6 +2072,7 @@ int combatInit()
     max_action_points = critterGetStat(gDude, STAT_MAXIMUM_ACTION_POINTS);
 
     _combat_free_move = 0;
+    _combat_exps = 0;
     _combat_ending_guy = nullptr;
     _combat_end_due_to_load = 0;
 
@@ -2055,11 +2109,7 @@ void combatReset()
 
     _combat_turn_running = 0;
     _combatNumTurns = 0;
-    _combat_list = nullptr;
-    _aiInfoList = nullptr;
-    _list_com = 0;
-    _list_noncom = 0;
-    _list_total = 0;
+    combatFreeLists();
     _gcsd = nullptr;
     _combat_call_display = 0;
     gCombatState = COMBAT_STATE_0x02;
@@ -2067,6 +2117,7 @@ void combatReset()
     max_action_points = critterGetStat(gDude, STAT_MAXIMUM_ACTION_POINTS);
 
     _combat_free_move = 0;
+    _combat_exps = 0;
     _combat_ending_guy = nullptr;
 
     gDude->data.critter.combat.ap = max_action_points;
@@ -2079,6 +2130,7 @@ void combatReset()
 // 0x420E14
 void combatExit()
 {
+    combatFreeLists();
     messageListRepositorySetStandardMessageList(STANDARD_MESSAGE_LIST_COMBAT, nullptr);
     messageListFree(&gCombatMessageList);
 
@@ -2089,10 +2141,13 @@ void combatExit()
 // 0x420E24
 int _find_cid(int a1, int cid, Object** critterList, int critterListLength)
 {
-    int index;
+    if (critterList == nullptr || critterListLength < 0) {
+        return critterListLength < 0 ? 0 : critterListLength;
+    }
 
-    for (index = a1; index < critterListLength; index++) {
-        if (critterList[index]->cid == cid) {
+    int index = a1 < 0 ? 0 : a1;
+    for (; index < critterListLength; index++) {
+        if (critterList[index] != nullptr && critterList[index]->cid == cid) {
             break;
         }
     }
@@ -2103,7 +2158,29 @@ int _find_cid(int a1, int cid, Object** critterList, int critterListLength)
 // 0x420E4C
 int combatLoad(File* stream)
 {
-    if (fileReadUInt32(stream, &gCombatState) == -1) return -1;
+    if (stream == nullptr || gDude == nullptr) {
+        return -1;
+    }
+
+    unsigned int combatState;
+    if (fileReadUInt32(stream, &combatState) == -1) return -1;
+
+    // Snapshot the current combat state. Everything below is read into
+    // locals / freshly allocated lists and only committed once the whole
+    // combat section has validated, so a corrupt save cannot leave partial
+    // state (rewritten cids, half-read aiInfo, leaked lists) behind.
+    const unsigned int previousCombatState = gCombatState;
+    const int previousTurnRunning = _combat_turn_running;
+    const int previousFreeMove = _combat_free_move;
+    const int previousExps = _combat_exps;
+    const int previousListCom = _list_com;
+    const int previousListNoncom = _list_noncom;
+    const int previousListTotal = _list_total;
+    Object** previousCombatList = _combat_list;
+    CombatAiInfo* previousAiInfoList = _aiInfoList;
+    Object* previousTurnObj = _combat_turn_obj;
+
+    gCombatState = combatState;
 
     if (!isInCombat()) {
         Object* obj = objectFindFirst();
@@ -2115,115 +2192,273 @@ int combatLoad(File* stream)
             }
             obj = objectFindNext();
         }
+        // Not in combat: any stale combatant lists no longer describe the
+        // loaded game.
+        combatFreeLists();
+        _combat_turn_running = 0;
+        _combat_free_move = 0;
+        _combat_exps = 0;
         return 0;
     }
 
-    if (fileReadInt32(stream, &_combat_turn_running) == -1) return -1;
-    if (fileReadInt32(stream, &_combat_free_move) == -1) return -1;
-    if (fileReadInt32(stream, &_combat_exps) == -1) return -1;
-    if (fileReadInt32(stream, &_list_com) == -1) return -1;
-    if (fileReadInt32(stream, &_list_noncom) == -1) return -1;
-    if (fileReadInt32(stream, &_list_total) == -1) return -1;
+    int turnRunning;
+    int freeMove;
+    int exps;
+    int listCom;
+    int listNoncom;
+    int listTotal;
+    if (fileReadInt32(stream, &turnRunning) == -1) goto fail;
+    if (fileReadInt32(stream, &freeMove) == -1) goto fail;
+    if (fileReadInt32(stream, &exps) == -1) goto fail;
+    if (fileReadInt32(stream, &listCom) == -1) goto fail;
+    if (fileReadInt32(stream, &listNoncom) == -1) goto fail;
+    if (fileReadInt32(stream, &listTotal) == -1) goto fail;
 
-    if (objectListCreate(-1, gElevation, OBJ_TYPE_CRITTER, &_combat_list) != _list_total) {
-        objectListFree(_combat_list);
-        return -1;
+    // Validate the save-supplied counts before they size or index anything:
+    // all non-negative, and combatants + non-combatants must fit within the
+    // total (deleted critters may occupy the tail beyond both). The sum
+    // check is written to avoid signed overflow.
+    if (listTotal < 0 || listCom < 0 || listNoncom < 0
+        || listCom > listTotal || listNoncom > listTotal - listCom) {
+        goto fail;
     }
 
-    if (fileReadInt32(stream, &(gDude->cid)) == -1) return -1;
+    // Turn/animation counters are clamped rather than trusted: a negative or
+    // huge _combat_turn_running would soft-lock the turn loop, and free-move
+    // points are a small bonus-move allowance in any valid save.
+    if (turnRunning < 0) {
+        turnRunning = 0;
+    } else if (turnRunning > 1024) {
+        turnRunning = 1024;
+    }
+    if (freeMove < 0) {
+        freeMove = 0;
+    } else if (freeMove > 1024) {
+        freeMove = 1024;
+    }
 
-    for (int index = 0; index < _list_total; index++) {
-        if (_combat_list[index]->data.critter.combat.whoHitMeCid == -1) {
-            _combat_list[index]->data.critter.combat.whoHitMe = nullptr;
-        } else {
-            // NOTE: Uninline.
-            int found = _find_cid(0, _combat_list[index]->data.critter.combat.whoHitMeCid, _combat_list, _list_total);
-            if (found == _list_total) {
-                _combat_list[index]->data.critter.combat.whoHitMe = nullptr;
-            } else {
-                _combat_list[index]->data.critter.combat.whoHitMe = _combat_list[found];
+    // Pending combat XP is a sum of kill rewards: negative is corrupt, and
+    // anything beyond a generous cap cannot come from a valid game.
+    if (exps < 0 || exps > 100000000) {
+        goto fail;
+    }
+
+    {
+        Object** combatList = nullptr;
+        CombatAiInfo* aiInfoList = nullptr;
+
+        if (objectListCreate(-1, gElevation, OBJ_TYPE_CRITTER, &combatList) != listTotal
+            || (listTotal > 0 && combatList == nullptr)) {
+            if (combatList != nullptr) {
+                objectListFree(combatList);
+            }
+            goto fail;
+        }
+
+        int dudeCid;
+        if (fileReadInt32(stream, &dudeCid) == -1) {
+            if (combatList != nullptr) objectListFree(combatList);
+            goto fail;
+        }
+        if (dudeCid < 0 || dudeCid >= listTotal) {
+            if (combatList != nullptr) objectListFree(combatList);
+            goto fail;
+        }
+
+        for (int index = 0; index < listTotal; index++) {
+            if (combatList[index] == nullptr) {
+                if (combatList != nullptr) objectListFree(combatList);
+                goto fail;
             }
         }
-    }
 
-    for (int index = 0; index < _list_total; index++) {
-        int cid;
-        if (fileReadInt32(stream, &cid) == -1) return -1;
+        // Reorder the critter list into the saved turn order. Critter cids
+        // are not rewritten yet, so a failure here leaves the map's critters
+        // untouched.
+        int dudeIndex = -1;
+        for (int index = 0; index < listTotal; index++) {
+            int cid;
+            if (fileReadInt32(stream, &cid) == -1) {
+                if (combatList != nullptr) objectListFree(combatList);
+                goto fail;
+            }
 
-        // NOTE: Uninline.
-        int found = _find_cid(index, cid, _combat_list, _list_total);
-        if (found == _list_total) {
-            return -1;
+            // NOTE: Uninline.
+            int found = _find_cid(index, cid, combatList, listTotal);
+            if (found == listTotal) {
+                if (combatList != nullptr) objectListFree(combatList);
+                goto fail;
+            }
+
+            Object* obj = combatList[index];
+            combatList[index] = combatList[found];
+            combatList[found] = obj;
+
+            if (cid == dudeCid) {
+                dudeIndex = index;
+            }
         }
 
-        Object* obj = _combat_list[index];
-        _combat_list[index] = _combat_list[found];
-        _combat_list[found] = obj;
-    }
-
-    for (int index = 0; index < _list_total; index++) {
-        _combat_list[index]->cid = index;
-    }
-
-    if (_aiInfoList != nullptr) {
-        internal_free(_aiInfoList);
-    }
-
-    _aiInfoList = (CombatAiInfo*)internal_malloc(sizeof(*_aiInfoList) * _list_total);
-    if (_aiInfoList == nullptr) {
-        return -1;
-    }
-
-    for (int index = 0; index < _list_total; index++) {
-        CombatAiInfo* aiInfo = &(_aiInfoList[index]);
-
-        int friendlyId;
-        if (fileReadInt32(stream, &friendlyId) == -1) return -1;
-
-        if (friendlyId == -1) {
-            aiInfo->friendlyDead = nullptr;
-        } else {
-            // SFALL: Fix incorrect object type search when loading a game in
-            // combat mode.
-            aiInfo->friendlyDead = objectTypedFindById(friendlyId, OBJ_TYPE_CRITTER);
-            if (aiInfo->friendlyDead == nullptr) return -1;
+        // The saved dude cid must actually name the dude in the list.
+        if (dudeIndex == -1 || combatList[dudeIndex] != gDude) {
+            if (combatList != nullptr) objectListFree(combatList);
+            goto fail;
         }
 
-        int targetId;
-        if (fileReadInt32(stream, &targetId) == -1) return -1;
+        aiInfoList = (CombatAiInfo*)internal_malloc(sizeof(*aiInfoList) * (listTotal > 0 ? listTotal : 1));
+        if (aiInfoList == nullptr) {
+            if (combatList != nullptr) objectListFree(combatList);
+            goto fail;
+        }
+        // Zeroed up front: a short/corrupt stream must not leave
+        // uninitialised pointers in entries that were not read yet.
+        memset(aiInfoList, 0, sizeof(*aiInfoList) * (listTotal > 0 ? listTotal : 1));
 
-        if (targetId == -1) {
-            aiInfo->lastTarget = nullptr;
-        } else {
-            // SFALL: Fix incorrect object type search when loading a game in
-            // combat mode.
-            aiInfo->lastTarget = objectTypedFindById(targetId, OBJ_TYPE_CRITTER);
-            if (aiInfo->lastTarget == nullptr) return -1;
+        for (int index = 0; index < listTotal; index++) {
+            CombatAiInfo* aiInfo = &(aiInfoList[index]);
+
+            int friendlyId;
+            if (fileReadInt32(stream, &friendlyId) == -1) {
+                internal_free(aiInfoList);
+                if (combatList != nullptr) objectListFree(combatList);
+                goto fail;
+            }
+
+            if (friendlyId == -1) {
+                aiInfo->friendlyDead = nullptr;
+            } else {
+                // SFALL: Fix incorrect object type search when loading a game in
+                // combat mode.
+                aiInfo->friendlyDead = objectTypedFindById(friendlyId, OBJ_TYPE_CRITTER);
+                if (aiInfo->friendlyDead == nullptr) {
+                    internal_free(aiInfoList);
+                    objectListFree(combatList);
+                    goto fail;
+                }
+            }
+
+            int targetId;
+            if (fileReadInt32(stream, &targetId) == -1) {
+                internal_free(aiInfoList);
+                if (combatList != nullptr) objectListFree(combatList);
+                goto fail;
+            }
+
+            if (targetId == -1) {
+                aiInfo->lastTarget = nullptr;
+            } else {
+                // SFALL: Fix incorrect object type search when loading a game in
+                // combat mode.
+                aiInfo->lastTarget = objectTypedFindById(targetId, OBJ_TYPE_CRITTER);
+                if (aiInfo->lastTarget == nullptr) {
+                    internal_free(aiInfoList);
+                    objectListFree(combatList);
+                    goto fail;
+                }
+            }
+
+            int itemId;
+            if (fileReadInt32(stream, &itemId) == -1) {
+                internal_free(aiInfoList);
+                if (combatList != nullptr) objectListFree(combatList);
+                goto fail;
+            }
+
+            if (itemId == -1) {
+                aiInfo->lastItem = nullptr;
+            } else {
+                // SFALL: Fix incorrect object type search when loading a game in
+                // combat mode.
+                aiInfo->lastItem = objectTypedFindById(itemId, OBJ_TYPE_ITEM);
+                if (aiInfo->lastItem == nullptr) {
+                    internal_free(aiInfoList);
+                    objectListFree(combatList);
+                    goto fail;
+                }
+            }
+
+            if (fileReadInt32(stream, &(aiInfo->lastMove)) == -1) {
+                internal_free(aiInfoList);
+                if (combatList != nullptr) objectListFree(combatList);
+                goto fail;
+            }
         }
 
-        int itemId;
-        if (fileReadInt32(stream, &itemId) == -1) return -1;
-
-        if (itemId == -1) {
-            aiInfo->lastItem = nullptr;
-        } else {
-            // SFALL: Fix incorrect object type search when loading a game in
-            // combat mode.
-            aiInfo->lastItem = objectTypedFindById(itemId, OBJ_TYPE_ITEM);
-            if (aiInfo->lastItem == nullptr) return -1;
+        // The whole section validated: commit. Resolve whoHitMe against the
+        // critters' pre-load cids before renumbering them to list indices.
+        for (int index = 0; index < listTotal; index++) {
+            Object* critter = combatList[index];
+            if (critter->data.critter.combat.whoHitMeCid == -1) {
+                critter->data.critter.combat.whoHitMe = nullptr;
+            } else {
+                // NOTE: Uninline.
+                int found = _find_cid(0, critter->data.critter.combat.whoHitMeCid, combatList, listTotal);
+                critter->data.critter.combat.whoHitMe = found == listTotal ? nullptr : combatList[found];
+            }
         }
 
-        if (fileReadInt32(stream, &(aiInfo->lastMove)) == -1) return -1;
+        for (int index = 0; index < listTotal; index++) {
+            combatList[index]->cid = index;
+        }
+        for (int index = 0; index < listTotal; index++) {
+            Object* whoHitMe = combatList[index]->data.critter.combat.whoHitMe;
+            combatList[index]->data.critter.combat.whoHitMeCid = whoHitMe != nullptr ? whoHitMe->cid : -1;
+        }
+
+        if (previousCombatList != nullptr) {
+            objectListFree(previousCombatList);
+        }
+        if (previousAiInfoList != nullptr) {
+            internal_free(previousAiInfoList);
+        }
+
+        _combat_list = combatList;
+        _aiInfoList = aiInfoList;
+        _list_com = listCom;
+        _list_noncom = listNoncom;
+        _list_total = listTotal;
+        _combat_turn_running = turnRunning;
+        _combat_free_move = freeMove;
+        _combat_exps = exps;
+
+        _combat_begin_extra(gDude);
+
+        return 0;
     }
 
-    _combat_begin_extra(gDude);
-
-    return 0;
+fail:
+    // Restore the pre-load combat state untouched.
+    gCombatState = previousCombatState;
+    _combat_turn_running = previousTurnRunning;
+    _combat_free_move = previousFreeMove;
+    _combat_exps = previousExps;
+    _list_com = previousListCom;
+    _list_noncom = previousListNoncom;
+    _list_total = previousListTotal;
+    _combat_list = previousCombatList;
+    _aiInfoList = previousAiInfoList;
+    _combat_turn_obj = previousTurnObj;
+    return -1;
 }
 
 // 0x421244
 int combatSave(File* stream)
 {
+    if (stream == nullptr) return -1;
+
+    if (isInCombat()) {
+        // Refuse to write a combat section combatLoad would reject (or that
+        // would dereference a missing list) rather than corrupting the save.
+        if (gDude == nullptr || _combat_list == nullptr || _aiInfoList == nullptr
+            || _list_total < 0 || _list_com < 0 || _list_noncom < 0
+            || _list_com > _list_total || _list_noncom > _list_total - _list_com) {
+            return -1;
+        }
+        for (int index = 0; index < _list_total; index++) {
+            if (_combat_list[index] == nullptr) return -1;
+        }
+    }
+
     if (fileWriteInt32(stream, gCombatState) == -1) return -1;
 
     if (!isInCombat()) return 0;
@@ -2238,10 +2473,6 @@ int combatSave(File* stream)
 
     for (int index = 0; index < _list_total; index++) {
         if (fileWriteInt32(stream, _combat_list[index]->cid) == -1) return -1;
-    }
-
-    if (_aiInfoList == nullptr) {
-        return -1;
     }
 
     for (int index = 0; index < _list_total; index++) {
@@ -2392,9 +2623,11 @@ void _combat_data_init(Object* obj)
 // 0x4217FC
 static void _combatInitAIInfoList()
 {
-    int index;
+    if (_aiInfoList == nullptr) {
+        return;
+    }
 
-    for (index = 0; index < _list_total; index++) {
+    for (int index = 0; index < _list_total; index++) {
         _aiInfoList[index].friendlyDead = nullptr;
         _aiInfoList[index].lastTarget = nullptr;
         _aiInfoList[index].lastItem = nullptr;
@@ -2405,6 +2638,10 @@ static void _combatInitAIInfoList()
 // 0x421850
 static int aiInfoCopy(int srcIndex, int destIndex)
 {
+    if (!aiInfoIndexValid(srcIndex) || !aiInfoIndexValid(destIndex)) {
+        return -1;
+    }
+
     CombatAiInfo* src = &_aiInfoList[srcIndex];
     CombatAiInfo* dest = &_aiInfoList[destIndex];
 
@@ -2414,6 +2651,46 @@ static int aiInfoCopy(int srcIndex, int destIndex)
     dest->lastMove = src->lastMove;
 
     return 0;
+}
+
+// Restores the cid == list-index invariant after the combatant list has been
+// reordered (sequence sort, joining, deletion): each critter's aiInfo record
+// follows it to its new position, then cids are renumbered to match.
+// aiInfoCount is the number of valid records in _aiInfoList before the
+// reorder, which may be _list_total + 1 right after a deletion.
+static void _combatReindexCritters(int aiInfoCount)
+{
+    if (_combat_list == nullptr || _list_total < 0) {
+        return;
+    }
+
+    if (_aiInfoList != nullptr && aiInfoCount > 0) {
+        CombatAiInfo* snapshot = (CombatAiInfo*)internal_malloc(sizeof(*snapshot) * aiInfoCount);
+        if (snapshot == nullptr) {
+            // Without a snapshot the records cannot be permuted safely;
+            // leave cids/aiInfo as they are rather than mismatching them.
+            return;
+        }
+        memcpy(snapshot, _aiInfoList, sizeof(*snapshot) * aiInfoCount);
+
+        for (int index = 0; index < _list_total; index++) {
+            Object* critter = _combat_list[index];
+            int srcIndex = critter != nullptr ? critter->cid : -1;
+            if (srcIndex >= 0 && srcIndex < aiInfoCount) {
+                _aiInfoList[index] = snapshot[srcIndex];
+            } else {
+                memset(&(_aiInfoList[index]), 0, sizeof(_aiInfoList[index]));
+            }
+        }
+
+        internal_free(snapshot);
+    }
+
+    for (int index = 0; index < _list_total; index++) {
+        if (_combat_list[index] != nullptr) {
+            _combat_list[index]->cid = index;
+        }
+    }
 }
 
 // 0x421880
@@ -2427,7 +2704,7 @@ Object* aiInfoGetFriendlyDead(Object* obj)
         return nullptr;
     }
 
-    if (obj->cid == -1) {
+    if (!aiInfoIndexValid(obj->cid)) {
         return nullptr;
     }
 
@@ -2445,7 +2722,7 @@ int aiInfoSetFriendlyDead(Object* a1, Object* a2)
         return -1;
     }
 
-    if (a1->cid == -1) {
+    if (!aiInfoIndexValid(a1->cid)) {
         return -1;
     }
 
@@ -2469,7 +2746,7 @@ Object* aiInfoGetLastTarget(Object* obj)
         return nullptr;
     }
 
-    if (obj->cid == -1) {
+    if (!aiInfoIndexValid(obj->cid)) {
         return nullptr;
     }
 
@@ -2487,7 +2764,7 @@ int aiInfoSetLastTarget(Object* a1, Object* a2)
         return -1;
     }
 
-    if (a1->cid == -1) {
+    if (!aiInfoIndexValid(a1->cid)) {
         return -1;
     }
 
@@ -2495,7 +2772,7 @@ int aiInfoSetLastTarget(Object* a1, Object* a2)
         return -1;
     }
 
-    if (critterIsDead(a2)) {
+    if (a2 != nullptr && critterIsDead(a2)) {
         a2 = nullptr;
     }
 
@@ -2518,7 +2795,7 @@ Object* aiInfoGetLastItem(Object* obj)
     }
 
     v1 = obj->cid;
-    if (v1 == -1) {
+    if (!aiInfoIndexValid(v1)) {
         return nullptr;
     }
 
@@ -2539,7 +2816,7 @@ int aiInfoSetLastItem(Object* obj, Object* a2)
     }
 
     v2 = obj->cid;
-    if (v2 == -1) {
+    if (!aiInfoIndexValid(v2)) {
         return -1;
     }
 
@@ -2561,7 +2838,7 @@ static int _combatAIInfoSetLastMove(Object* object, int move)
         return -1;
     }
 
-    if (object->cid == -1) {
+    if (!aiInfoIndexValid(object->cid)) {
         return -1;
     }
 
@@ -2581,14 +2858,19 @@ static void _combat_begin(Object* attacker)
     if (!isInCombat()) {
         _combatNumTurns = 0;
         _combat_exps = 0;
-        _combat_list = nullptr;
+        combatFreeLists();
         _list_total = objectListCreate(-1, _combat_elev, OBJ_TYPE_CRITTER, &_combat_list);
+        if (_list_total < 0) {
+            _list_total = 0;
+        }
         _list_noncom = _list_total;
         _list_com = 0;
-        _aiInfoList = (CombatAiInfo*)internal_malloc(sizeof(*_aiInfoList) * _list_total);
+        _aiInfoList = (CombatAiInfo*)internal_malloc(sizeof(*_aiInfoList) * (_list_total > 0 ? _list_total : 1));
         if (_aiInfoList == nullptr) {
+            combatFreeLists();
             return;
         }
+        memset(_aiInfoList, 0, sizeof(*_aiInfoList) * (_list_total > 0 ? _list_total : 1));
 
         // NOTE: Uninline.
         _combatInitAIInfoList();
@@ -2649,7 +2931,7 @@ static void _combat_begin(Object* attacker)
 // 0x421C8C
 static void _combat_begin_extra(Object* attacker)
 {
-    for (int index = 0; index < _list_total; index++) {
+    for (int index = 0; _combat_list != nullptr && index < _list_total; index++) {
         _combat_update_critter_outline_for_los(_combat_list[index], 0);
     }
 
@@ -2667,9 +2949,11 @@ static void _combat_begin_extra(Object* attacker)
 // 0x421D18
 static void _combat_update_critters_in_los(bool a1)
 {
-    int index;
+    if (_combat_list == nullptr) {
+        return;
+    }
 
-    for (index = 0; index < _list_total; index++) {
+    for (int index = 0; index < _list_total; index++) {
         _combat_update_critter_outline_for_los(_combat_list[index], a1);
     }
 }
@@ -2679,6 +2963,10 @@ static void _combat_update_critters_in_los(bool a1)
 // 0x421D50
 void _combat_update_critter_outline_for_los(Object* critter, bool a2)
 {
+    if (critter == nullptr || gDude == nullptr) {
+        return;
+    }
+
     if (PID_TYPE(critter->pid) != OBJ_TYPE_CRITTER) {
         return;
     }
@@ -2765,10 +3053,14 @@ void _combat_update_critter_outline_for_los(Object* critter, bool a2)
 // 0x421EFC
 static void _combat_over()
 {
-    if (_game_user_wants_to_quit == 0) {
-        for (int index = 0; index < _list_com; index++) {
+    if (_game_user_wants_to_quit == 0 && _combat_list != nullptr) {
+        int combatantCount = _list_com;
+        if (combatantCount < 0 || combatantCount > _list_total) {
+            combatantCount = _list_total < 0 ? 0 : _list_total;
+        }
+        for (int index = 0; index < combatantCount; index++) {
             Object* critter = _combat_list[index];
-            if (critter != gDude) {
+            if (critter != nullptr && critter != gDude) {
                 // SFALL: Fix to prevent dead NPCs from reloading their weapons.
                 if ((critter->data.critter.combat.results & DAM_DEAD) == 0) {
                     aiAttemptWeaponReload(critter, 0);
@@ -2779,14 +3071,27 @@ static void _combat_over()
 
     tickersAdd(_dude_fidget);
 
-    for (int index = 0; index < _list_noncom + _list_com; index++) {
+    int activeCount;
+    if (_list_total < 0 || _list_com < 0 || _list_noncom < 0
+        || _list_com > _list_total || _list_noncom > _list_total - _list_com) {
+        activeCount = _list_total < 0 ? 0 : _list_total;
+    } else {
+        activeCount = _list_com + _list_noncom;
+    }
+    for (int index = 0; _combat_list != nullptr && index < activeCount; index++) {
         Object* critter = _combat_list[index];
+        if (critter == nullptr) {
+            continue;
+        }
         critter->data.critter.combat.damageLastTurn = 0;
         critter->data.critter.combat.maneuver = CRITTER_MANEUVER_NONE;
     }
 
-    for (int index = 0; index < _list_total; index++) {
+    for (int index = 0; _combat_list != nullptr && index < _list_total; index++) {
         Object* critter = _combat_list[index];
+        if (critter == nullptr) {
+            continue;
+        }
         critter->data.critter.combat.ap = 0;
         objectClearOutline(critter, nullptr);
         critter->data.critter.combat.whoHitMe = nullptr;
@@ -2832,16 +3137,9 @@ static void _combat_over()
     gCombatState &= ~(COMBAT_STATE_0x01 | COMBAT_STATE_0x02);
     gCombatState |= COMBAT_STATE_0x02;
 
-    if (_list_total != 0) {
-        objectListFree(_combat_list);
-
-        if (_aiInfoList != nullptr) {
-            internal_free(_aiInfoList);
-        }
-        _aiInfoList = nullptr;
-    }
-
-    _list_total = 0;
+    // Free the lists whenever they exist, including a zero-critter list,
+    // and clear every count that described them.
+    combatFreeLists();
 
     _combat_ai_over();
     gameUiEnable();
@@ -2924,6 +3222,8 @@ static void _combat_add_noncoms()
 
             _list_com += 1;
             _list_noncom -= 1;
+
+            _combatReindexCritters(_list_total);
 
             int actionPoints = 0;
             if (obj != gDude) {
@@ -3018,6 +3318,11 @@ static void _combat_sequence_init(Object* attacker, Object* defender)
 
     _list_com = next;
     _list_noncom -= next;
+    if (_list_noncom < 0) {
+        _list_noncom = 0;
+    }
+
+    _combatReindexCritters(_list_total);
 
     if (attacker != nullptr) {
         _critter_set_who_hit_me(attacker, defender);
@@ -3078,6 +3383,8 @@ static void _combat_sequence()
     }
 
     _list_com = count;
+
+    _combatReindexCritters(_list_total);
 
     gameTimeAddSeconds(5);
 }
@@ -3865,7 +4172,7 @@ static int attackCompute(Attack* attack)
         roll = _compute_spray(attack, accuracy, &ammoQuantity, &v26, anim);
     } else {
         int chance = critterGetStat(attack->attacker, STAT_CRITICAL_CHANCE);
-        roll = randomRoll(accuracy, chance - hit_location_penalty[attack->defenderHitLocation], nullptr);
+        roll = randomRoll(accuracy, chance - hitLocationPenalty(attack->defenderHitLocation), nullptr);
     }
 
     if (roll == ROLL_FAILURE) {
@@ -4132,12 +4439,24 @@ static int attackComputeCriticalHit(Attack* attack)
     else
         effect = 5;
 
+    if (defender == nullptr) {
+        return 2;
+    }
+
+    int hitLocation = attack->defenderHitLocation;
+    if (hitLocation < 0 || hitLocation >= HIT_LOCATION_COUNT) {
+        hitLocation = HIT_LOCATION_TORSO;
+    }
+
     CriticalHitDescription* criticalHitDescription;
     if (defender == gDude) {
-        criticalHitDescription = &(gPlayerCriticalHitTable[attack->defenderHitLocation][effect]);
+        criticalHitDescription = &(gPlayerCriticalHitTable[hitLocation][effect]);
     } else {
         int killType = critterGetKillType(defender);
-        criticalHitDescription = &(gCriticalHitTables[killType][attack->defenderHitLocation][effect]);
+        if (killType < 0 || killType >= SFALL_KILL_TYPE_COUNT) {
+            killType = KILL_TYPE_MAN;
+        }
+        criticalHitDescription = &(gCriticalHitTables[killType][hitLocation][effect]);
     }
 
     attack->defenderFlags |= criticalHitDescription->flags;
@@ -4211,7 +4530,7 @@ static int attackComputeCriticalFailure(Attack* attack)
 
     int attackType = weaponGetAttackTypeForHitMode(attack->weapon, attack->hitMode);
     int criticalFailureTableIndex = weaponGetCriticalFailureType(attack->weapon);
-    if (criticalFailureTableIndex == -1) {
+    if (criticalFailureTableIndex < 0 || criticalFailureTableIndex >= WEAPON_CRITICAL_FAILURE_TYPE_COUNT) {
         criticalFailureTableIndex = 0;
     }
 
@@ -4450,9 +4769,9 @@ static int attackDetermineToHit(Object* attacker, int tile, Object* defender, in
     }
 
     if (isRangedWeapon) {
-        toHit += hit_location_penalty[hitLocation];
+        toHit += hitLocationPenalty(hitLocation);
     } else {
-        toHit += hit_location_penalty[hitLocation] / 2;
+        toHit += hitLocationPenalty(hitLocation) / 2;
     }
 
     if (defender != nullptr && (defender->flags & OBJECT_MULTIHEX) != 0) {
@@ -4580,6 +4899,7 @@ static void attackComputeDamage(Attack* attack, int ammoQuantity, int bonusDamag
     DamageCalculationContext context;
     context.attack = attack;
     context.damagePtr = damagePtr;
+    context.ammoQuantity = ammoQuantity > 0 ? ammoQuantity : 0;
     context.damageResistance = damageResistance;
     context.damageThreshold = damageThreshold;
     context.damageBonus = damageBonus;
@@ -4943,7 +5263,7 @@ void _combat_display(Attack* attack)
     }
 
     if (messageListGetItem(&gCombatMessageList, &messageListItem)) {
-        strcpy(you, messageListItem.text);
+        snprintf(you, sizeof(you), "%s", messageListItem.text);
     }
 
     int baseMessageId;
@@ -4964,6 +5284,7 @@ void _combat_display(Attack* attack)
     }
 
     char text[280];
+    text[0] = '\0';
     if (attack->defender != nullptr
         && attack->oops != nullptr
         && attack->defender != attack->oops
@@ -5014,7 +5335,7 @@ void _combat_display(Attack* attack)
             }
         }
 
-        strcat(text, ".");
+        combatAppendText(text, sizeof(text), ".");
 
         displayMonitorAddMessage(text);
     }
@@ -5100,11 +5421,11 @@ void _combat_display(Attack* attack)
                 if (settings.preferences.combat_messages && (attack->attackerFlags & DAM_CRITICAL) != 0 && attack->criticalMessageId != -1) {
                     messageListItem.num = attack->criticalMessageId;
                     if (messageListGetItem(&gCombatMessageList, &messageListItem)) {
-                        strcat(text, messageListItem.text);
+                        combatAppendText(text, sizeof(text), messageListItem.text);
                     }
 
                     if ((attack->defenderFlags & DAM_DEAD) != 0) {
-                        strcat(text, ".");
+                        combatAppendText(text, sizeof(text), ".");
                         displayMonitorAddMessage(text);
 
                         if (attack->defender == gDude) {
@@ -5130,10 +5451,10 @@ void _combat_display(Attack* attack)
                         }
                     }
                 } else {
-                    combatAddDamageFlagsDescription(text, attack->defenderFlags, attack->defender);
+                    combatAddDamageFlagsDescription(text, sizeof(text), attack->defenderFlags, attack->defender);
                 }
 
-                strcat(text, ".");
+                combatAppendText(text, sizeof(text), ".");
 
                 displayMonitorAddMessage(text);
             }
@@ -5170,9 +5491,9 @@ void _combat_display(Attack* attack)
                 }
             }
 
-            combatAddDamageFlagsDescription(text, attack->attackerFlags, attack->attacker);
+            combatAddDamageFlagsDescription(text, sizeof(text), attack->attackerFlags, attack->attacker);
 
-            strcat(text, ".");
+            combatAppendText(text, sizeof(text), ".");
 
             displayMonitorAddMessage(text);
         }
@@ -5180,8 +5501,8 @@ void _combat_display(Attack* attack)
         if ((attack->attackerFlags & DAM_HIT) != 0 || (attack->attackerFlags & DAM_CRITICAL) == 0) {
             if (attack->attackerDamage > 0) {
                 combatCopyDamageAmountDescription(text, sizeof(text), attack->attacker, attack->attackerDamage);
-                combatAddDamageFlagsDescription(text, attack->attackerFlags, attack->attacker);
-                strcat(text, ".");
+                combatAddDamageFlagsDescription(text, sizeof(text), attack->attackerFlags, attack->attacker);
+                combatAppendText(text, sizeof(text), ".");
                 displayMonitorAddMessage(text);
             }
         }
@@ -5191,8 +5512,8 @@ void _combat_display(Attack* attack)
         Object* critter = attack->extras[index];
         if ((critter->data.critter.combat.results & DAM_DEAD) == 0) {
             combatCopyDamageAmountDescription(text, sizeof(text), critter, attack->extrasDamage[index]);
-            combatAddDamageFlagsDescription(text, attack->extrasFlags[index], critter);
-            strcat(text, ".");
+            combatAddDamageFlagsDescription(text, sizeof(text), attack->extrasFlags[index], critter);
+            combatAppendText(text, sizeof(text), ".");
 
             displayMonitorAddMessage(text);
         }
@@ -5205,6 +5526,12 @@ static void combatCopyDamageAmountDescription(char* dest, size_t size, Object* c
     MessageListItem messageListItem;
     char text[40];
     char* name;
+
+    if (dest == nullptr || size == 0 || critter == nullptr) {
+        return;
+    }
+    dest[0] = '\0';
+    text[0] = '\0';
 
     int messageId;
     if (critter == gDude) {
@@ -5219,12 +5546,15 @@ static void combatCopyDamageAmountDescription(char* dest, size_t size, Object* c
         // 506 - You
         messageListItem.num = messageId + 6;
         if (messageListGetItem(&gCombatMessageList, &messageListItem)) {
-            strcpy(text, messageListItem.text);
+            snprintf(text, sizeof(text), "%s", messageListItem.text);
         }
 
         name = text;
     } else {
         name = objectGetName(critter);
+        if (name == nullptr) {
+            name = text;
+        }
 
         if (critterGetStat(critter, STAT_GENDER) == GENDER_MALE) {
             messageId = 600;
@@ -5259,9 +5589,13 @@ static void combatCopyDamageAmountDescription(char* dest, size_t size, Object* c
 }
 
 // 0x425BA4
-static void combatAddDamageFlagsDescription(char* dest, int flags, Object* critter)
+static void combatAddDamageFlagsDescription(char* dest, size_t size, int flags, Object* critter)
 {
     MessageListItem messageListItem;
+
+    if (dest == nullptr || size == 0 || critter == nullptr) {
+        return;
+    }
 
     int num;
     if (critter == gDude) {
@@ -5286,13 +5620,13 @@ static void combatAddDamageFlagsDescription(char* dest, int flags, Object* critt
         // " and "
         messageListItem.num = 108;
         if (messageListGetItem(&gCombatMessageList, &messageListItem)) {
-            strcat(dest, messageListItem.text);
+            combatAppendText(dest, size, messageListItem.text);
         }
 
         // were killed
         messageListItem.num = num + 7;
         if (messageListGetItem(&gCombatMessageList, &messageListItem)) {
-            strcat(dest, messageListItem.text);
+            combatAppendText(dest, size, messageListItem.text);
         }
 
         return;
@@ -5310,23 +5644,23 @@ static void combatAddDamageFlagsDescription(char* dest, int flags, Object* critt
 
     if (flagsListLength != 0) {
         for (int index = 0; index < flagsListLength - 1; index++) {
-            strcat(dest, ", ");
+            combatAppendText(dest, size, ", ");
 
             messageListItem.num = num + flagsList[index];
             if (messageListGetItem(&gCombatMessageList, &messageListItem)) {
-                strcat(dest, messageListItem.text);
+                combatAppendText(dest, size, messageListItem.text);
             }
         }
 
         // " and "
         messageListItem.num = 108;
         if (messageListGetItem(&gCombatMessageList, &messageListItem)) {
-            strcat(dest, messageListItem.text);
+            combatAppendText(dest, size, messageListItem.text);
         }
 
         messageListItem.num = num + flagsList[flagsListLength - 1];
         if (messageListGetItem(&gCombatMessageList, &messageListItem)) {
-            strcat(dest, messageListItem.text);
+            combatAppendText(dest, size, messageListItem.text);
         }
     }
 }
@@ -5451,6 +5785,10 @@ static void _print_tohit(unsigned char* dest, int destPitch, int accuracy)
 // 0x42612C
 static char* hitLocationGetName(Object* critter, int hitLocation)
 {
+    if (critter == nullptr || hitLocation < 0 || hitLocation >= HIT_LOCATION_COUNT) {
+        return nullptr;
+    }
+
     MessageListItem messageListItem;
     messageListItem.num = 1000 + 10 * _art_alias_num(critter->fid & 0xFFF) + hitLocation;
     if (messageListGetItem(&gCombatMessageList, &messageListItem)) {
@@ -5475,14 +5813,26 @@ static void _draw_loc_on_(int a1, int a2)
 // 0x4261CC
 static void _draw_loc_(int eventCode, int color)
 {
+    // Only the eight called-shot rows (0-7) exist; anything else (including
+    // HIT_LOCATION_COUNT) must not index the row tables.
+    if (eventCode < 0 || eventCode >= 8) {
+        return;
+    }
+
     color |= 0x3000000;
 
     if (eventCode >= 4) {
         char* name = hitLocationGetName(gCalledShotCritter, _hit_loc_right[eventCode - 4]);
+        if (name == nullptr) {
+            return;
+        }
         int width = fontGetStringWidth(name);
         windowDrawText(gCalledShotWindow, name, 0, 431 - width, _call_ty[eventCode - 4] - 86, color);
     } else {
         char* name = hitLocationGetName(gCalledShotCritter, _hit_loc_left[eventCode]);
+        if (name == nullptr) {
+            return;
+        }
         windowDrawText(gCalledShotWindow, name, 0, 74, _call_ty[eventCode] - 86, color);
     }
 }
@@ -5634,7 +5984,10 @@ static int calledShotSelectHitLocation(Object* critter, int* hitLocation, int hi
             break;
         }
 
-        if (eventCode >= 0 && eventCode < HIT_LOCATION_COUNT) {
+        // Only rows 0-7 map to hit locations. Event 8 (HIT_LOCATION_COUNT -
+        // 1 is the uncalled location, not a row) and any other code are
+        // ignored rather than indexing past the row tables.
+        if (eventCode >= 0 && eventCode < 8) {
             break;
         }
 
@@ -5659,7 +6012,9 @@ static int calledShotSelectHitLocation(Object* critter, int* hitLocation, int hi
 
     windowDestroy(gCalledShotWindow);
 
-    if (eventCode == KEY_ESCAPE) {
+    // Escape, quit, and anything that is not a row selection cancel the
+    // called shot instead of producing a garbage hit location.
+    if (eventCode < 0 || eventCode >= 8 || _game_user_wants_to_quit != 0) {
         return -1;
     }
 
@@ -5708,10 +6063,39 @@ int iosAimRowRect(int slot, int* x, int* y, int* width, int* height)
     // The panel prints each column's chance as two digits: at 33 on the left
     // and at 453 on the right, 17 pixels tall from _call_ty[row] - 86.
     const int row = slot % 4;
-    if (x != NULL) *x = gCalledShotX + (slot < 4 ? 33 : 453);
-    if (y != NULL) *y = gCalledShotY + _call_ty[row] - 86;
-    if (width != NULL) *width = 18;
-    if (height != NULL) *height = 17;
+    int rectX = gCalledShotX + (slot < 4 ? 33 : 453);
+    int rectY = gCalledShotY + _call_ty[row] - 86;
+    int rectWidth = 18;
+    int rectHeight = 17;
+
+    // Clip to the screen so a partially off-screen called-shot window (small
+    // resolutions) still yields a non-negative, hit-testable rect.
+    const int screenWidth = screenGetWidth();
+    const int screenHeight = screenGetHeight();
+    if (rectX < 0) {
+        rectWidth += rectX;
+        rectX = 0;
+    }
+    if (rectY < 0) {
+        rectHeight += rectY;
+        rectY = 0;
+    }
+    if (screenWidth > 0 && rectX + rectWidth > screenWidth) {
+        rectWidth = screenWidth - rectX;
+    }
+    if (screenHeight > 0 && rectY + rectHeight > screenHeight) {
+        rectHeight = screenHeight - rectY;
+    }
+    if (rectWidth <= 0 || rectHeight <= 0) {
+        if (width != NULL) *width = 0;
+        if (height != NULL) *height = 0;
+        return 0;
+    }
+
+    if (x != NULL) *x = rectX;
+    if (y != NULL) *y = rectY;
+    if (width != NULL) *width = rectWidth;
+    if (height != NULL) *height = rectHeight;
     return 1;
 }
 
@@ -5911,26 +6295,21 @@ void _combat_outline_on()
     }
 
     if (isInCombat()) {
-        for (int index = 0; index < _list_total; index++) {
-            _combat_update_critter_outline_for_los(_combat_list[index], 1);
-        }
+        _combat_update_critters_in_los(true);
     } else {
-        Object** critterList;
+        Object** critterList = nullptr;
         int critterListLength = objectListCreate(-1, gElevation, OBJ_TYPE_CRITTER, &critterList);
-        for (int index = 0; index < critterListLength; index++) {
+        for (int index = 0; critterList != nullptr && index < critterListLength; index++) {
             Object* critter = critterList[index];
-            if (critter != gDude && (critter->data.critter.combat.results & DAM_DEAD) == 0) {
+            if (critter != nullptr && critter != gDude && (critter->data.critter.combat.results & DAM_DEAD) == 0) {
                 _combat_update_critter_outline_for_los(critter, 1);
             }
         }
 
-        if (critterListLength != 0) {
+        if (critterList != nullptr) {
             objectListFree(critterList);
         }
     }
-
-    // NOTE: Uninline.
-    _combat_update_critters_in_los(true);
 
     tileWindowRefresh();
 }
@@ -5938,22 +6317,23 @@ void _combat_outline_on()
 // 0x426BC0
 void _combat_outline_off()
 {
-    int i;
-    int v5;
-    Object** v9;
-
-    if (gCombatState & 1) {
-        for (i = 0; i < _list_total; i++) {
-            objectDisableOutline(_combat_list[i], nullptr);
+    if ((gCombatState & 1) != 0 && _combat_list != nullptr) {
+        for (int i = 0; i < _list_total; i++) {
+            if (_combat_list[i] != nullptr) {
+                objectDisableOutline(_combat_list[i], nullptr);
+            }
         }
     } else {
-        v5 = objectListCreate(-1, gElevation, 1, &v9);
-        for (i = 0; i < v5; i++) {
-            objectDisableOutline(v9[i], nullptr);
-            objectClearOutline(v9[i], nullptr);
+        Object** critterList = nullptr;
+        int critterListLength = objectListCreate(-1, gElevation, OBJ_TYPE_CRITTER, &critterList);
+        for (int i = 0; critterList != nullptr && i < critterListLength; i++) {
+            if (critterList[i] != nullptr) {
+                objectDisableOutline(critterList[i], nullptr);
+                objectClearOutline(critterList[i], nullptr);
+            }
         }
-        if (v5) {
-            objectListFree(v9);
+        if (critterList != nullptr) {
+            objectListFree(critterList);
         }
     }
 
@@ -6051,48 +6431,62 @@ int _combat_explode_scenery(Object* a1, Object* a2)
 // 0x426DDC
 void _combat_delete_critter(Object* obj)
 {
-    // TODO: Check entire function.
-    if (!isInCombat()) {
+    if (!isInCombat() || obj == nullptr || _combat_list == nullptr) {
         return;
     }
 
-    if (_list_total == 0) {
+    if (_list_total <= 0) {
         return;
     }
 
-    int i;
-    for (i = 0; i < _list_total; i++) {
-        if (obj == _combat_list[i]) {
+    int deletedIndex;
+    for (deletedIndex = 0; deletedIndex < _list_total; deletedIndex++) {
+        if (obj == _combat_list[deletedIndex]) {
             break;
         }
     }
 
-    if (i == _list_total) {
+    if (deletedIndex == _list_total) {
         return;
     }
 
-    while (i < (_list_total - 1)) {
+    const int previousTotal = _list_total;
+
+    for (int i = deletedIndex; i < (_list_total - 1); i++) {
         _combat_list[i] = _combat_list[i + 1];
-        aiInfoCopy(i + 1, i);
-        i++;
     }
 
     _list_total--;
 
     _combat_list[_list_total] = obj;
 
-    if (i >= _list_com) {
-        if (i < (_list_noncom + _list_com)) {
-            _list_noncom--;
-        }
-    } else {
+    // Adjust the counts by where the critter was before the shift, not by
+    // the post-shift index.
+    if (deletedIndex < _list_com) {
         _list_com--;
+    } else if (_list_noncom > 0 && deletedIndex - _list_com < _list_noncom) {
+        _list_noncom--;
     }
+    if (_list_com < 0) {
+        _list_com = 0;
+    }
+    if (_list_noncom < 0) {
+        _list_noncom = 0;
+    }
+
+    // Shifted critters keep their aiInfo records and are renumbered so
+    // cid == list index again; the deleted critter no longer has a record.
+    _combatReindexCritters(previousTotal);
+    if (_aiInfoList != nullptr && _list_total >= 0 && _list_total < previousTotal) {
+        memset(&(_aiInfoList[_list_total]), 0, sizeof(_aiInfoList[_list_total]));
+    }
+    obj->cid = -1;
 
     obj->data.critter.combat.ap = 0;
     objectClearOutline(obj, nullptr);
 
     obj->data.critter.combat.whoHitMe = nullptr;
+    obj->data.critter.combat.whoHitMeCid = -1;
     _combatai_delete_critter(obj);
 }
 
@@ -6311,12 +6705,18 @@ static void criticalsInit()
 
                             snprintf(hitLocationSectionKey, sizeof(hitLocationSectionKey), "c_%02d_%d", killType, hitLocation);
 
+                            // The last file entry is the player: remap it to
+                            // the player-table sentinel exactly as mode 1
+                            // does, instead of indexing the kill-type table
+                            // with the raw loop value.
+                            int newKillType = killType == SFALL_KILL_TYPE_COUNT ? SFALL_KILL_TYPE_COUNT : killType;
+
                             for (int effect = 0; effect < CRTICIAL_EFFECT_COUNT; effect++) {
                                 for (int dataMember = 0; dataMember < CRIT_DATA_MEMBER_COUNT; dataMember++) {
-                                    int value = criticalsGetValue(killType, hitLocation, effect, dataMember);
+                                    int value = criticalsGetValue(newKillType, hitLocation, effect, dataMember);
                                     snprintf(key, sizeof(key), "e%d_%s", effect, gCritDataMemberKeys[dataMember]);
                                     if (configGetInt(&criticalsConfig, hitLocationSectionKey, key, &value)) {
-                                        criticalsSetValue(killType, hitLocation, effect, dataMember, value);
+                                        criticalsSetValue(newKillType, hitLocation, effect, dataMember, value);
                                     }
                                 }
                             }
@@ -6344,8 +6744,23 @@ static void criticalsExit()
     criticalsReset();
 }
 
+// Valid kill types are 0..SFALL_KILL_TYPE_COUNT - 1 for the kill-type table
+// plus SFALL_KILL_TYPE_COUNT itself, the player-table sentinel. Anything
+// else (script/config supplied) is rejected by every accessor.
+static bool criticalsIndicesValid(int killType, int hitLocation, int effect, int dataMember)
+{
+    return killType >= 0 && killType <= SFALL_KILL_TYPE_COUNT
+        && hitLocation >= 0 && hitLocation < HIT_LOCATION_COUNT
+        && effect >= 0 && effect < CRTICIAL_EFFECT_COUNT
+        && dataMember >= 0 && dataMember < CRIT_DATA_MEMBER_COUNT;
+}
+
 int criticalsGetValue(int killType, int hitLocation, int effect, int dataMember)
 {
+    if (!criticalsIndicesValid(killType, hitLocation, effect, dataMember)) {
+        return 0;
+    }
+
     if (killType == SFALL_KILL_TYPE_COUNT) {
         return gPlayerCriticalHitTable[hitLocation][effect].values[dataMember];
     } else {
@@ -6355,6 +6770,10 @@ int criticalsGetValue(int killType, int hitLocation, int effect, int dataMember)
 
 void criticalsSetValue(int killType, int hitLocation, int effect, int dataMember, int value)
 {
+    if (!criticalsIndicesValid(killType, hitLocation, effect, dataMember)) {
+        return;
+    }
+
     if (killType == SFALL_KILL_TYPE_COUNT) {
         gPlayerCriticalHitTable[hitLocation][effect].values[dataMember] = value;
     } else {
@@ -6364,6 +6783,10 @@ void criticalsSetValue(int killType, int hitLocation, int effect, int dataMember
 
 void criticalsResetValue(int killType, int hitLocation, int effect, int dataMember)
 {
+    if (!criticalsIndicesValid(killType, hitLocation, effect, dataMember)) {
+        return;
+    }
+
     if (killType == SFALL_KILL_TYPE_COUNT) {
         gPlayerCriticalHitTable[hitLocation][effect].values[dataMember] = gBasePlayerCriticalHitTable[hitLocation][effect].values[dataMember];
     } else {
@@ -6380,6 +6803,9 @@ static void burstModInit()
     if (gBurstModCenterDivisor < 1) {
         gBurstModCenterDivisor = 1;
     }
+    if (gBurstModCenterMultiplier < 0) {
+        gBurstModCenterMultiplier = 0;
+    }
     if (gBurstModCenterMultiplier > gBurstModCenterDivisor) {
         gBurstModCenterMultiplier = gBurstModCenterDivisor;
     }
@@ -6389,6 +6815,9 @@ static void burstModInit()
     if (gBurstModTargetDivisor < 1) {
         gBurstModTargetDivisor = 1;
     }
+    if (gBurstModTargetMultiplier < 0) {
+        gBurstModTargetMultiplier = 0;
+    }
     if (gBurstModTargetMultiplier > gBurstModTargetDivisor) {
         gBurstModTargetMultiplier = gBurstModTargetDivisor;
     }
@@ -6396,14 +6825,36 @@ static void burstModInit()
 
 static int burstModComputeRounds(int totalRounds, int* centerRoundsPtr, int* leftRoundsPtr, int* rightRoundsPtr)
 {
-    int totalRoundsMultiplied = totalRounds * gBurstModCenterMultiplier;
-    int centerRounds = totalRoundsMultiplied / gBurstModCenterDivisor;
-    if ((totalRoundsMultiplied % gBurstModCenterDivisor) != 0) {
+    if (centerRoundsPtr == nullptr || leftRoundsPtr == nullptr || rightRoundsPtr == nullptr) {
+        return 0;
+    }
+
+    if (totalRounds <= 0) {
+        *centerRoundsPtr = 0;
+        *leftRoundsPtr = 0;
+        *rightRoundsPtr = 0;
+        return 0;
+    }
+
+    int centerDivisor = gBurstModCenterDivisor < 1 ? 1 : gBurstModCenterDivisor;
+    int centerMultiplier = gBurstModCenterMultiplier;
+    if (centerMultiplier < 0) {
+        centerMultiplier = 0;
+    } else if (centerMultiplier > centerDivisor) {
+        centerMultiplier = centerDivisor;
+    }
+
+    long long totalRoundsMultiplied = (long long)totalRounds * centerMultiplier;
+    int centerRounds = (int)(totalRoundsMultiplied / centerDivisor);
+    if ((totalRoundsMultiplied % centerDivisor) != 0) {
         centerRounds++;
     }
 
     if (centerRounds == 0) {
         centerRounds++;
+    }
+    if (centerRounds > totalRounds) {
+        centerRounds = totalRounds;
     }
     *centerRoundsPtr = centerRounds;
 
@@ -6411,10 +6862,23 @@ static int burstModComputeRounds(int totalRounds, int* centerRoundsPtr, int* lef
     *leftRoundsPtr = leftRounds;
     *rightRoundsPtr = totalRounds - centerRounds - leftRounds;
 
-    int centerRoundsMultiplied = centerRounds * gBurstModTargetMultiplier;
-    int mainTargetRounds = centerRoundsMultiplied / gBurstModTargetDivisor;
-    if ((centerRoundsMultiplied % gBurstModTargetDivisor) != 0) {
+    int targetDivisor = gBurstModTargetDivisor < 1 ? 1 : gBurstModTargetDivisor;
+    int targetMultiplier = gBurstModTargetMultiplier;
+    if (targetMultiplier < 0) {
+        targetMultiplier = 0;
+    } else if (targetMultiplier > targetDivisor) {
+        targetMultiplier = targetDivisor;
+    }
+
+    long long centerRoundsMultiplied = (long long)centerRounds * targetMultiplier;
+    int mainTargetRounds = (int)(centerRoundsMultiplied / targetDivisor);
+    if ((centerRoundsMultiplied % targetDivisor) != 0) {
         mainTargetRounds++;
+    }
+    if (mainTargetRounds < 0) {
+        mainTargetRounds = 0;
+    } else if (mainTargetRounds > centerRounds) {
+        mainTargetRounds = centerRounds;
     }
 
     return mainTargetRounds;
@@ -6623,7 +7087,11 @@ static void unarmedInitCustom()
                 configGetInt(&unarmedConfig, section, "BonusDamage", &(hitDescription->bonusDamage));
                 configGetInt(&unarmedConfig, section, "BonusCrit", &(hitDescription->bonusCriticalChance));
                 configGetInt(&unarmedConfig, section, "APCost", &(hitDescription->actionPointCost));
-                configGetBool(&unarmedConfig, section, "BonusDamage", &(hitDescription->isPenetrate));
+                if (!configGetBool(&unarmedConfig, section, "Penetrate", &(hitDescription->isPenetrate))) {
+                    if (!configGetBool(&unarmedConfig, section, "IsPenetrate", &(hitDescription->isPenetrate))) {
+                        configGetBool(&unarmedConfig, section, "Penetrating", &(hitDescription->isPenetrate));
+                    }
+                }
                 configGetBool(&unarmedConfig, section, "Secondary", &(hitDescription->isSecondary));
 
                 for (int stat = 0; stat < PRIMARY_STAT_COUNT; stat++) {
@@ -6637,28 +7105,59 @@ static void unarmedInitCustom()
     }
 }
 
+static bool unarmedHitModeValid(int hitMode)
+{
+    return hitMode >= 0 && hitMode < HIT_MODE_COUNT;
+}
+
 int unarmedGetDamage(int hitMode, int* minDamagePtr, int* maxDamagePtr)
 {
+    if (!unarmedHitModeValid(hitMode)) {
+        if (minDamagePtr != nullptr) {
+            *minDamagePtr = 0;
+        }
+        if (maxDamagePtr != nullptr) {
+            *maxDamagePtr = 0;
+        }
+        return 0;
+    }
+
     UnarmedHitDescription* hitDescription = &(gUnarmedHitDescriptions[hitMode]);
-    *minDamagePtr = hitDescription->minDamage;
-    *maxDamagePtr = hitDescription->maxDamage;
+    if (minDamagePtr != nullptr) {
+        *minDamagePtr = hitDescription->minDamage;
+    }
+    if (maxDamagePtr != nullptr) {
+        *maxDamagePtr = hitDescription->maxDamage;
+    }
     return hitDescription->bonusDamage;
 }
 
 int unarmedGetBonusCriticalChance(int hitMode)
 {
+    if (!unarmedHitModeValid(hitMode)) {
+        return 0;
+    }
+
     UnarmedHitDescription* hitDescription = &(gUnarmedHitDescriptions[hitMode]);
     return hitDescription->bonusCriticalChance;
 }
 
 int unarmedGetActionPointCost(int hitMode)
 {
+    if (!unarmedHitModeValid(hitMode)) {
+        return 0;
+    }
+
     UnarmedHitDescription* hitDescription = &(gUnarmedHitDescriptions[hitMode]);
     return hitDescription->actionPointCost;
 }
 
 bool unarmedIsPenetrating(int hitMode)
 {
+    if (!unarmedHitModeValid(hitMode)) {
+        return false;
+    }
+
     UnarmedHitDescription* hitDescription = &(gUnarmedHitDescriptions[hitMode]);
     return hitDescription->isPenetrate;
 }
@@ -6684,6 +7183,16 @@ int unarmedGetKickHitMode(bool isSecondary)
 static int unarmedGetHitModeInRange(int firstHitMode, int lastHitMode, bool isSecondary)
 {
     int hitMode = -1;
+
+    if (gDude == nullptr) {
+        return -1;
+    }
+    if (firstHitMode < 0) {
+        firstHitMode = 0;
+    }
+    if (lastHitMode >= HIT_MODE_COUNT) {
+        lastHitMode = HIT_MODE_COUNT - 1;
+    }
 
     int unarmed = skillGetValue(gDude, SKILL_UNARMED);
     int level = pcGetStat(PC_STAT_LEVEL);
@@ -6830,6 +7339,10 @@ static void damageModCalculateGlovz(DamageCalculationContext* context)
 
 static int damageModGlovzDivRound(int dividend, int divisor)
 {
+    if (divisor <= 0) {
+        return dividend;
+    }
+
     if (dividend < divisor) {
         return dividend != divisor && dividend * 2 <= divisor ? 0 : 1;
     }
@@ -6892,21 +7405,17 @@ static void damageModCalculateYaam(DamageCalculationContext* context)
         damage *= context->combatDifficultyDamageModifier;
         damage /= 100;
 
-        damage -= damage * damageResistance / 100;
+        damage -= damage * calculatedDamageResistance / 100;
 
         if (damage > 0) {
-            context->damagePtr += damage;
+            *context->damagePtr += damage;
         }
     }
 }
 
 int combat_get_hit_location_penalty(int hit_location)
 {
-    if (hit_location >= 0 && hit_location < HIT_LOCATION_COUNT) {
-        return hit_location_penalty[hit_location];
-    } else {
-        return 0;
-    }
+    return hitLocationPenalty(hit_location);
 }
 
 void combat_set_hit_location_penalty(int hit_location, int penalty)
@@ -6928,17 +7437,47 @@ Attack* combat_get_data()
     return &_main_ctd;
 }
 
+// The overlay end/skip buttons inject Return/Space, which only
+// _combat_input consumes. They must therefore only be offered while the
+// dude's own input loop is running: not on NPC turns, not during attack
+// animations, and not while a modal screen (inventory, dialogue, pipboy,
+// called-shot panel, ...) is up, where the key would land in that UI.
+static bool iosCombatPlayerInputActive()
+{
+    if (!isInCombat() || gDude == nullptr || _combat_end_due_to_load != 0) {
+        return false;
+    }
+
+    if (_combat_turn_obj != gDude || _combat_turn_running != 0 || iosCalledShotOpen) {
+        return false;
+    }
+
+    if ((gDude->data.critter.combat.results & (DAM_KNOCKED_OUT | DAM_DEAD | DAM_LOSE_TURN)) != 0) {
+        return false;
+    }
+
+    const int mode = GameMode::getCurrentGameMode();
+    if ((mode & GameMode::kPlayerTurn) == 0) {
+        return false;
+    }
+
+    const int modalModes = GameMode::kCounter | GameMode::kLoot | GameMode::kBarter
+        | GameMode::kDialog | GameMode::kDialogReview | GameMode::kEditor
+        | GameMode::kInventory | GameMode::kUseOn | GameMode::kPipboy
+        | GameMode::kSkilldex | GameMode::kAutomap | GameMode::kWorldmap
+        | GameMode::kSaveGame | GameMode::kLoadGame | GameMode::kOptions
+        | GameMode::kPreferences | GameMode::kHelp | GameMode::kHero;
+    return (mode & modalModes) == 0;
+}
+
 bool iosCombatCanEnd()
 {
-    return isInCombat() && gDude != nullptr && _combat_end_due_to_load == 0;
+    return iosCombatPlayerInputActive();
 }
 
 bool iosCombatCanSkipTurn()
 {
-    return isInCombat()
-        && gDude != nullptr
-        && _combat_end_due_to_load == 0
-        && !_combat_should_end();
+    return iosCombatPlayerInputActive() && !_combat_should_end();
 }
 
 } // namespace fallout

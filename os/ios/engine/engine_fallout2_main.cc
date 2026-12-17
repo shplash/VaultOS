@@ -1,6 +1,8 @@
 #include "main.h"
 
+#include <atomic>
 #include <limits.h>
+#include <stddef.h>
 #include <string.h>
 
 #include "art.h"
@@ -59,7 +61,7 @@ static void main_unload_new();
 static void mainLoop();
 static void showDeath();
 static void _main_death_voiceover_callback();
-static int _mainDeathGrabTextFile(const char* fileName, char* dest);
+static int _mainDeathGrabTextFile(const char* fileName, char* dest, size_t destCapacity);
 static int _mainDeathWordWrap(char* text, int width, short* beginnings, short* count);
 
 // 0x5194C8
@@ -72,16 +74,26 @@ static int _main_game_paused = 0;
 static bool _main_show_death_scene = false;
 
 // 0x614838
-static bool _main_death_voiceover_done;
+// Written by the speech end callback, which may run on the audio thread:
+// atomic so the wait loop below never races a plain bool.
+static std::atomic<bool> _main_death_voiceover_done{ false };
 
 // 0x48099C
 int falloutMain(int argc, char** argv)
 {
+    // Same-process relaunch: no death/pause state from the previous run.
+    _main_game_paused = 0;
+    _main_show_death_scene = false;
+    _main_death_voiceover_done.store(false);
+
     if (!autorunMutexCreate()) {
         return 1;
     }
 
     if (!falloutInit(argc, argv)) {
+        // Close on every exit path: a leaked mutex would fail every later
+        // launch in this process.
+        autorunMutexClose();
         return 1;
     }
 
@@ -120,8 +132,14 @@ int falloutMain(int argc, char** argv)
 
         if (loaded == -1) {
             // The save did not open: the pointer comes back, so the menu
-            // below is reached with a cursor rather than without one.
+            // below is reached with a cursor rather than without one. The
+            // half-initialised map/dude state is unloaded and reset exactly
+            // as the menu load path does, instead of sitting behind the menu.
             mouseShowCursor();
+            paletteFadeTo(gPaletteWhite);
+            main_unload_new();
+            main_reset_system();
+            _main_show_death_scene = 0;
         } else {
             mainLoop();
             paletteFadeTo(gPaletteWhite);
@@ -139,7 +157,7 @@ int falloutMain(int argc, char** argv)
         }
     } else {
         // SFALL: Allow to skip intro movies
-        int skipOpeningMovies;
+        int skipOpeningMovies = 0;
         configGetInt(&gSfallConfig, SFALL_CONFIG_MISC_KEY, SFALL_CONFIG_SKIP_OPENING_MOVIES_KEY, &skipOpeningMovies);
         if (skipOpeningMovies < 1) {
             gameMoviePlay(MOVIE_IPLOGO, GAME_MOVIE_FADE_IN);
@@ -175,14 +193,18 @@ int falloutMain(int argc, char** argv)
                     // SFALL: Override starting map.
                     char* mapName = nullptr;
                     if (configGetString(&gSfallConfig, SFALL_CONFIG_MISC_KEY, SFALL_CONFIG_STARTING_MAP_KEY, &mapName)) {
-                        if (*mapName == '\0') {
+                        if (mapName == nullptr || *mapName == '\0') {
                             mapName = nullptr;
                         }
                     }
 
                     char* mapNameCopy = compat_strdup(mapName != nullptr ? mapName : _mainMap);
-                    _main_load_new(mapNameCopy);
-                    free(mapNameCopy);
+                    if (mapNameCopy != nullptr) {
+                        _main_load_new(mapNameCopy);
+                        free(mapNameCopy);
+                    } else {
+                        _main_load_new(_mainMap);
+                    }
 
                     // SFALL: AfterNewGameStartHook.
                     sfall_gl_scr_exec_start_proc();
@@ -220,7 +242,9 @@ int falloutMain(int argc, char** argv)
                     if (loadGameRc == -1) {
                         debugPrint("\n ** Error running LoadGame()! **\n");
                     } else if (loadGameRc != 0) {
-                        windowDestroy(win);
+                        if (win != -1) {
+                            windowDestroy(win);
+                        }
                         win = -1;
                         mainLoop();
                     }
@@ -320,12 +344,18 @@ static int _main_load_new(char* mapFileName)
 {
     _game_user_wants_to_quit = 0;
     _main_show_death_scene = 0;
+    if (gDude == nullptr || mapFileName == nullptr) {
+        _game_user_wants_to_quit = 1;
+        return -1;
+    }
     gDude->flags &= ~OBJECT_FLAT;
     objectShow(gDude, nullptr);
     mouseHideCursor();
 
     int win = windowCreate(0, 0, screenGetWidth(), screenGetHeight(), _colorTable[0], WINDOW_MODAL | WINDOW_MOVE_ON_TOP);
-    windowRefresh(win);
+    if (win != -1) {
+        windowRefresh(win);
+    }
 
     colorPaletteLoad("color.pal");
     paletteFadeTo(_cmap);
@@ -341,7 +371,9 @@ static int _main_load_new(char* mapFileName)
 
     wmMapMusicStart();
     paletteFadeTo(gPaletteWhite);
-    windowDestroy(win);
+    if (win != -1) {
+        windowDestroy(win);
+    }
     colorPaletteLoad("color.pal");
     paletteFadeTo(_cmap);
     return 0;
@@ -354,6 +386,11 @@ static int main_loadgame_new()
 {
     _game_user_wants_to_quit = 0;
     _main_show_death_scene = 0;
+
+    if (gDude == nullptr) {
+        _game_user_wants_to_quit = 1;
+        return -1;
+    }
 
     gDude->flags &= ~OBJECT_FLAT;
 
@@ -371,7 +408,9 @@ static int main_loadgame_new()
 // 0x480E34
 static void main_unload_new()
 {
-    objectHide(gDude, nullptr);
+    if (gDude != nullptr) {
+        objectHide(gDude, nullptr);
+    }
     _map_exit();
 }
 
@@ -407,7 +446,8 @@ static void mainLoop()
             _main_game_paused = 0;
         }
 
-        if ((gDude->data.critter.combat.results & (DAM_DEAD | DAM_KNOCKED_OUT)) != 0) {
+        if (gDude != nullptr
+            && (gDude->data.critter.combat.results & (DAM_DEAD | DAM_KNOCKED_OUT)) != 0) {
             endgameSetupDeathEnding(ENDGAME_DEATH_ENDING_REASON_DEATH);
             _main_show_death_scene = 1;
             _game_user_wants_to_quit = 2;
@@ -436,12 +476,27 @@ static void showDeath()
         mouseShowCursor();
     }
 
-    int deathWindowX = (screenGetWidth() - DEATH_WINDOW_WIDTH) / 2;
-    int deathWindowY = (screenGetHeight() - DEATH_WINDOW_HEIGHT) / 2;
+    // The death art is 640x480, but the window must fit the actual screen:
+    // on a smaller screen the centred position went negative and the blit
+    // below would overrun the window buffer.
+    const int screenWidth = screenGetWidth();
+    const int screenHeight = screenGetHeight();
+    const int deathWindowWidth = screenWidth < DEATH_WINDOW_WIDTH ? screenWidth : DEATH_WINDOW_WIDTH;
+    const int deathWindowHeight = screenHeight < DEATH_WINDOW_HEIGHT ? screenHeight : DEATH_WINDOW_HEIGHT;
+    if (deathWindowWidth <= 0 || deathWindowHeight <= 0) {
+        if (oldCursorIsHidden) {
+            mouseHideCursor();
+        }
+        gameMouseSetCursor(MOUSE_CURSOR_ARROW);
+        colorCycleEnable();
+        return;
+    }
+    int deathWindowX = (screenWidth - deathWindowWidth) / 2;
+    int deathWindowY = (screenHeight - deathWindowHeight) / 2;
     int win = windowCreate(deathWindowX,
         deathWindowY,
-        DEATH_WINDOW_WIDTH,
-        DEATH_WINDOW_HEIGHT,
+        deathWindowWidth,
+        deathWindowHeight,
         0,
         WINDOW_MOVE_ON_TOP);
     if (win != -1) {
@@ -470,25 +525,59 @@ static void showDeath()
             keyboardReset();
             inputEventQueueReset();
 
-            blitBufferToBuffer(backgroundFrmImage.getData(), 640, 480, 640, windowBuffer, 640);
+            if (backgroundFrmImage.getData() != nullptr) {
+                blitBufferToBuffer(backgroundFrmImage.getData(), deathWindowWidth, deathWindowHeight, DEATH_WINDOW_WIDTH, windowBuffer, deathWindowWidth);
+            }
             backgroundFrmImage.unlock();
 
             const char* deathFileName = endgameDeathEndingGetFileName();
 
-            if (settings.preferences.subtitles) {
+            if (settings.preferences.subtitles && deathFileName != nullptr) {
                 char text[512];
-                if (_mainDeathGrabTextFile(deathFileName, text) == 0) {
+                if (_mainDeathGrabTextFile(deathFileName, text, sizeof(text)) == 0) {
                     debugPrint("\n((ShowDeath)): %s\n", text);
 
+                    const int lineHeight = fontGetLineHeight();
+                    const int textWidth = deathWindowWidth > 80 ? (deathWindowWidth - 80 < 560 ? deathWindowWidth - 80 : 560) : 0;
                     short beginnings[WORD_WRAP_MAX_COUNT];
-                    short count;
-                    if (_mainDeathWordWrap(text, 560, beginnings, &count) == 0) {
-                        unsigned char* p = windowBuffer + 640 * (480 - fontGetLineHeight() * count - 8);
-                        bufferFill(p - 602, 564, fontGetLineHeight() * count + 2, 640, 0);
-                        p += 40;
-                        for (int index = 0; index < count; index++) {
-                            fontDrawText(p, text + beginnings[index], 560, 640, _colorTable[32767]);
-                            p += 640 * fontGetLineHeight();
+                    short count = 0;
+                    if (lineHeight > 0 && textWidth > 0
+                        && _mainDeathWordWrap(text, textWidth, beginnings, &count) == 0
+                        && count > 0) {
+                        // Clamp the line count and every offset to the
+                        // window: a long subtitle must not blit above or
+                        // below the death window buffer.
+                        const int maxLines = (deathWindowHeight - 16) / lineHeight;
+                        if (count > maxLines) {
+                            count = (short)(maxLines > 0 ? maxLines : 0);
+                        }
+                        if (count > 0) {
+                            int textY = deathWindowHeight - lineHeight * count - 8;
+                            if (textY < 0) {
+                                textY = 0;
+                            }
+                            const int fillX = deathWindowWidth >= 602 ? 38 : 0;
+                            const int fillWidth = deathWindowWidth - fillX < 564 ? deathWindowWidth - fillX : 564;
+                            const int fillHeight = lineHeight * count + 2 < deathWindowHeight - textY
+                                ? lineHeight * count + 2
+                                : deathWindowHeight - textY;
+                            if (fillWidth > 0 && fillHeight > 0) {
+                                bufferFill(windowBuffer + deathWindowWidth * textY + fillX,
+                                    fillWidth, fillHeight, deathWindowWidth, 0);
+                            }
+                            const size_t textLength = strlen(text);
+                            for (int index = 0; index < count; index++) {
+                                if (beginnings[index] < 0
+                                    || (size_t)beginnings[index] >= textLength) {
+                                    continue;
+                                }
+                                unsigned char* p = windowBuffer
+                                    + deathWindowWidth * (textY + index * lineHeight)
+                                    + fillX + 2;
+                                if (fillX + 2 < deathWindowWidth) {
+                                    fontDrawText(p, text + beginnings[index], textWidth, deathWindowWidth, _colorTable[32767]);
+                                }
+                            }
                         }
                     }
                 }
@@ -499,14 +588,16 @@ static void showDeath()
             colorPaletteLoad("art\\intrface\\death.pal");
             paletteFadeTo(_cmap);
 
-            _main_death_voiceover_done = false;
+            _main_death_voiceover_done.store(false);
             speechSetEndCallback(_main_death_voiceover_callback);
 
             unsigned int delay;
-            if (speechLoad(deathFileName, 10, 14, 15) == -1) {
+            if (deathFileName == nullptr || speechLoad(deathFileName, 10, 14, 15) == -1) {
                 delay = 3000;
             } else {
-                delay = UINT_MAX;
+                // Capped: a voiceover whose end callback never fires must
+                // not hang the death screen forever.
+                delay = 30000;
             }
 
             _gsound_speech_play_preloaded();
@@ -524,7 +615,7 @@ static void showDeath()
 
                 renderPresent();
                 sharedFpsLimiter.throttle();
-            } while (keyCode == -1 && !_main_death_voiceover_done && getTicksSince(time) < delay);
+            } while (keyCode == -1 && !_main_death_voiceover_done.load() && getTicksSince(time) < delay);
 
             speechSetEndCallback(nullptr);
 
@@ -561,28 +652,58 @@ static void showDeath()
 // 0x4814A8
 static void _main_death_voiceover_callback()
 {
-    _main_death_voiceover_done = true;
+    _main_death_voiceover_done.store(true);
 }
 
 // Read endgame subtitle.
 //
 // 0x4814B4
-static int _mainDeathGrabTextFile(const char* fileName, char* dest)
+static int _mainDeathGrabTextFile(const char* fileName, char* dest, size_t destCapacity)
 {
+    if (fileName == nullptr || dest == nullptr || destCapacity == 0) {
+        return -1;
+    }
+    dest[0] = '\0';
+
     const char* p = strrchr(fileName, '\\');
-    if (p == nullptr) {
+    if (p == nullptr || p[1] == '\0') {
         return -1;
     }
 
+    // The language is interpolated into a path: only a single plain path
+    // component is accepted, anything else falls back to English rather
+    // than escaping the text folder.
+    const char* language = settings.system.language.c_str();
+    bool languageValid = language != nullptr && language[0] != '\0';
+    if (languageValid) {
+        for (const char* c = language; *c != '\0'; c++) {
+            const bool plain = (*c >= 'a' && *c <= 'z') || (*c >= 'A' && *c <= 'Z')
+                || (*c >= '0' && *c <= '9') || *c == '_' || *c == '-';
+            if (!plain) {
+                languageValid = false;
+                break;
+            }
+        }
+    }
+    if (!languageValid) {
+        language = "english";
+    }
+
     char path[COMPAT_MAX_PATH];
-    snprintf(path, sizeof(path), "text\\%s\\cuts\\%s%s", settings.system.language.c_str(), p + 1, ".TXT");
+    int written = snprintf(path, sizeof(path), "text\\%s\\cuts\\%s%s", language, p + 1, ".TXT");
+    if (written < 0 || (size_t)written >= sizeof(path)) {
+        return -1;
+    }
 
     File* stream = fileOpen(path, "rt");
     if (stream == nullptr) {
         return -1;
     }
 
-    while (true) {
+    // Bounded copy: a subtitle file longer than the caller's buffer is
+    // truncated, never overflowed.
+    size_t length = 0;
+    while (length + 1 < destCapacity) {
         int c = fileReadChar(stream);
         if (c == -1) {
             break;
@@ -592,12 +713,11 @@ static int _mainDeathGrabTextFile(const char* fileName, char* dest)
             c = ' ';
         }
 
-        *dest++ = (c & 0xFF);
+        dest[length++] = (char)(c & 0xFF);
     }
+    dest[length] = '\0';
 
     fileClose(stream);
-
-    *dest = '\0';
 
     return 0;
 }
@@ -605,36 +725,58 @@ static int _mainDeathGrabTextFile(const char* fileName, char* dest)
 // 0x481598
 static int _mainDeathWordWrap(char* text, int width, short* beginnings, short* count)
 {
+    if (text == nullptr || beginnings == nullptr || count == nullptr || width <= 0) {
+        return -1;
+    }
+    *count = 0;
+
     while (true) {
         char* sep = strchr(text, ':');
         if (sep == nullptr) {
             break;
         }
 
-        if (sep - 1 < text) {
-            break;
-        }
         sep[0] = ' ';
-        sep[-1] = ' ';
+        if (sep > text) {
+            sep[-1] = ' ';
+        }
     }
 
     if (wordWrap(text, width, beginnings, count) == -1) {
+        *count = 0;
+        return -1;
+    }
+
+    if (*count <= 0) {
+        *count = 0;
         return -1;
     }
 
     // TODO: Probably wrong.
     *count -= 1;
+    if (*count > WORD_WRAP_MAX_COUNT - 1) {
+        *count = WORD_WRAP_MAX_COUNT - 1;
+    }
 
+    const size_t textLength = strlen(text);
     for (int index = 1; index < *count; index++) {
+        if (beginnings[index] < 0 || (size_t)beginnings[index] > textLength) {
+            beginnings[index] = (short)textLength;
+            continue;
+        }
         char* p = text + beginnings[index];
         while (p >= text && *p != ' ') {
             p--;
             beginnings[index]--;
         }
 
-        if (p != nullptr) {
+        if (p >= text && *p == ' ') {
             *p = '\0';
             beginnings[index]++;
+        } else {
+            // No space before this line (one long word): p walked before
+            // the buffer. Write nothing and restart the line at the text.
+            beginnings[index] = 0;
         }
     }
 

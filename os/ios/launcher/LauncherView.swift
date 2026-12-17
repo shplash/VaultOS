@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import ImageIO
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
@@ -47,6 +48,10 @@ struct LauncherView: View {
     @State private var updateOutcome: UpdateOutcome?
     @State private var updatePrompt: UpdatePrompt?
     @State private var hasCheckedForUpdates = false
+    /// Automatic update checks can be turned off in INFO; the manual
+    /// UPDATES button always works. Default on, disclosed in INFO (L7).
+    @State private var updateCheckEnabled =
+        UserDefaults.standard.object(forKey: "launcher.updateCheckEnabled") as? Bool ?? true
     @State private var homeDrag: CGFloat = 0
     @State private var homeAtEdge = false
     @State private var hasSwipedHome = false
@@ -278,7 +283,7 @@ struct LauncherView: View {
             }
 
             let outcome = updateOutcome ?? UpdateOutcome(message: "", address: nil)
-            if let address = outcome.address, let url = URL(string: address) {
+            if let url = LauncherView.validatedReleaseURL(outcome.address) {
                 return Alert(
                     title: Text(L.t("UPDATES")),
                     message: Text(outcome.message),
@@ -407,15 +412,40 @@ struct LauncherView: View {
             + CGFloat(max(0, slots.count - 1)) * spacing
         let limit = min(0, rowWidth - content)
 
-        return HStack(alignment: .top, spacing: LauncherView.autoStackGap) {
-            autoStack()
-                .frame(width: stackWidth, height: cardHeight)
+        // Saves and status are the selected game's state: the incoming
+        // card shows empty slots until it is selected, never the other
+        // game's saves during a swipe (L6).
+        return Group {
+            if selected {
+                HStack(alignment: .top, spacing: LauncherView.autoStackGap) {
+                    autoStack()
+                        .frame(width: stackWidth, height: cardHeight)
 
-            savesRow(game: game,
-                     width: rowWidth,
-                     cardWidth: cardWidth,
-                     cardHeight: cardHeight,
-                     limit: limit)
+                    savesRow(game: game,
+                             width: rowWidth,
+                             cardWidth: cardWidth,
+                             cardHeight: cardHeight,
+                             limit: limit)
+                }
+            } else {
+                HStack(alignment: .top, spacing: LauncherView.autoStackGap) {
+                    autoStack(selected: false)
+                        .frame(width: stackWidth, height: cardHeight)
+
+                    HStack(spacing: spacing) {
+                        ForEach(LauncherView.manualFirst..<(LauncherView.manualFirst + 3), id: \.self) { slot in
+                            saveCard(slot: slot,
+                                     save: nil,
+                                     active: false,
+                                     chosen: false,
+                                     width: cardWidth,
+                                     height: cardHeight)
+                        }
+                    }
+                    .frame(width: rowWidth, alignment: .leading)
+                    .clipped()
+                }
+            }
         }
             .frame(width: width, height: rowHeight, alignment: .topLeading)
             .contentShape(Rectangle())
@@ -435,9 +465,9 @@ struct LauncherView: View {
 
     /// The three automatic saves as one stack, ahead of the row. A tap shows
     /// that save: it is the only one of the three with a card.
-    private func autoStack() -> some View {
+    private func autoStack(selected: Bool = true) -> some View {
         let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
-        let highlighted = activeSave?.slot
+        let highlighted = selected ? activeSave?.slot : nil
 
         return VStack(spacing: 0) {
             ForEach(LauncherView.autoSlots, id: \.self) { slot in
@@ -457,6 +487,7 @@ struct LauncherView: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .disabled(!selected)
                 .accessibilityLabel(LauncherView.automaticTitle(slot))
                 .accessibilityAddTraits(slot == highlighted ? [.isButton, .isSelected] : .isButton)
             }
@@ -470,7 +501,7 @@ struct LauncherView: View {
             return
         }
 
-        UISelectionFeedbackGenerator().selectionChanged()
+        LauncherHaptics.selection()
         autoSlot = slot
         selectedSlot = slot
         withAnimation(reduceMotion ? nil : .easeOut(duration: 0.22)) {
@@ -538,7 +569,8 @@ struct LauncherView: View {
     private func gameDataColumn(game: FalloutGame,
                                 info: LauncherInstallInfo,
                                 width: CGFloat,
-                                height: CGFloat) -> some View {
+                                height: CGFloat,
+                                selected: Bool) -> some View {
         // The heading's line and the two gaps around the buttons come out of
         // the height.
         let spacing: CGFloat = 4
@@ -555,7 +587,7 @@ struct LauncherView: View {
                        mark: installed ? "checkmark" : "xmark",
                        markColour: game.accent)
 
-            if model.isInstalling || model.importSummary != nil {
+            if selected && (model.isInstalling || model.importSummary != nil) {
                 gameDataStatus(game: game)
             } else {
                 // The heading stays on the row's top line and the buttons end
@@ -729,13 +761,13 @@ struct LauncherView: View {
             // Any slot can be picked, empty or not; picking it again lets it
             // go.
             selectedSlot = selectedSlot == slot ? nil : slot
-            UISelectionFeedbackGenerator().selectionChanged()
+            LauncherHaptics.selection()
         }
         // A hold asks in the launcher's own plate: the system's menu put a
         // border round the card, faded it in and out, and drew over the game
         // data beside it.
         .highPriorityGesture(LongPressGesture(minimumDuration: 0.5).onEnded { _ in
-            if let save = save {
+            if let save = save, !model.isInstalling {
                 deleteCandidate = save
             }
         })
@@ -750,17 +782,17 @@ struct LauncherView: View {
     }
 
     /// The save's picture, filling the card and clipped to its corners, so the
-    /// border lands on its outer pixels.
+    /// border lands on its outer pixels. Decoding is bounded, downsampled,
+    /// cached and off the main thread (M8): a crafted preview.png in a save
+    /// slot cannot hang or exhaust the launcher on redraw.
     @ViewBuilder
     private func savePicture(save: LauncherModel.LauncherSave,
                              width: CGFloat,
                              height: CGFloat) -> some View {
         let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
 
-        if let url = save.preview, let image = UIImage(contentsOfFile: url.path) {
-            Image(uiImage: image)
-                .resizable()
-                .aspectRatio(contentMode: .fill)
+        if let url = save.preview {
+            SavePreviewImage(url: url, modified: save.modified)
                 .frame(width: width, height: height)
                 .clipped()
                 // The engine writes the shot from the raw palette, without the
@@ -917,8 +949,10 @@ struct LauncherView: View {
     /// A hold asks before the save goes: the launcher deletes the slot, and the
     /// game writes its own three saves again while it runs.
     private func deleteWarning(_ save: LauncherModel.LauncherSave) -> some View {
-        WarningPlate(title: L.t("Delete this save?"),
-                     message: L.t("The save is taken out of this installation. The game writes its own three automatic saves again the next time it runs."),
+        // The warning names the exact save, game and slot being deleted.
+        let named = "\(saveTitle(save)) — \(save.game.title) · SLOT \(save.slot)"
+        return WarningPlate(title: L.t("Delete this save?"),
+                     message: named + "\n" + L.t("The save is taken out of this installation. The game writes its own three automatic saves again the next time it runs."),
                      destructive: true,
                      actions: {
                          Button(L.t("CANCEL")) {
@@ -953,7 +987,8 @@ struct LauncherView: View {
             // An empty slot starts the game rather than loading a save that is
             // not there.
             if !picksEmptySlot, let save = activeSave {
-                LauncherMusic.shared.stop()
+                // Music stops inside model.play only once the options have
+                // applied; a failure resumes it (L10).
                 model.play(onPlay: onPlay, loadSlot: save.slot)
             } else if model.saves.isEmpty {
                 // There is no save to lose: ask for the new game's difficulty
@@ -987,8 +1022,8 @@ struct LauncherView: View {
             .frame(maxWidth: .infinity, minHeight: LauncherView.continueHeight - 16)
         }
         .buttonStyle(PrimaryButtonStyle(accent: accent, verticalPadding: 8))
-        .disabled(model.install.installed == 0 || model.isInstalling)
-        .opacity(model.install.installed == 1 ? 1 : 0.35)
+        .disabled(model.install.installed == 0 || model.isInstalling || model.relaunchBlocked)
+        .opacity(model.install.installed == 1 && !model.relaunchBlocked ? 1 : 0.35)
     }
 
     /// The save on the picked slot, if it has one.
@@ -1029,7 +1064,7 @@ struct LauncherView: View {
 
     /// The save CONTINUE would open, if it has one.
     private var continueSave: LauncherModel.LauncherSave? {
-        guard !model.isInstalling, !picksEmptySlot else {
+        guard !model.isInstalling, !model.relaunchBlocked, !picksEmptySlot else {
             return nil
         }
 
@@ -1056,6 +1091,12 @@ struct LauncherView: View {
     }
 
     private var statusText: String {
+        if model.relaunchBlocked {
+            // One engine per process: say so instead of offering a relaunch
+            // over stale engine state (H1).
+            return L.t("RESTART APP TO PLAY AGAIN")
+        }
+
         if model.isInstalling {
             return installingLabel
         }
@@ -1126,6 +1167,7 @@ struct LauncherView: View {
                         .opacity(isSelected ? 1 : 0.45)
                         .offset(x: offset)
                         .allowsHitTesting(isSelected && !isPaging)
+                        .accessibilityHidden(!isSelected)
                 }
             }
             // The card runs from the top of the page to the bottom of Play beside
@@ -1166,6 +1208,11 @@ struct LauncherView: View {
                     return
                 }
 
+                // No game switch while an operation runs: its completion
+                // belongs to the game on screen (M1).
+                guard !model.isInstalling else {
+                    return
+                }
                 guard abs(value.translation.width) > abs(value.translation.height) * 1.2 else {
                     return
                 }
@@ -1216,7 +1263,7 @@ struct LauncherView: View {
                 withAnimation(reduceMotion ? .easeOut(duration: duration) : .spring(response: 0.34, dampingFraction: 0.86)) {
                     homeDrag = 0
                     if changed {
-                        model.selectedGame = target
+                        model.selectGame(target)
                     }
                 }
                 if changed {
@@ -1273,6 +1320,7 @@ struct LauncherView: View {
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .disabled(model.isInstalling)
                     .accessibilityLabel(game.title)
                     .accessibilityAddTraits(model.selectedGame == game ? .isSelected : [])
                 }
@@ -1283,8 +1331,11 @@ struct LauncherView: View {
     }
 
     private func switchHome(to game: FalloutGame) {
+        guard !model.isInstalling else {
+            return
+        }
         withAnimation(reduceMotion ? .easeOut(duration: 0.2) : .spring(response: 0.34, dampingFraction: 0.82)) {
-            model.selectedGame = game
+            model.selectGame(game)
         }
     }
 
@@ -1361,7 +1412,8 @@ struct LauncherView: View {
                 gameDataColumn(game: game,
                                info: info,
                                width: filesWidth,
-                               height: rowHeight)
+                               height: rowHeight,
+                               selected: selected)
                     .padding(.leading, 18)
             }
             .frame(height: rowHeight)
@@ -1523,7 +1575,7 @@ struct LauncherView: View {
                                         address: String,
                                         @ViewBuilder glyph: () -> Glyph) -> some View {
         return Button {
-            if let url = URL(string: address) {
+            if let url = URL(string: address), url.scheme?.lowercased() == "https" {
                 UIApplication.shared.open(url)
             }
         } label: {
@@ -1660,7 +1712,7 @@ struct LauncherView: View {
 
     private func wikiLink(_ title: String, address: String, primary: Bool) -> some View {
         Button {
-            if let url = URL(string: address) {
+            if let url = URL(string: address), url.scheme?.lowercased() == "https" {
                 UIApplication.shared.open(url)
             }
         } label: {
@@ -1706,7 +1758,32 @@ struct LauncherView: View {
                 resetAllButton
             }
             .padding(.horizontal, Metrics.sheetInset)
-            .padding(.bottom, 10)
+            .padding(.bottom, 6)
+
+            // Disclosure and opt-out for the automatic check (L7): it asks
+            // GitHub on launch, and only then.
+            HStack(spacing: 8) {
+                Text(L.t("Check for updates on launch (asks GitHub)"))
+                    .font(Vault.label(9))
+                    .kerning(0.2)
+                    .foregroundColor(Theme.faint)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+
+                Button {
+                    updateCheckEnabled.toggle()
+                    UserDefaults.standard.set(updateCheckEnabled, forKey: "launcher.updateCheckEnabled")
+                } label: {
+                    PillToggle(isOn: updateCheckEnabled, accent: accent)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(L.t("Check for updates on launch"))
+                .accessibilityValue(L.t(updateCheckEnabled ? "On" : "Off"))
+
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, Metrics.sheetInset)
+            .padding(.bottom, 8)
 
             Rectangle()
                 .fill(accent.opacity(0.55))
@@ -1718,7 +1795,7 @@ struct LauncherView: View {
                     // The licence asks a modified copy to say so: this is that
                     // notice.
                     tip("Engines", "A modified version of Fallout Community Edition and Fallout 2 Community Edition by Alexander Batalov (alexbatalov), under the Sustainable Use License.")
-                    tip("Libraries", "SDL 2.0, zlib, fpattern, libarchive, liblzma and adecode, with Octicons, Boxicons and Anton. Their notices are inside the app, and in the project's third_party folder.")
+                    tip("Libraries", "SDL 2.26.1, zlib, fpattern, libarchive, liblzma and adecode, with Octicons, Boxicons and Anton. Their notices are inside the app, and in the project's third_party folder.")
                     tip("Notices", "Fallout is a trademark of Bethesda Softworks. Unofficial fan project, not affiliated with Bethesda or Interplay. You must own the games to play.")
                     footnote("The app contains no game data; bring your own installation.")
                 }
@@ -1794,6 +1871,21 @@ struct LauncherView: View {
         .accessibilityLabel(L.t("Reset all settings"))
     }
 
+    /// A release-page address from the network is opened only if it is
+    /// exactly an HTTPS page of this project's GitHub repository (L7).
+    private static func validatedReleaseURL(_ address: String?) -> URL? {
+        guard let address = address,
+              let url = URL(string: address),
+              url.scheme?.lowercased() == "https",
+              url.host?.lowercased() == "github.com",
+              url.user == nil, url.password == nil,
+              url.port == nil || url.port == 443,
+              url.path.lowercased().hasPrefix("/shplash/vaultos/") else {
+            return nil
+        }
+        return url
+    }
+
     /// Compares this build with the newest release; a check that could not be
     /// made says so instead of looking up to date.
     private func checkForUpdates() {
@@ -1831,7 +1923,7 @@ struct LauncherView: View {
                                           error: Error?,
                                           current: String) -> UpdateOutcome {
         guard error == nil,
-              let data = data,
+              let data = data, data.count <= 1_048_576,
               let releases = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
             return UpdateOutcome(message: L.t("Could not check for updates. Try again later."),
                                  address: nil)
@@ -1845,7 +1937,7 @@ struct LauncherView: View {
 
         // Tags are written v1.0.1 as often as 1.0.1.
         let latest = tag.hasPrefix("v") || tag.hasPrefix("V") ? String(tag.dropFirst()) : tag
-        let address = release["html_url"] as? String
+        let address = validatedReleaseURL(release["html_url"] as? String)?.absoluteString
 
         if compareVersions(latest, current) > 0 {
             return UpdateOutcome(message: "\(L.t("Update available")) \(latest) · \(L.t("you have")) \(current)",
@@ -1856,7 +1948,7 @@ struct LauncherView: View {
 
     private static func promptFromGitHub(data: Data?, error: Error?, current: String) -> UpdatePrompt? {
         guard error == nil,
-              let data = data,
+              let data = data, data.count <= 1_048_576,
               let releases = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]],
               let release = releases.first,
               let tag = release["tag_name"] as? String else {
@@ -1868,10 +1960,11 @@ struct LauncherView: View {
             return nil
         }
 
-        let notes = (release["body"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let body = (release["body"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let notes = String(body.prefix(4000))
         return UpdatePrompt(version: latest,
                             notes: notes,
-                            address: release["html_url"] as? String)
+                            address: validatedReleaseURL(release["html_url"] as? String)?.absoluteString)
     }
 
     private func checkForUpdatesOnLaunch() {
@@ -1879,6 +1972,9 @@ struct LauncherView: View {
             return
         }
         hasCheckedForUpdates = true
+        guard updateCheckEnabled else {
+            return
+        }
 
         guard let url = URL(string: "https://api.github.com/repos/shplash/vaultos/releases?per_page=1") else {
             return
@@ -2203,17 +2299,19 @@ struct LauncherView: View {
     private func volumeRow(_ title: String, value: Binding<Double>) -> some View {
         row(title, detail: nil) {
             HStack(spacing: 12) {
+                // The native slider is the adjustable VoiceOver element;
+                // the percentage beside it is decoration (L11).
                 Slider(value: value, in: 0...100)
                     .accentColor(accent)
                     .frame(maxWidth: 320)
-                    .accessibilityHidden(true)
+                    .accessibilityLabel(L.t(title))
+                    .accessibilityValue("\(Int(value.wrappedValue.rounded()))%")
 
                 Text(verbatim: "\(Int(value.wrappedValue.rounded()))%")
                     .font(Vault.label(10))
                     .foregroundColor(Theme.dim)
                     .frame(width: 38, alignment: .trailing)
-                    .accessibilityLabel(L.t(title) + " %")
-                    .accessibilityValue("\(Int(value.wrappedValue.rounded()))%")
+                    .accessibilityHidden(true)
             }
         }
     }
@@ -2388,14 +2486,14 @@ struct LauncherView: View {
                     Slider(value: $model.controlsOpacity, in: 0.10...1)
                         .accentColor(accent)
                         .frame(maxWidth: 320)
-                        .accessibilityHidden(true)
+                        .accessibilityLabel(L.t("Opacity"))
+                        .accessibilityValue("\(Int((model.controlsOpacity * 100).rounded()))%")
 
                     Text(verbatim: "\(Int((model.controlsOpacity * 100).rounded()))%")
                         .font(Vault.label(10))
                         .foregroundColor(Theme.dim)
                         .frame(width: 38, alignment: .trailing)
-                        .accessibilityLabel(L.t("Opacity"))
-                        .accessibilityValue("\(Int((model.controlsOpacity * 100).rounded()))%")
+                        .accessibilityHidden(true)
                 }
             }
             // Greyed while the controls are off, like the rows above.
@@ -2561,7 +2659,7 @@ struct LauncherView: View {
                         closeDifficulty()
                         model.gameDifficulty = game
                         model.combatDifficulty = combat
-                        LauncherMusic.shared.stop()
+                        // Music stops in model.play only on success (L10).
                         model.play(onPlay: onPlay, loadSlot: nil)
                     } label: {
                         Text(L.t("CONTINUE"))
@@ -2613,7 +2711,7 @@ struct LauncherView: View {
                             guard selection.wrappedValue != index else {
                                 return
                             }
-                            UISelectionFeedbackGenerator().selectionChanged()
+                            LauncherHaptics.selection()
                             withAnimation(.easeInOut(duration: 0.15)) {
                                 selection.wrappedValue = index
                             }
@@ -2639,8 +2737,10 @@ struct LauncherView: View {
     }
 
     private func askDifficulty() {
-        pendingGameDifficulty = 1
-        pendingCombatDifficulty = 1
+        // Start from the stored difficulties, not always Normal: continuing
+        // must not silently reset a player's earlier choice (L1).
+        pendingGameDifficulty = min(max(model.gameDifficulty, 0), 2)
+        pendingCombatDifficulty = min(max(model.combatDifficulty, 0), 2)
         showDifficultyPicker = true
     }
 
@@ -2669,6 +2769,9 @@ struct LauncherView: View {
                          Button(L.t("RESET ALL")) {
                              showResetAllWarning = false
                              model.resetEverything()
+                             musicMuted = false
+                             updateCheckEnabled = true
+                             LauncherMusic.shared.playIfAvailable()
                          }
                          .buttonStyle(ChipStyle(accent: accent, look: .destructive, minHeight: 36))
                      })
@@ -2693,7 +2796,7 @@ struct LauncherView: View {
 
                          Spacer(minLength: 0)
 
-                         if let address = prompt.address, let url = URL(string: address) {
+                         if let url = LauncherView.validatedReleaseURL(prompt.address) {
                              Button {
                                  UIApplication.shared.open(url)
                              } label: {
@@ -2745,12 +2848,19 @@ struct LauncherView: View {
         model.musicVolume = 70
         model.sfxVolume = 70
         model.speechVolume = 70
+        // Launcher music is a row on this page: unmute it too (L1).
+        musicMuted = false
+        LauncherMusic.isMuted = false
+        LauncherMusic.shared.playIfAvailable()
     }
 
     private func resetGame() {
-        model.language = 0
+        // The device-language default, not forced English (L1/L2).
+        model.language = LauncherModel.deviceLanguage
         model.alwaysRun = true
         model.targetHighlight = 1
+        model.gameDifficulty = 1
+        model.combatDifficulty = 1
         model.autoSaveMinutes = 5
         model.saveHaptics = true
         model.buttonHaptics = false
@@ -2763,6 +2873,9 @@ struct LauncherView: View {
         model.touchControls = true
         model.autoTarget = true
         model.buttonColour = ControlColour.white.rawValue
+        // The layout itself is a row on this page: both profiles of this
+        // game go back to their defaults (L1).
+        ControlLayout.resetAllProfiles(game: model.selectedGame)
     }
 
     // MARK: - Sheet pieces
@@ -3374,7 +3487,13 @@ private struct ShareSheet: UIViewControllerRepresentable {
 
     func makeUIViewController(context: Context) -> UIActivityViewController {
         let controller = UIActivityViewController(activityItems: items, applicationActivities: nil)
-        let source = UIApplication.shared.windows.first
+        // The foreground scene's key window, not the deprecated global list.
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let windows = scenes
+            .sorted { ($0.activationState == .foregroundActive ? 0 : 1) < ($1.activationState == .foregroundActive ? 0 : 1) }
+            .flatMap { $0.windows }
+            .filter { !$0.isHidden }
+        let source = windows.first { $0.isKeyWindow } ?? windows.first
         controller.popoverPresentationController?.sourceView = source
         if let source = source {
             controller.popoverPresentationController?.sourceRect = CGRect(x: source.bounds.midX,
@@ -3580,6 +3699,8 @@ private struct TouchControlEditor: View {
                 Slider(value: $model.controlsOpacity, in: 0.10...1)
                     .accentColor(accent)
                     .frame(width: 76)
+                    .accessibilityLabel(L.t("Opacity"))
+                    .accessibilityValue("\(Int((model.controlsOpacity * 100).rounded()))%")
 
                 Text(verbatim: "\(Int((model.controlsOpacity * 100).rounded()))%")
                     .font(.system(size: 9, weight: .semibold, design: .monospaced))
@@ -3596,6 +3717,8 @@ private struct TouchControlEditor: View {
                 Slider(value: scaleBinding(for: selected), in: 0.55...1.8)
                     .accentColor(accent)
                     .frame(width: 76)
+                    .accessibilityLabel(L.t("Control size"))
+                    .accessibilityValue(sizePercent)
                     .disabled(selected == nil)
                     .opacity(selected == nil ? 0.4 : 1)
 
@@ -3667,35 +3790,115 @@ private struct TouchControlEditor: View {
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
+    /// Imports a layout file atomically into one profile (L3): the file is
+    /// size-capped and read bounded, every value must be finite and in
+    /// range, a preset line is only honoured before any control line, and
+    /// nothing is applied unless the whole file validates — a bad file
+    /// leaves the current layout exactly as it was.
     private func applyLayout(from url: URL) {
-        guard let text = try? String(contentsOf: url, encoding: .utf8) else {
-            LauncherLog.write("layout import: \(url.lastPathComponent) could not be read")
+        let maximumBytes = 256 * 1024
+        let values = try? url.resourceValues(forKeys: [.fileSizeKey, .isSymbolicLinkKey])
+        guard values?.isSymbolicLink != true,
+              let size = values?.fileSize, size > 0, size <= maximumBytes,
+              let handle = try? FileHandle(forReadingFrom: url) else {
+            LauncherLog.write("layout import: \(url.lastPathComponent) rejected (unreadable or over \(maximumBytes) bytes)")
+            return
+        }
+        let data = (try? handle.read(upToCount: maximumBytes + 1)) ?? Data()
+        try? handle.close()
+        guard data.count <= maximumBytes,
+              let text = String(data: data, encoding: .utf8) else {
+            LauncherLog.write("layout import: \(url.lastPathComponent) rejected (not bounded UTF-8 text)")
             return
         }
 
-        var applied = 0
+        var targetProfile = profile
+        var seenPreset = false
+        var stagedCenters: [TouchControl: CGPoint] = [:]
+        var stagedScales: [TouchControl: CGFloat] = [:]
+        var stagedTraySide: ControlLayout.TraySide?
+        var sawControlLine = false
+        let gameControls = Set(TouchControl.controls(for: game))
+
         for line in text.split(separator: "\n") {
-            let fields = line.split(separator: "\t", omittingEmptySubsequences: false)
-            guard fields.count >= 8, let control = TouchControl(rawValue: String(fields[0])) else {
-                let entry = String(line).trimmingCharacters(in: .whitespaces)
-                if entry.hasPrefix("tray:") {
-                    let side = String(entry.dropFirst(5)).trimmingCharacters(in: .whitespaces)
-                    ControlLayout.setTraySide(side == "left" ? .left : .right, profile: profile, game: game)
-                } else if entry.hasPrefix("preset:") {
-                    profile = entry.contains("1") ? .half : .full
+            let entry = String(line).trimmingCharacters(in: .whitespaces)
+            if entry.hasPrefix("preset:") {
+                // A preset after controls would split the file across two
+                // profiles: reject rather than guess.
+                guard !sawControlLine, stagedTraySide == nil, !seenPreset else {
+                    LauncherLog.write("layout import: \(url.lastPathComponent) rejected (preset after controls)")
+                    return
                 }
+                let name = String(entry.dropFirst("preset:".count))
+                    .trimmingCharacters(in: .whitespaces)
+                switch name {
+                case "PRESET 1", "1":
+                    targetProfile = .half
+                case "PRESET 2", "2":
+                    targetProfile = .full
+                default:
+                    LauncherLog.write("layout import: \(url.lastPathComponent) rejected (unknown preset)")
+                    return
+                }
+                seenPreset = true
                 continue
             }
-            guard control != .tray,
-                  let x = Double(String(fields[1])),
-                  let y = Double(String(fields[2])),
-                  let scale = Double(String(fields[5])) else {
+            if entry.hasPrefix("tray:") {
+                let side = String(entry.dropFirst("tray:".count))
+                    .trimmingCharacters(in: .whitespaces)
+                guard side == "left" || side == "right", stagedTraySide == nil else {
+                    LauncherLog.write("layout import: \(url.lastPathComponent) rejected (bad tray line)")
+                    return
+                }
+                stagedTraySide = side == "left" ? .left : .right
                 continue
             }
 
-            ControlLayout.setCenter(CGPoint(x: x, y: y), for: control, profile: profile, game: game)
-            ControlLayout.setScale(CGFloat(scale), for: control, profile: profile, game: game)
-            applied += 1
+            let fields = line.split(separator: "\t", omittingEmptySubsequences: false)
+            guard fields.count >= 8, let control = TouchControl(rawValue: String(fields[0])) else {
+                // Header and metadata lines are ignored, as before.
+                continue
+            }
+            sawControlLine = true
+            guard let x = Double(String(fields[1])),
+                  let y = Double(String(fields[2])),
+                  let scale = Double(String(fields[5])),
+                  x.isFinite, y.isFinite, scale.isFinite,
+                  (0...1).contains(x), (0...1).contains(y),
+                  (0.55...2.0).contains(scale) else {
+                LauncherLog.write("layout import: \(url.lastPathComponent) rejected (bad value for \(control.rawValue))")
+                return
+            }
+            // The tray's own line is in every export; its position is
+            // derived from QUICK SAVE and the tray side, so it is validated
+            // above and not applied, as before. Controls the other game has
+            // are likewise skipped, not applied to this game's layout.
+            guard control != .tray, gameControls.contains(control) else {
+                continue
+            }
+            guard stagedCenters[control] == nil else {
+                LauncherLog.write("layout import: \(url.lastPathComponent) rejected (duplicate \(control.rawValue))")
+                return
+            }
+            stagedCenters[control] = CGPoint(x: x, y: y)
+            stagedScales[control] = CGFloat(scale)
+        }
+
+        guard !stagedCenters.isEmpty || stagedTraySide != nil else {
+            LauncherLog.write("layout import: \(url.lastPathComponent) rejected (no controls)")
+            return
+        }
+
+        // Whole file validated: apply to the one target profile.
+        profile = targetProfile
+        for (control, center) in stagedCenters {
+            ControlLayout.setCenter(center, for: control, profile: targetProfile, game: game)
+            if let scale = stagedScales[control] {
+                ControlLayout.setScale(scale, for: control, profile: targetProfile, game: game)
+            }
+        }
+        if let stagedTraySide = stagedTraySide {
+            ControlLayout.setTraySide(stagedTraySide, profile: targetProfile, game: game)
         }
 
         centers = ControlLayout.allCenters(profile: profile, game: game)
@@ -3703,7 +3906,7 @@ private struct TouchControlEditor: View {
         dragOrigins.removeAll()
         selected = nil
         revision += 1
-        LauncherLog.write("layout import: \(url.lastPathComponent) applied \(applied) controls")
+        LauncherLog.write("layout import: \(url.lastPathComponent) applied \(stagedCenters.count) controls")
     }
 
     private func layoutText(in size: CGSize) -> URL? {
@@ -4055,6 +4258,104 @@ private struct TouchControlEditor: View {
 
 
 
+
+// MARK: - Save preview
+
+/// A save slot's preview, decoded as a bounded thumbnail off the main
+/// thread and cached by path, size and modification date. Files over the
+/// cap, and images ImageIO cannot thumbnail within the pixel bound, draw
+/// as the empty plate instead of decoding at full size (M8).
+private struct SavePreviewImage: View {
+    let url: URL
+    let modified: Date
+
+    @State private var image: UIImage?
+    @State private var loadedKey: String?
+
+    private static let cache: NSCache<NSString, UIImage> = {
+        let cache = NSCache<NSString, UIImage>()
+        cache.countLimit = 32
+        return cache
+    }()
+    private static let maximumFileBytes = 8 * 1024 * 1024
+    private static let maximumPixelSize = 640
+
+    private var cacheKey: String {
+        let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
+        return "\(url.path)|\(size)|\(modified.timeIntervalSince1970)"
+    }
+
+    var body: some View {
+        Group {
+            if let image = image, loadedKey == cacheKey {
+                Image(uiImage: image)
+                    .resizable()
+                    .aspectRatio(contentMode: .fill)
+            } else {
+                Color.white.opacity(0.05)
+            }
+        }
+        .onAppear {
+            load()
+        }
+        .onChange(of: url) { _ in
+            load()
+        }
+        .onChange(of: modified) { _ in
+            load()
+        }
+    }
+
+    private func load() {
+        let key = cacheKey
+        if loadedKey == key, image != nil {
+            return
+        }
+        if let cached = SavePreviewImage.cache.object(forKey: key as NSString) {
+            image = cached
+            loadedKey = key
+            return
+        }
+        image = nil
+        loadedKey = nil
+
+        let fileURL = url
+        DispatchQueue.global(qos: .utility).async {
+            let thumbnail = SavePreviewImage.thumbnail(of: fileURL)
+            DispatchQueue.main.async {
+                if let thumbnail = thumbnail {
+                    SavePreviewImage.cache.setObject(thumbnail, forKey: key as NSString)
+                }
+                // Only apply if this view still shows the same file.
+                guard cacheKey == key else {
+                    return
+                }
+                image = thumbnail
+                loadedKey = key
+            }
+        }
+    }
+
+    private static func thumbnail(of url: URL) -> UIImage? {
+        let values = try? url.resourceValues(forKeys: [.fileSizeKey, .isSymbolicLinkKey])
+        guard values?.isSymbolicLink != true,
+              let size = values?.fileSize, size > 0, size <= maximumFileBytes,
+              let source = CGImageSourceCreateWithURL(url as CFURL, nil) else {
+            return nil
+        }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: maximumPixelSize,
+            kCGImageSourceShouldCacheImmediately: false,
+        ]
+        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
+            return nil
+        }
+        return UIImage(cgImage: cgImage)
+    }
+}
+
 // MARK: - Launcher log
 
 /// What the launcher itself did: each picker, what it handed back and what each
@@ -4063,9 +4364,35 @@ private struct TouchControlEditor: View {
 /// the player: it exists so a picker that does nothing can be read instead of
 /// guessed at.
 enum LauncherLog {
-    static func write(_ message: String) {
-        NSLog("VaultOS: %@", message)
+    /// Serialises every write, from whichever thread logged (L8).
+    private static let queue = DispatchQueue(label: "vaultos.launcher-log")
+    /// The same bounds the C++ core keeps its player logs within
+    /// (LAUNCHER_LOG_LIMIT_BYTES / LAUNCHER_LOG_KEEP_BYTES).
+    private static let limitBytes = 128 * 1024
+    private static let keepBytes = 32 * 1024
 
+    static func write(_ message: String) {
+        let safe = redacted(message)
+        NSLog("VaultOS: %@", safe)
+        queue.sync {
+            append(safe)
+        }
+    }
+
+    /// Full paths never reach the log: an absolute path is reduced to its
+    /// last component, and a message is capped, so a shared log does not
+    /// leak container/user naming (L8). Callers log basenames already;
+    /// this is the backstop.
+    private static func redacted(_ message: String) -> String {
+        var result = String(message.prefix(512))
+        if let regex = try? NSRegularExpression(pattern: #"/(?:[^\s/:]+/)+([^\s/]+)"#) {
+            let range = NSRange(result.startIndex..., in: result)
+            result = regex.stringByReplacingMatches(in: result, range: range, withTemplate: "$1")
+        }
+        return result
+    }
+
+    private static func append(_ message: String) {
         let manager = FileManager.default
         guard let documents = manager.urls(for: .documentDirectory, in: .userDomainMask).first else {
             return
@@ -4084,12 +4411,43 @@ enum LauncherLog {
         }
 
         let file = folder.appendingPathComponent("vaultos-launcher.log")
+        // A planted symlink at the log path is replaced, not followed.
+        if (try? file.resourceValues(forKeys: [.isSymbolicLinkKey]))?.isSymbolicLink == true {
+            try? manager.removeItem(at: file)
+        }
+        trim(file)
         if let handle = try? FileHandle(forWritingTo: file) {
             handle.seekToEndOfFile()
             handle.write(data)
             try? handle.close()
         } else {
             try? data.write(to: file)
+        }
+    }
+
+    /// Past the limit, the log is cut back to its newest keepBytes, from a
+    /// line boundary, so it cannot grow without bound (L8).
+    private static func trim(_ file: URL) {
+        let manager = FileManager.default
+        guard let size = (try? file.resourceValues(forKeys: [.fileSizeKey]))?.fileSize,
+              size > limitBytes,
+              let handle = try? FileHandle(forReadingFrom: file) else {
+            return
+        }
+        let start = UInt64(max(0, size - keepBytes))
+        try? handle.seek(toOffset: start)
+        var tail = (try? handle.readToEnd()) ?? Data()
+        try? handle.close()
+        if let newline = tail.firstIndex(of: UInt8(ascii: "\n")), newline + 1 < tail.count {
+            tail = tail[(newline + 1)...]
+        }
+        // Write beside then replace, so a crash mid-trim keeps a whole log.
+        let temporary = file.appendingPathExtension("trimming")
+        do {
+            try tail.write(to: temporary, options: [.atomic])
+            _ = try manager.replaceItemAt(file, withItemAt: temporary)
+        } catch {
+            try? manager.removeItem(at: temporary)
         }
     }
 }
@@ -4105,6 +4463,7 @@ final class LauncherDocumentPicker: NSObject, UIDocumentPickerDelegate {
     static let shared = LauncherDocumentPicker()
 
     private var completion: ((URL?) -> Void)?
+    private weak var presentedPicker: UIDocumentPickerViewController?
 
     /// Every container the importer reads: a ZIP, a 7z or RAR archive, or a game
     /// CD as an image.
@@ -4119,7 +4478,22 @@ final class LauncherDocumentPicker: NSObject, UIDocumentPickerDelegate {
     }()
 
     func present(contentTypes: [UTType] = LauncherDocumentPicker.importTypes, completion: @escaping (URL?) -> Void) {
-        guard let controller = LauncherDocumentPicker.topViewController() else {
+        if !Thread.isMainThread {
+            DispatchQueue.main.async { [weak self] in
+                self?.present(contentTypes: contentTypes, completion: completion)
+            }
+            return
+        }
+        // One picker at a time: an overlapping request is answered at once
+        // with nil instead of overwriting the pending completion and
+        // leaving the first caller waiting forever (L9).
+        guard self.completion == nil, presentedPicker == nil else {
+            LauncherLog.write("picker: already presented, request refused")
+            completion(nil)
+            return
+        }
+        guard let controller = LauncherDocumentPicker.topViewController(),
+              !controller.isBeingDismissed, !controller.isBeingPresented else {
             LauncherLog.write("picker: no view controller to present from")
             completion(nil)
             return
@@ -4130,34 +4504,56 @@ final class LauncherDocumentPicker: NSObject, UIDocumentPickerDelegate {
         let picker = UIDocumentPickerViewController(forOpeningContentTypes: contentTypes, asCopy: true)
         picker.allowsMultipleSelection = false
         picker.delegate = self
+        presentedPicker = picker
         controller.present(picker, animated: true)
         LauncherLog.write("picker: presented")
     }
 
     func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+        guard controller === presentedPicker else {
+            return
+        }
         finish(with: nil, reason: "cancelled")
     }
 
     func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+        guard controller === presentedPicker else {
+            return
+        }
         finish(with: urls.first, reason: urls.isEmpty ? "nothing selected" : "selected")
     }
 
     private func finish(with url: URL?, reason: String) {
         if let url = url {
             let readable = FileManager.default.isReadableFile(atPath: url.path)
-            LauncherLog.write("picker: \(reason) \(url.path) (readable: \(readable))")
+            LauncherLog.write("picker: \(reason) \(url.lastPathComponent) (readable: \(readable))")
         } else {
             LauncherLog.write("picker: \(reason)")
         }
 
-        completion?(url)
+        // Clear before calling: the completion may present again.
+        let pending = completion
         completion = nil
+        presentedPicker = nil
+        pending?(url)
     }
 
+    /// The presenter in the foreground scene, through its windows rather
+    /// than the deprecated global window list (L9).
     private static func topViewController() -> UIViewController? {
-        let windows = UIApplication.shared.windows
-        let window = windows.first { $0.isKeyWindow && !$0.isHidden }
-            ?? windows.first { !$0.isHidden }
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let ordered = scenes.sorted { lhs, rhs in
+            let rank: (UIWindowScene) -> Int = { scene in
+                switch scene.activationState {
+                case .foregroundActive: return 0
+                case .foregroundInactive: return 1
+                default: return 2
+                }
+            }
+            return rank(lhs) < rank(rhs)
+        }
+        let windows = ordered.flatMap { $0.windows }.filter { !$0.isHidden && $0.alpha > 0 }
+        let window = windows.first { $0.isKeyWindow } ?? windows.first
         var controller = window?.rootViewController
         while let presented = controller?.presentedViewController {
             controller = presented

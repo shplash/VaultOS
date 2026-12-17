@@ -1417,7 +1417,7 @@ int register_ping(int a1, int delay)
 // 0x415170
 static int anim_set_check(int animationSequenceIndex)
 {
-    if (animationSequenceIndex == -1) {
+    if (animationSequenceIndex < 0 || animationSequenceIndex >= ANIMATION_SEQUENCE_LIST_CAPACITY) {
         return -1;
     }
 
@@ -1599,7 +1599,7 @@ static int anim_set_check(int animationSequenceIndex)
 // 0x415620
 static int anim_set_continue(int animationSequenceIndex, int a2)
 {
-    if (animationSequenceIndex == -1) {
+    if (animationSequenceIndex < 0 || animationSequenceIndex >= ANIMATION_SEQUENCE_LIST_CAPACITY) {
         return -1;
     }
 
@@ -1627,7 +1627,7 @@ static int anim_set_end(int animationSequenceIndex)
     AnimationDescription* animationDescription;
     int i;
 
-    if (animationSequenceIndex == -1) {
+    if (animationSequenceIndex < 0 || animationSequenceIndex >= ANIMATION_SEQUENCE_LIST_CAPACITY) {
         return -1;
     }
 
@@ -2192,10 +2192,22 @@ static int anim_move_to_object(Object* from, Object* to, int a3, int anim, int a
         anim_set_continue(animationSequenceIndex, 0);
     }
 
-    sad_entry->field_24 = tile_num_in_direction(to->tile, sad_entry->rotations[isMultihex ? sad_entry->field_1C + 1 : sad_entry->field_1C], 1);
+    int rotationIndex = isMultihex ? sad_entry->field_1C + 1 : sad_entry->field_1C;
+    if (rotationIndex < 0) {
+        rotationIndex = 0;
+    } else if (rotationIndex >= (int)sizeof(sad_entry->rotations)) {
+        rotationIndex = (int)sizeof(sad_entry->rotations) - 1;
+    }
+    sad_entry->field_24 = tile_num_in_direction(to->tile, sad_entry->rotations[rotationIndex], 1);
 
     if (isMultihex) {
-        sad_entry->field_24 = tile_num_in_direction(sad_entry->field_24, sad_entry->rotations[sad_entry->field_1C], 1);
+        int secondIndex = sad_entry->field_1C;
+        if (secondIndex < 0) {
+            secondIndex = 0;
+        } else if (secondIndex >= (int)sizeof(sad_entry->rotations)) {
+            secondIndex = (int)sizeof(sad_entry->rotations) - 1;
+        }
+        sad_entry->field_24 = tile_num_in_direction(sad_entry->field_24, sad_entry->rotations[secondIndex], 1);
     }
 
     if (a3 != -1 && a3 < sad_entry->field_1C) {
@@ -2403,7 +2415,7 @@ static int anim_move_to_tile(Object* obj, int tile, int elev, int a4, int anim, 
         }
 
         sad_entry->field_24 = tile_num_in_direction(tile, sad_entry->rotations[sad_entry->field_1C], 1);
-        if (a4 != -1 && a4 < sad_entry->field_1C) {
+        if (a4 >= 0 && a4 < sad_entry->field_1C) {
             sad_entry->field_1C = a4;
         }
     }
@@ -2441,7 +2453,7 @@ static int anim_move(Object* obj, int tile, int elev, int a3, int anim, int a5, 
         return -1;
     }
 
-    if (a3 != -1 && sad_entry->field_1C > a3) {
+    if (a3 >= 0 && sad_entry->field_1C > a3) {
         sad_entry->field_1C = a3;
     }
 
@@ -2599,7 +2611,16 @@ static void object_move(int index)
     obj_offset(object, frameX, frameY, &temp);
     rect_min_bound(&dirty, &temp, &dirty);
 
+    if (sad_entry->field_20 < 0 || sad_entry->field_20 >= sad_entry->field_1C
+        || sad_entry->field_20 >= (int)sizeof(sad_entry->rotations)) {
+        sad_entry->field_20 = -1000;
+        anim_set_continue(sad_entry->animationSequenceIndex, 1);
+        return;
+    }
     int rotation = sad_entry->rotations[sad_entry->field_20];
+    if (rotation < 0 || rotation >= ROTATION_COUNT) {
+        rotation = 0;
+    }
     int y = off_tile[1][rotation];
     int x = off_tile[0][rotation];
     if ((x > 0 && x <= object->x) || (x < 0 && x >= object->x) || (y > 0 && y <= object->y) || (y < 0 && y >= object->y)) {
@@ -2707,7 +2728,7 @@ static void object_straight_move(int index)
             }
         }
 
-        if (sad_entry->field_20 < sad_entry->field_1C) {
+        if (sad_entry->field_20 >= 0 && sad_entry->field_20 < sad_entry->field_1C && sad_entry->field_20 < 200) {
             StraightPathNode* v12 = &(sad_entry->field_28[sad_entry->field_20]);
 
             obj_move_to_tile(object, v12->tile, v12->elevation, &temp);
@@ -3349,6 +3370,9 @@ unsigned int compute_tpf(Object* object, int fid)
         }
     }
 
+    if (fps < 1) {
+        fps = 1;
+    }
     return 1000 / fps;
 }
 

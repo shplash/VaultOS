@@ -668,6 +668,14 @@ int automap_pip_save()
             return -1;
         }
 
+        if (nextEntryDataSize < 0 || nextEntryDataSize > 11024) {
+            db_fclose(stream1);
+            db_fclose(stream2);
+            mem_free(ambuf);
+            mem_free(cmpbuf);
+            return -1;
+        }
+
         int nextEntryOffset = entryOffset + nextEntryDataSize + 5;
         if (automapDataSize != nextEntryOffset) {
             if (db_fseek(stream1, nextEntryOffset, SEEK_SET) == -1) {
@@ -833,6 +841,11 @@ static int AM_ReadEntry(int map, int elevation)
         return -1;
     }
 
+    if (map < 0 || map >= AUTOMAP_MAP_COUNT || elevation < 0 || elevation >= ELEVATION_COUNT) {
+        success = false;
+        goto out;
+    }
+
     if (amdbhead.offsets[map][elevation] <= 0) {
         success = false;
         goto out;
@@ -849,6 +862,12 @@ static int AM_ReadEntry(int map, int elevation)
     }
 
     if (db_freadByte(stream, &(amdbsubhead.isCompressed)) == -1) {
+        success = false;
+        goto out;
+    }
+
+    // ambuf/cmpbuf are 11024 bytes; a crafted automap.db must not read past them.
+    if (amdbsubhead.dataSize < 0 || amdbsubhead.dataSize > 11024) {
         success = false;
         goto out;
     }
@@ -1023,6 +1042,10 @@ int YesWriteIndex(int mapIndex, int elevation)
 // 0x41BCC0
 static int copy_file_data(DB_FILE* stream1, DB_FILE* stream2, int length)
 {
+    if (length < 0) {
+        return -1;
+    }
+
     void* buffer = mem_malloc(0xFFFF);
     if (buffer == NULL) {
         return -1;

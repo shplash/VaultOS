@@ -2,6 +2,11 @@
 
 #include <SDL.h>
 
+#include <limits.h>
+#include <stddef.h>
+#include <string.h>
+#include <vector>
+
 #include "animation.h"
 #include "audio_engine.h"
 #include "color.h"
@@ -34,9 +39,12 @@ typedef struct InputEvent {
 } InputEvent;
 
 typedef struct RepeatInfo {
-    // Time when appropriate key was pressed down or -1 if it's up.
-    int tick;
+    // Unsigned tick when the key was pressed down; `down` says whether it
+    // is held. A signed tick broke repeat timing after ~24.8 days, and a
+    // -1 sentinel cannot be told apart from a wrapped tick value.
+    unsigned int tick;
     int repeatCount;
+    bool down;
 } RepeatInfo;
 
 typedef struct TickerListNode {
@@ -45,10 +53,21 @@ typedef struct TickerListNode {
     struct TickerListNode* next;
 } TickerListNode;
 
+// Defined in the touch/mouse layers; declared here because touch.h/mouse.h
+// are upstream headers this layer does not own.
+void touch_reset_state();
+void touch_flush_gestures();
+void mouseIosResetInputState();
+int iosScreenValue();
+// Normal engine shutdown flag (main loop exits when non-zero; 2 ends the
+// session). SDL_QUIT routes through it instead of exit().
+extern int _game_user_wants_to_quit;
+
 static int dequeueInputEvent();
 static void screenshotBlitter(unsigned char* src, int src_pitch, int a3, int x, int y, int width, int height, int dest_x, int dest_y);
 static void buildNormalizedQwertyKeys();
 static void _GNW95_process_key(KeyboardData* data);
+static void dispatchSdlEvent(SDL_Event* event);
 static void glowNearbyItems();
 
 // 0x51E23C
@@ -64,8 +83,14 @@ static int gNormalizedQwertyKeys[SDL_NUM_SCANCODES];
 
 // Ring buffer of input events.
 //
-// Looks like this buffer does not support overwriting of values. Once the
-// buffer is full it will not overwrite values until they are dequeued.
+// Drop policy (deliberate): when the ring is full the newest event is
+// dropped and queued events are preserved in order. Overwriting the oldest
+// could silently discard an escape/quit-adjacent key already accepted;
+// dropping the newest bounds a burst (including overlay-injected keys) to
+// the first 40 events, and the drop count below makes the loss observable
+// in a debugger. Key-repeat state does not live in this ring, so a dropped
+// event cannot strand repeat; timestamps are cleared on focus loss,
+// keyboard disable and queue reset.
 //
 // 0x6ABD70
 static InputEvent gInputEventQueue[40];
@@ -106,9 +131,45 @@ static TickerListNode* gTickerListHead;
 // 0x6AC788
 static unsigned int gTickerLastTimestamp;
 
+// Glow state, file scope so start/stop and screen changes can reset it
+// instead of leaking a forced palette entry/outlines into the next session.
+static unsigned int gGlowLastTime = 0;
+static bool gGlowPaletteForced = false;
+static int gGlowPaletteSaved = 0;
+static bool gGlowOutlinesActive = false;
+static bool gScreenshotInProgress = false;
+static bool gKeyboardWasDisabled = false;
+static unsigned int gInputEventsDropped = 0;
+
+static void freeTickerList()
+{
+    TickerListNode* curr = gTickerListHead;
+    gTickerListHead = nullptr;
+    while (curr != nullptr) {
+        TickerListNode* next = curr->next;
+        internal_free(curr);
+        curr = next;
+    }
+}
+
 // 0x4C8A70
 int inputInit(int a1)
 {
+    // Same-process relaunch: no queue, key, touch, drag or glow state from
+    // the previous session may survive into this one.
+    gInputEventQueueWriteIndex = 0;
+    gInputEventQueueReadIndex = -1;
+    gInputEventsDropped = 0;
+    _GNW95_clear_time_stamps();
+    gKeyboardWasDisabled = false;
+    gGlowLastTime = 0;
+    gGlowPaletteForced = false;
+    gGlowOutlinesActive = false;
+    gScreenshotInProgress = false;
+    gScreenshotBuffer = nullptr;
+    freeTickerList();
+    touch_reset_state();
+
     if (!directInputInit()) {
         return -1;
     }
@@ -127,15 +188,15 @@ int inputInit(int a1)
 
     buildNormalizedQwertyKeys();
     _GNW95_clear_time_stamps();
+    mouseIosResetInputState();
 
     _using_msec_timer = a1;
     gInputEventQueueWriteIndex = 0;
     gInputEventQueueReadIndex = -1;
     _input_mx = -1;
     _input_my = -1;
-    gRunLoopDisabled = 0;
+    gRunLoopDisabled = false;
     gScreenshotHandler = screenshotHandlerDefaultImpl;
-    gTickerListHead = nullptr;
     gScreenshotKeyCode = KEY_ALT_C;
 
     return 0;
@@ -144,17 +205,24 @@ int inputInit(int a1)
 // 0x4C8B40
 void inputExit()
 {
+    // Release held buttons/drag and forget fingers/keys before teardown, so
+    // nothing is stranded for a relaunch in the same process.
+    mouseIosResetInputState();
+    _GNW95_clear_time_stamps();
+    gInputEventQueueReadIndex = -1;
+    gInputEventQueueWriteIndex = 0;
+    gGlowPaletteForced = false;
+    gGlowOutlinesActive = false;
+    gScreenshotInProgress = false;
+    gScreenshotBuffer = nullptr;
+    gRunLoopDisabled = true;
+
     _GNW95_input_init();
     mouseFree();
     keyboardFree();
     directInputFree();
 
-    TickerListNode* curr = gTickerListHead;
-    while (curr != nullptr) {
-        TickerListNode* next = curr->next;
-        internal_free(curr);
-        curr = next;
-    }
+    freeTickerList();
 }
 
 // 0x4C8B78
@@ -166,6 +234,18 @@ int inputGetInput()
 
     if (!gProgramIsActive) {
         _GNW95_lost_focus();
+    }
+
+    if (!gProgramIsActive) {
+        // Return promptly (bounded 10 ms poll so tight caller loops do not
+        // spin) and let the lifecycle layer drive background save/shutdown.
+        // A queued quit escape is still delivered.
+        int queued = dequeueInputEvent();
+        if (queued != -1) {
+            return _GNW_check_menu_bars(queued);
+        }
+        SDL_Delay(10);
+        return -1;
     }
 
     _process_bk();
@@ -184,13 +264,16 @@ int inputGetInput()
 // 0x4C8BC8
 void get_input_position(int* x, int* y)
 {
+    if (x == nullptr || y == nullptr) {
+        return;
+    }
     *x = _input_mx;
     *y = _input_my;
 }
 
 static bool glowWants(Object* object)
 {
-    if (object == gDude || object->tile < 0) {
+    if (object == nullptr || object == gDude || object->tile < 0) {
         return false;
     }
 
@@ -230,20 +313,93 @@ static bool glowWants(Object* object)
 
 static const int gGlowTypes[] = { OBJ_TYPE_ITEM, OBJ_TYPE_CRITTER, OBJ_TYPE_SCENERY };
 
+// Restore the palette entry the glow forced, if it still holds our value.
+// If the palette was reloaded underneath us the entry is the new palette's
+// own value and is left alone (and re-saved on the next glow pass).
+static void glowRestorePalette()
+{
+    if (gGlowPaletteForced
+        && _colorTable[30632] == _colorTable[32767]) {
+        _colorTable[30632] = gGlowPaletteSaved;
+    }
+    gGlowPaletteForced = false;
+}
+
+// Clear glow outlines, keeping the hovered object's. An object whose
+// outline was forced (corpse/container) may refuse objectClearOutline; its
+// prior outline was none, so restoring none directly is the undo.
+static void glowClearOutlines(Object* hovered)
+{
+    if (gDude == nullptr) {
+        gGlowOutlinesActive = false;
+        return;
+    }
+
+    for (int typeIndex = 0; typeIndex < 3; typeIndex++) {
+        Object** objects = nullptr;
+        int objectsCount = objectListCreate(-1, gDude->elevation, gGlowTypes[typeIndex], &objects);
+        if (objectsCount < 0) {
+            objectsCount = 0;
+        }
+
+        for (int index = 0; index < objectsCount; index++) {
+            Object* object = objects != nullptr ? objects[index] : nullptr;
+            if (object == nullptr || object == hovered
+                || (object->outline & OUTLINE_TYPE_ITEM) == 0) {
+                continue;
+            }
+
+            Rect rect;
+            if (objectClearOutline(object, &rect) == 0) {
+                tileWindowRefreshRect(&rect, object->elevation);
+            } else if ((object->outline & OUTLINE_TYPE_MASK) == OUTLINE_TYPE_ITEM) {
+                object->outline &= ~OUTLINE_TYPE_MASK;
+                Rect forcedRect;
+                objectGetRect(object, &forcedRect);
+                tileWindowRefreshRect(&forcedRect, object->elevation);
+            }
+        }
+
+        // Free even an empty list: whether objectListCreate allocates for
+        // zero objects is its own contract, and skipping the free leaked
+        // whenever it did.
+        if (objects != nullptr) {
+            objectListFree(objects);
+        }
+    }
+
+    gGlowOutlinesActive = false;
+}
+
 static void glowNearbyItems()
 {
-    static unsigned int lastTime;
-
-    if (gDude == nullptr || !gameMouseObjectsIsVisible()) {
+    // Glow belongs to the game view only. On any other screen (menu,
+    // dialogue, movie, inventory) it used to keep pathfinding, forcing
+    // outlines and mutating the palette; now it clears and restores.
+    if (gDude == nullptr || !gameMouseObjectsIsVisible()
+        || iosScreenValue() != 0) {
+        if (gGlowOutlinesActive) {
+            glowClearOutlines(gDude != nullptr
+                ? gmouse_get_outlined_object() : nullptr);
+        }
+        glowRestorePalette();
         return;
     }
 
     unsigned int now = SDL_GetTicks();
-    if (now - lastTime < GLOW_ITEM_PERIOD) {
+    if (now - gGlowLastTime < GLOW_ITEM_PERIOD) {
         return;
     }
-    lastTime = now;
+    gGlowLastTime = now;
 
+    // Save the palette entry before forcing it to white, unless it already
+    // holds our forced value. A palette reload changes the entry, which is
+    // how a stale save is detected and refreshed.
+    if (!gGlowPaletteForced
+        || _colorTable[30632] != _colorTable[32767]) {
+        gGlowPaletteSaved = _colorTable[30632];
+        gGlowPaletteForced = true;
+    }
     _colorTable[30632] = _colorTable[32767];
 
     Object* hovered = gmouse_get_outlined_object();
@@ -257,17 +413,20 @@ static void glowNearbyItems()
     const int radius = fallout_engine_glow_distance();
 
     for (int typeIndex = 0; radius > 0 && typeIndex < 3; typeIndex++) {
-        Object** objects;
+        Object** objects = nullptr;
         int objectsCount = objectListCreate(-1, gDude->elevation, gGlowTypes[typeIndex], &objects);
+        if (objectsCount < 0 || objects == nullptr) {
+            objectsCount = 0;
+        }
 
         for (int index = 0; index < objectsCount; index++) {
             Object* object = objects[index];
-            if (object == hovered || !glowWants(object)) {
+            if (object == nullptr || object == hovered || !glowWants(object)) {
                 continue;
             }
 
             int distance = objectGetDistanceBetween(object, gDude);
-            if (distance > radius) {
+            if (distance < 0 || distance > radius) {
                 continue;
             }
 
@@ -293,18 +452,29 @@ static void glowNearbyItems()
             }
         }
 
-        if (objectsCount != 0) {
+        if (objects != nullptr) {
             objectListFree(objects);
         }
     }
 
+    if (radius <= 0) {
+        glowClearOutlines(hovered);
+        glowRestorePalette();
+        return;
+    }
+
+    // Clear outlines the glow no longer wants, keeping the wanted set.
     for (int typeIndex = 0; typeIndex < 3; typeIndex++) {
-        Object** objects;
+        Object** objects = nullptr;
         int objectsCount = objectListCreate(-1, gDude->elevation, gGlowTypes[typeIndex], &objects);
+        if (objectsCount < 0 || objects == nullptr) {
+            objectsCount = 0;
+        }
 
         for (int index = 0; index < objectsCount; index++) {
             Object* object = objects[index];
-            if (object == hovered || (object->outline & OUTLINE_TYPE_ITEM) == 0) {
+            if (object == nullptr || object == hovered
+                || (object->outline & OUTLINE_TYPE_ITEM) == 0) {
                 continue;
             }
 
@@ -322,10 +492,15 @@ static void glowNearbyItems()
             Rect rect;
             if (objectClearOutline(object, &rect) == 0) {
                 tileWindowRefreshRect(&rect, object->elevation);
+            } else if ((object->outline & OUTLINE_TYPE_MASK) == OUTLINE_TYPE_ITEM) {
+                object->outline &= ~OUTLINE_TYPE_MASK;
+                Rect forcedRect;
+                objectGetRect(object, &forcedRect);
+                tileWindowRefreshRect(&forcedRect, object->elevation);
             }
         }
 
-        if (objectsCount != 0) {
+        if (objects != nullptr) {
             objectListFree(objects);
         }
     }
@@ -360,6 +535,7 @@ static void glowNearbyItems()
         case OBJ_TYPE_ITEM: {
             Proto* proto;
             forces = protoGetProto(object->pid, &proto) == 0
+                && proto != nullptr
                 && proto->item.type == ITEM_TYPE_CONTAINER;
             break;
         }
@@ -371,18 +547,24 @@ static void glowNearbyItems()
             continue;
         }
 
-        object->outline = OUTLINE_TYPE_ITEM;
+        object->outline = (object->outline & ~OUTLINE_TYPE_MASK) | OUTLINE_TYPE_ITEM;
 
         Rect forcedRect;
         objectGetRect(object, &forcedRect);
         tileWindowRefreshRect(&forcedRect, object->elevation);
     }
+
+    gGlowOutlinesActive = wantedCount > 0;
 }
 
 // 0x4C8BDC
 void _process_bk()
 {
     int v1;
+
+    if (!gProgramIsActive) {
+        return;
+    }
 
     tickersExecute();
 
@@ -415,7 +597,15 @@ void enqueueInputEvent(int a1)
         return;
     }
 
+    // Recover from any stale index state rather than indexing out of range.
+    if (gInputEventQueueWriteIndex < 0 || gInputEventQueueWriteIndex >= 40
+        || gInputEventQueueReadIndex < -1 || gInputEventQueueReadIndex >= 40) {
+        gInputEventQueueWriteIndex = 0;
+        gInputEventQueueReadIndex = -1;
+    }
+
     if (gInputEventQueueWriteIndex == gInputEventQueueReadIndex) {
+        gInputEventsDropped++;
         return;
     }
 
@@ -425,10 +615,8 @@ void enqueueInputEvent(int a1)
     mouseGetPosition(&(inputEvent->mouseX), &(inputEvent->mouseY));
 
     gInputEventQueueWriteIndex++;
-
     if (gInputEventQueueWriteIndex == 40) {
         gInputEventQueueWriteIndex = 0;
-        return;
     }
 
     if (gInputEventQueueReadIndex == -1) {
@@ -440,6 +628,12 @@ void enqueueInputEvent(int a1)
 static int dequeueInputEvent()
 {
     if (gInputEventQueueReadIndex == -1) {
+        return -1;
+    }
+    if (gInputEventQueueReadIndex < 0 || gInputEventQueueReadIndex >= 40
+        || gInputEventQueueWriteIndex < 0 || gInputEventQueueWriteIndex >= 40) {
+        gInputEventQueueReadIndex = -1;
+        gInputEventQueueWriteIndex = 0;
         return -1;
     }
 
@@ -467,9 +661,32 @@ void inputEventQueueReset()
 {
     gInputEventQueueReadIndex = -1;
     gInputEventQueueWriteIndex = 0;
+    _GNW95_clear_time_stamps();
+
+    // Flush only queued key/text events. Finger, mouse, focus, window and
+    // quit events are dispatched, not discarded: draining everything used
+    // to lose finger-up (stranded touch/drag), key-up (stuck repeat),
+    // focus-gained (lost-focus wait) and SDL_QUIT (swallowed shutdown).
     SDL_Event e;
     while (SDL_PollEvent(&e)) {
+        switch (e.type) {
+        case SDL_KEYDOWN:
+        case SDL_KEYUP:
+        case SDL_TEXTINPUT:
+        case SDL_TEXTEDITING:
+            break;
+        default:
+            dispatchSdlEvent(&e);
+            break;
+        }
     }
+
+    // Whatever the dispatched events set up, the reset point itself is a
+    // clean slate: no held keys, fingers, drag or queued overlay clicks
+    // carry past it. A dispatched quit/focus state is preserved in its
+    // flag (mouseIosResetInputState does not touch either).
+    _GNW95_clear_time_stamps();
+    mouseIosResetInputState();
 }
 
 // 0x4C8D1C
@@ -479,28 +696,70 @@ void tickersExecute()
         return;
     }
 
+    // A ticker proc that pumps input must not re-enter and run the list a
+    // second time underneath itself.
+    static bool executing = false;
+    if (executing) {
+        return;
+    }
+    executing = true;
+
     gTickerLastTimestamp = SDL_GetTicks();
 
-    TickerListNode* curr = gTickerListHead;
-    TickerListNode** currPtr = &(gTickerListHead);
-
-    while (curr != nullptr) {
-        TickerListNode* next = curr->next;
-        if (curr->flags & 1) {
-            *currPtr = next;
-
+    // Sweep removed tickers first, then snapshot the survivors. A proc may
+    // add tickers (prepended; they run next pass) or remove tickers (flagged;
+    // skipped below and swept next pass) during iteration, so neither the
+    // list links nor a saved predecessor pointer can be trusted mid-pass.
+    TickerListNode** link = &(gTickerListHead);
+    while (*link != nullptr) {
+        TickerListNode* curr = *link;
+        if ((curr->flags & 1) != 0) {
+            *link = curr->next;
             internal_free(curr);
         } else {
-            curr->proc();
-            currPtr = &(curr->next);
+            link = &(curr->next);
         }
-        curr = next;
     }
+
+    std::vector<TickerListNode*> snapshot;
+    for (TickerListNode* curr = gTickerListHead; curr != nullptr; curr = curr->next) {
+        snapshot.push_back(curr);
+    }
+
+    for (size_t index = 0; index < snapshot.size(); index++) {
+        TickerListNode* node = snapshot[index];
+
+        // The node may have been flagged for removal by an earlier proc.
+        // It cannot have been freed: only this function and inputExit free
+        // nodes, and re-entry/exit during a proc is outside the contract.
+        bool stillLinked = false;
+        for (TickerListNode* curr = gTickerListHead; curr != nullptr; curr = curr->next) {
+            if (curr == node) {
+                stillLinked = true;
+                break;
+            }
+        }
+        if (!stillLinked || (node->flags & 1) != 0 || node->proc == nullptr) {
+            continue;
+        }
+
+        node->proc();
+
+        if (gRunLoopDisabled) {
+            break;
+        }
+    }
+
+    executing = false;
 }
 
 // 0x4C8D74
 void tickersAdd(TickerProc* proc)
 {
+    if (proc == nullptr) {
+        return;
+    }
+
     TickerListNode* curr = gTickerListHead;
     while (curr != nullptr) {
         if (curr->proc == proc) {
@@ -513,6 +772,9 @@ void tickersAdd(TickerProc* proc)
     }
 
     curr = (TickerListNode*)internal_malloc(sizeof(*curr));
+    if (curr == nullptr) {
+        return;
+    }
     curr->flags = 0;
     curr->proc = proc;
     curr->next = gTickerListHead;
@@ -522,6 +784,10 @@ void tickersAdd(TickerProc* proc)
 // 0x4C8DC4
 void tickersRemove(TickerProc* proc)
 {
+    if (proc == nullptr) {
+        return;
+    }
+
     TickerListNode* curr = gTickerListHead;
     while (curr != nullptr) {
         if (curr->proc == proc) {
@@ -547,12 +813,32 @@ void tickersDisable()
 // 0x4C8F4C
 void takeScreenshot()
 {
-    int width = _scr_size.right - _scr_size.left + 1;
-    int height = _scr_size.bottom - _scr_size.top + 1;
-    gScreenshotBuffer = (unsigned char*)internal_malloc(width * height);
-    if (gScreenshotBuffer == nullptr) {
+    // The buffer and blit pointers are globals: a screenshot triggered from
+    // inside the refresh of another must not swap them underneath it.
+    if (gScreenshotInProgress || gScreenshotHandler == nullptr) {
         return;
     }
+
+    const long long widthValue = (long long)_scr_size.right - _scr_size.left + 1;
+    const long long heightValue = (long long)_scr_size.bottom - _scr_size.top + 1;
+    if (widthValue <= 0 || heightValue <= 0
+        || widthValue > 16384 || heightValue > 16384) {
+        return;
+    }
+    const int width = (int)widthValue;
+    const int height = (int)heightValue;
+    const size_t bufferSize = (size_t)width * (size_t)height;
+    if (bufferSize > (size_t)64 * 1024 * 1024) {
+        return;
+    }
+
+    gScreenshotInProgress = true;
+    gScreenshotBuffer = (unsigned char*)internal_malloc(bufferSize);
+    if (gScreenshotBuffer == nullptr) {
+        gScreenshotInProgress = false;
+        return;
+    }
+    memset(gScreenshotBuffer, 0, bufferSize);
 
     WINDOWDRAWINGPROC v0 = _scr_blit;
     _scr_blit = screenshotBlitter;
@@ -570,25 +856,100 @@ void takeScreenshot()
     _scr_blit = v0;
 
     unsigned char* palette = _getSystemPalette();
-    gScreenshotHandler(width, height, gScreenshotBuffer, palette);
+    if (palette != nullptr) {
+        gScreenshotHandler(width, height, gScreenshotBuffer, palette);
+    }
     internal_free(gScreenshotBuffer);
+    gScreenshotBuffer = nullptr;
+    gScreenshotInProgress = false;
 }
 
 // 0x4C8FF0
 static void screenshotBlitter(unsigned char* src, int srcPitch, int a3, int srcX, int srcY, int width, int height, int destX, int destY)
 {
-    int destWidth = _scr_size.right - _scr_size.left + 1;
-    blitBufferToBuffer(src + srcPitch * srcY + srcX, width, height, srcPitch, gScreenshotBuffer + destWidth * destY + destX, destWidth);
+    (void)a3;
+
+    if (src == nullptr || gScreenshotBuffer == nullptr || srcPitch <= 0
+        || width <= 0 || height <= 0) {
+        return;
+    }
+
+    const long long destWidthValue = (long long)_scr_size.right - _scr_size.left + 1;
+    const long long destHeightValue = (long long)_scr_size.bottom - _scr_size.top + 1;
+    if (destWidthValue <= 0 || destHeightValue <= 0
+        || destWidthValue > 16384 || destHeightValue > 16384) {
+        return;
+    }
+    const int destWidth = (int)destWidthValue;
+    const int destHeight = (int)destHeightValue;
+
+    // Clip the source and destination rects together: a blit partially
+    // off-screen used to write outside the screenshot buffer.
+    if (srcX < 0) {
+        width += srcX;
+        destX -= srcX;
+        srcX = 0;
+    }
+    if (srcY < 0) {
+        height += srcY;
+        destY -= srcY;
+        srcY = 0;
+    }
+    if (destX < 0) {
+        width += destX;
+        srcX -= destX;
+        destX = 0;
+    }
+    if (destY < 0) {
+        height += destY;
+        srcY -= destY;
+        destY = 0;
+    }
+    if (width <= 0 || height <= 0 || destX >= destWidth || destY >= destHeight) {
+        return;
+    }
+    if (width > destWidth - destX) {
+        width = destWidth - destX;
+    }
+    if (height > destHeight - destY) {
+        height = destHeight - destY;
+    }
+    if (srcX >= srcPitch) {
+        return;
+    }
+    if (width > srcPitch - srcX) {
+        width = srcPitch - srcX;
+    }
+    if (width <= 0 || height <= 0) {
+        return;
+    }
+
+    blitBufferToBuffer(src + (size_t)srcPitch * srcY + srcX, width, height,
+        srcPitch, gScreenshotBuffer + (size_t)destWidth * destY + destX,
+        destWidth);
+}
+
+static bool screenshotWrite(FILE* stream, const void* data, size_t size)
+{
+    return size == 0 || fwrite(data, 1, size, stream) == size;
 }
 
 // 0x4C9048
 int screenshotHandlerDefaultImpl(int width, int height, unsigned char* data, unsigned char* palette)
 {
+    if (width <= 0 || height <= 0 || width > 16384 || height > 16384
+        || data == nullptr || palette == nullptr) {
+        return -1;
+    }
+    const size_t pixelCount = (size_t)width * (size_t)height;
+    if (pixelCount > (size_t)64 * 1024 * 1024
+        || pixelCount + 14 + 40 + 1024 > 0xFFFFFFFFu) {
+        return -1;
+    }
+
     char fileName[16];
-    FILE* stream;
+    FILE* stream = nullptr;
     int index;
-    unsigned int intValue;
-    unsigned short shortValue;
 
     for (index = 0; index < 100000; index++) {
         snprintf(fileName, sizeof(fileName), "scr%.5d.bmp", index);
@@ -599,6 +960,7 @@ int screenshotHandlerDefaultImpl(int width, int height, unsigned char* data, uns
         }
 
         fclose(stream);
+        stream = nullptr;
     }
 
     if (index == 100000) {
@@ -610,94 +972,102 @@ int screenshotHandlerDefaultImpl(int width, int height, unsigned char* data, uns
         return -1;
     }
 
+    bool ok = true;
+    unsigned int intValue;
+    unsigned short shortValue;
+
     // bfType
     shortValue = 0x4D42;
-    fwrite(&shortValue, sizeof(shortValue), 1, stream);
+    ok = screenshotWrite(stream, &shortValue, sizeof(shortValue)) && ok;
 
     // bfSize
     // 14 - sizeof(BITMAPFILEHEADER)
     // 40 - sizeof(BITMAPINFOHEADER)
     // 1024 - sizeof(RGBQUAD) * 256
-    intValue = width * height + 14 + 40 + 1024;
-    fwrite(&intValue, sizeof(intValue), 1, stream);
+    intValue = (unsigned int)(pixelCount + 14 + 40 + 1024);
+    ok = screenshotWrite(stream, &intValue, sizeof(intValue)) && ok;
 
     // bfReserved1
     shortValue = 0;
-    fwrite(&shortValue, sizeof(shortValue), 1, stream);
+    ok = screenshotWrite(stream, &shortValue, sizeof(shortValue)) && ok;
 
     // bfReserved2
     shortValue = 0;
-    fwrite(&shortValue, sizeof(shortValue), 1, stream);
+    ok = screenshotWrite(stream, &shortValue, sizeof(shortValue)) && ok;
 
     // bfOffBits
     intValue = 14 + 40 + 1024;
-    fwrite(&intValue, sizeof(intValue), 1, stream);
+    ok = screenshotWrite(stream, &intValue, sizeof(intValue)) && ok;
 
     // biSize
     intValue = 40;
-    fwrite(&intValue, sizeof(intValue), 1, stream);
+    ok = screenshotWrite(stream, &intValue, sizeof(intValue)) && ok;
 
     // biWidth
-    intValue = width;
-    fwrite(&intValue, sizeof(intValue), 1, stream);
+    intValue = (unsigned int)width;
+    ok = screenshotWrite(stream, &intValue, sizeof(intValue)) && ok;
 
     // biHeight
-    intValue = height;
-    fwrite(&intValue, sizeof(intValue), 1, stream);
+    intValue = (unsigned int)height;
+    ok = screenshotWrite(stream, &intValue, sizeof(intValue)) && ok;
 
     // biPlanes
     shortValue = 1;
-    fwrite(&shortValue, sizeof(shortValue), 1, stream);
+    ok = screenshotWrite(stream, &shortValue, sizeof(shortValue)) && ok;
 
     // biBitCount
     shortValue = 8;
-    fwrite(&shortValue, sizeof(shortValue), 1, stream);
+    ok = screenshotWrite(stream, &shortValue, sizeof(shortValue)) && ok;
 
     // biCompression
     intValue = 0;
-    fwrite(&intValue, sizeof(intValue), 1, stream);
+    ok = screenshotWrite(stream, &intValue, sizeof(intValue)) && ok;
 
     // biSizeImage
     intValue = 0;
-    fwrite(&intValue, sizeof(intValue), 1, stream);
+    ok = screenshotWrite(stream, &intValue, sizeof(intValue)) && ok;
 
     // biXPelsPerMeter
     intValue = 0;
-    fwrite(&intValue, sizeof(intValue), 1, stream);
+    ok = screenshotWrite(stream, &intValue, sizeof(intValue)) && ok;
 
     // biYPelsPerMeter
     intValue = 0;
-    fwrite(&intValue, sizeof(intValue), 1, stream);
+    ok = screenshotWrite(stream, &intValue, sizeof(intValue)) && ok;
 
     // biClrUsed
     intValue = 0;
-    fwrite(&intValue, sizeof(intValue), 1, stream);
+    ok = screenshotWrite(stream, &intValue, sizeof(intValue)) && ok;
 
     // biClrImportant
     intValue = 0;
-    fwrite(&intValue, sizeof(intValue), 1, stream);
+    ok = screenshotWrite(stream, &intValue, sizeof(intValue)) && ok;
 
-    for (int index = 0; index < 256; index++) {
+    for (int paletteIndex = 0; ok && paletteIndex < 256; paletteIndex++) {
         unsigned char rgbReserved = 0;
-        unsigned char rgbRed = palette[index * 3] << 2;
-        unsigned char rgbGreen = palette[index * 3 + 1] << 2;
-        unsigned char rgbBlue = palette[index * 3 + 2] << 2;
+        unsigned char rgbRed = palette[paletteIndex * 3] << 2;
+        unsigned char rgbGreen = palette[paletteIndex * 3 + 1] << 2;
+        unsigned char rgbBlue = palette[paletteIndex * 3 + 2] << 2;
 
-        fwrite(&rgbBlue, sizeof(rgbBlue), 1, stream);
-        fwrite(&rgbGreen, sizeof(rgbGreen), 1, stream);
-        fwrite(&rgbRed, sizeof(rgbRed), 1, stream);
-        fwrite(&rgbReserved, sizeof(rgbReserved), 1, stream);
+        ok = screenshotWrite(stream, &rgbBlue, sizeof(rgbBlue)) && ok;
+        ok = screenshotWrite(stream, &rgbGreen, sizeof(rgbGreen)) && ok;
+        ok = screenshotWrite(stream, &rgbRed, sizeof(rgbRed)) && ok;
+        ok = screenshotWrite(stream, &rgbReserved, sizeof(rgbReserved)) && ok;
     }
 
-    for (int y = height - 1; y >= 0; y--) {
-        unsigned char* dataPtr = data + y * width;
-        fwrite(dataPtr, 1, width, stream);
+    for (int y = height - 1; ok && y >= 0; y--) {
+        unsigned char* dataPtr = data + (size_t)y * width;
+        ok = screenshotWrite(stream, dataPtr, (size_t)width) && ok;
     }
 
-    fflush(stream);
-    fclose(stream);
+    if (fflush(stream) != 0) {
+        ok = false;
+    }
+    if (fclose(stream) != 0) {
+        ok = false;
+    }
 
-    return 0;
+    return ok ? 0 : -1;
 }
 
 // 0x4C9358
@@ -755,11 +1125,10 @@ unsigned int getTicksSince(unsigned int start)
 // 0x4C9400
 unsigned int getTicksBetween(unsigned int end, unsigned int start)
 {
-    if (start > end) {
-        return INT_MAX;
-    } else {
-        return end - start;
-    }
+    // Unsigned subtraction is wrap-correct for intervals under ~49.7 days;
+    // returning INT_MAX when the tick counter wrapped made every elapsed
+    // check fire at once.
+    return end - start;
 }
 
 // 0x4C9410
@@ -773,6 +1142,12 @@ static void buildNormalizedQwertyKeys()
 {
     int* keys = gNormalizedQwertyKeys;
     int k;
+
+    // Unmapped scancodes are ignored (-1), not whatever a previous layout
+    // or session left in the table.
+    for (int index = 0; index < SDL_NUM_SCANCODES; index++) {
+        keys[index] = -1;
+    }
 
     keys[SDL_SCANCODE_ESCAPE] = SDL_SCANCODE_ESCAPE;
     keys[SDL_SCANCODE_1] = SDL_SCANCODE_1;
@@ -1104,6 +1479,129 @@ int _GNW95_input_init()
     return 0;
 }
 
+// Focus/background transitions end the input context: held keys, fingers,
+// drag and queued clicks from before must not repeat or land afterwards.
+static void inputFocusLost()
+{
+    const bool wasActive = gProgramIsActive;
+    gProgramIsActive = false;
+    _GNW95_clear_time_stamps();
+    mouseIosResetInputState();
+    if (wasActive) {
+        audioEnginePause();
+    }
+}
+
+static void inputFocusGained()
+{
+    const bool wasActive = gProgramIsActive;
+    if (!wasActive) {
+        // Only an actual inactive -> active transition ends the old input
+        // context; duplicate focus/foreground events must not drop a drag.
+        _GNW95_clear_time_stamps();
+        mouseIosResetInputState();
+    }
+    gProgramIsActive = true;
+    windowRefreshAll(&_scr_size);
+    if (!wasActive) {
+        audioEngineResume();
+    }
+}
+
+// Route quit through normal engine shutdown instead of exit(): the main
+// loop and modal loops observe _game_user_wants_to_quit and run cleanup
+// (and any save the lifecycle layer performs) on the way out. An escape is
+// queued to nudge loops that only watch key codes.
+static void inputRequestQuit()
+{
+    _GNW95_clear_time_stamps();
+    mouseIosResetInputState();
+    if (_game_user_wants_to_quit == 0) {
+        _game_user_wants_to_quit = 2;
+    }
+    enqueueInputEvent(KEY_ESCAPE);
+}
+
+static void dispatchSdlEvent(SDL_Event* event)
+{
+    switch (event->type) {
+    case SDL_MOUSEMOTION:
+    case SDL_MOUSEBUTTONDOWN:
+    case SDL_MOUSEBUTTONUP:
+    case SDL_MOUSEWHEEL:
+        handleMouseEvent(event);
+        break;
+    case SDL_FINGERDOWN:
+        touch_handle_start(&(event->tfinger));
+        break;
+    case SDL_FINGERMOTION:
+        touch_handle_move(&(event->tfinger));
+        break;
+    case SDL_FINGERUP:
+        touch_handle_end(&(event->tfinger));
+        break;
+    case SDL_KEYDOWN:
+    case SDL_KEYUP: {
+        if (event->type == SDL_KEYDOWN
+            && (event->key.keysym.scancode == SDL_SCANCODE_RETURN
+                || event->key.keysym.scancode == SDL_SCANCODE_KP_ENTER)) {
+            fallout_engine_hide_keyboard();
+        }
+
+        const int scanCode = event->key.keysym.scancode;
+        if (keyboardIsDisabled()) {
+            // A key-up while disabled still ends repeat tracking; dropping
+            // it left the key repeating every 80 ms indefinitely.
+            if (event->type == SDL_KEYUP
+                && scanCode >= 0 && scanCode < SDL_NUM_SCANCODES) {
+                _GNW95_key_time_stamps[scanCode].down = false;
+                _GNW95_key_time_stamps[scanCode].repeatCount = 0;
+            }
+            break;
+        }
+
+        KeyboardData keyboardData;
+        keyboardData.key = scanCode;
+        keyboardData.down = (event->key.state & SDL_PRESSED) != 0;
+        _GNW95_process_key(&keyboardData);
+        break;
+    }
+    case SDL_WINDOWEVENT:
+        switch (event->window.event) {
+        case SDL_WINDOWEVENT_EXPOSED:
+            windowRefreshAll(&_scr_size);
+            break;
+        case SDL_WINDOWEVENT_SIZE_CHANGED:
+            // Geometry changed under any held touch/drag.
+            mouseIosResetInputState();
+            handleWindowSizeChanged();
+            windowRefreshAll(&_scr_size);
+            break;
+        case SDL_WINDOWEVENT_FOCUS_GAINED:
+            inputFocusGained();
+            break;
+        case SDL_WINDOWEVENT_FOCUS_LOST:
+            inputFocusLost();
+            break;
+        }
+        break;
+    case SDL_APP_WILLENTERBACKGROUND:
+    case SDL_APP_DIDENTERBACKGROUND:
+        inputFocusLost();
+        break;
+    case SDL_APP_WILLENTERFOREGROUND:
+    case SDL_APP_DIDENTERFOREGROUND:
+        inputFocusGained();
+        break;
+    case SDL_APP_TERMINATING:
+    case SDL_QUIT:
+        inputRequestQuit();
+        break;
+    default:
+        break;
+    }
+}
+
 // 0x4C9CF0
 void _GNW95_process_message()
 {
@@ -1114,82 +1612,43 @@ void _GNW95_process_message()
     fallout_engine_refresh_controls();
     fallout_engine_auto_save();
 
-    KeyboardData keyboardData;
+    // Keyboard-disable transition: keys held across it must not repeat.
+    const bool keyboardDisabled = keyboardIsDisabled();
+    if (keyboardDisabled && !gKeyboardWasDisabled) {
+        _GNW95_clear_time_stamps();
+    }
+    gKeyboardWasDisabled = keyboardDisabled;
+
     SDL_Event e;
     while (SDL_PollEvent(&e)) {
-        switch (e.type) {
-        case SDL_MOUSEMOTION:
-        case SDL_MOUSEBUTTONDOWN:
-        case SDL_MOUSEBUTTONUP:
-        case SDL_MOUSEWHEEL:
-            handleMouseEvent(&e);
-            break;
-        case SDL_FINGERDOWN:
-            touch_handle_start(&(e.tfinger));
-            break;
-        case SDL_FINGERMOTION:
-            touch_handle_move(&(e.tfinger));
-            break;
-        case SDL_FINGERUP:
-            touch_handle_end(&(e.tfinger));
-            break;
-        case SDL_KEYDOWN:
-        case SDL_KEYUP:
-            if (e.type == SDL_KEYDOWN
-                && (e.key.keysym.scancode == SDL_SCANCODE_RETURN
-                    || e.key.keysym.scancode == SDL_SCANCODE_KP_ENTER)) {
-                fallout_engine_hide_keyboard();
-            }
-
-            if (!keyboardIsDisabled()) {
-                keyboardData.key = e.key.keysym.scancode;
-                keyboardData.down = (e.key.state & SDL_PRESSED) != 0;
-                _GNW95_process_key(&keyboardData);
-            }
-            break;
-        case SDL_WINDOWEVENT:
-            switch (e.window.event) {
-            case SDL_WINDOWEVENT_EXPOSED:
-                windowRefreshAll(&_scr_size);
-                break;
-            case SDL_WINDOWEVENT_SIZE_CHANGED:
-                handleWindowSizeChanged();
-                windowRefreshAll(&_scr_size);
-                break;
-            case SDL_WINDOWEVENT_FOCUS_GAINED:
-                gProgramIsActive = true;
-                windowRefreshAll(&_scr_size);
-                audioEngineResume();
-                break;
-            case SDL_WINDOWEVENT_FOCUS_LOST:
-                gProgramIsActive = false;
-                audioEnginePause();
-                break;
-            }
-            break;
-        case SDL_QUIT:
-            exit(EXIT_SUCCESS);
-            break;
-        }
+        dispatchSdlEvent(&e);
     }
 
-    touch_process_gesture();
+    // Gestures are only produced while active; while inactive the touch
+    // state was already reset on focus loss, and producing changed reports
+    // here only accumulated them for replay.
+    if (gProgramIsActive) {
+        touch_process_gesture();
+    }
 
     if (gProgramIsActive && !keyboardIsDisabled()) {
-        // NOTE: Uninline
-        int tick = getTicks();
+        const unsigned int tick = getTicks();
 
         for (int key = 0; key < SDL_NUM_SCANCODES; key++) {
             RepeatInfo* ptr = &(_GNW95_key_time_stamps[key]);
-            if (ptr->tick != -1) {
-                int elapsedTime = ptr->tick > tick ? INT_MAX : tick - ptr->tick;
-                int delay = ptr->repeatCount == 0 ? gKeyboardKeyRepeatDelay : gKeyboardKeyRepeatRate;
-                if (elapsedTime > delay) {
+            if (ptr->down) {
+                const unsigned int elapsedTime = tick - ptr->tick;
+                const int delay = ptr->repeatCount == 0 ? gKeyboardKeyRepeatDelay : gKeyboardKeyRepeatRate;
+                if (delay >= 0 && elapsedTime > (unsigned int)delay) {
+                    KeyboardData keyboardData;
                     keyboardData.key = key;
                     keyboardData.down = 1;
                     _GNW95_process_key(&keyboardData);
 
+                    // _GNW95_process_key restamps the key; keep the repeat
+                    // count advancing across repeats.
                     ptr->tick = tick;
+                    ptr->down = true;
                     ptr->repeatCount++;
                 }
             }
@@ -1201,26 +1660,43 @@ void _GNW95_process_message()
 void _GNW95_clear_time_stamps()
 {
     for (int index = 0; index < SDL_NUM_SCANCODES; index++) {
-        _GNW95_key_time_stamps[index].tick = -1;
+        _GNW95_key_time_stamps[index].tick = 0;
         _GNW95_key_time_stamps[index].repeatCount = 0;
+        _GNW95_key_time_stamps[index].down = false;
     }
 }
 
 // 0x4C9E14
 static void _GNW95_process_key(KeyboardData* data)
 {
+    if (data == nullptr) {
+        return;
+    }
+
     // Use originally pressed scancode, not qwerty-remapped one, for tracking
     // timestamps, see usage from |_GNW95_process_message|.
-    int scanCode = data->key;
+    const int scanCode = data->key;
+    if (scanCode < 0 || scanCode >= SDL_NUM_SCANCODES) {
+        return;
+    }
 
-    data->key = gNormalizedQwertyKeys[data->key];
+    data->key = gNormalizedQwertyKeys[scanCode];
+    if (data->key < -1 || data->key >= SDL_NUM_SCANCODES) {
+        data->key = -1;
+    }
 
     RepeatInfo* ptr = &(_GNW95_key_time_stamps[scanCode]);
     if (data->down == 1) {
+        // A synthetic repeat re-enters here with the key already down; only
+        // a fresh press restarts the repeat count.
+        if (!ptr->down) {
+            ptr->repeatCount = 0;
+        }
         ptr->tick = getTicks();
-        ptr->repeatCount = 0;
+        ptr->down = true;
     } else {
-        ptr->tick = -1;
+        ptr->down = false;
+        ptr->repeatCount = 0;
     }
 
     // Ignore keys which were remapped to -1.
@@ -1234,10 +1710,16 @@ static void _GNW95_process_key(KeyboardData* data)
 // 0x4C9EEC
 void _GNW95_lost_focus()
 {
-    while (!gProgramIsActive) {
+    // Non-blocking: poll once so a focus-gained/quit event is not missed,
+    // clear held input, and return. The old loop waited here until focus
+    // returned, blocking background save/shutdown on the engine thread;
+    // the lifecycle layer drives those now, and callers re-poll.
+    if (!gProgramIsActive) {
         _GNW95_process_message();
-
-        SDL_Delay(125);
+    }
+    if (!gProgramIsActive) {
+        _GNW95_clear_time_stamps();
+        mouseIosResetInputState();
     }
 }
 
