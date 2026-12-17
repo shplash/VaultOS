@@ -1,4 +1,5 @@
 #include "game/gmovie.h"
+#include "game/safe_text.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -101,6 +102,10 @@ int gmovie_save(DB_FILE* stream)
 // 0x44E690
 int gmovie_play(int game_movie, int game_movie_flags)
 {
+    if (game_movie < 0 || game_movie >= MOVIE_COUNT) {
+        return -1;
+    }
+
     dir_entry de;
     char movieFilePath[COMPAT_MAX_PATH];
 
@@ -302,6 +307,9 @@ int gmovie_play(int game_movie, int game_movie_flags)
 // 0x44EB04
 bool gmovie_has_been_played(int movie)
 {
+    if (movie < 0 || movie >= MOVIE_COUNT) {
+        return false;
+    }
     return gmovie_played_list[movie] == 1;
 }
 
@@ -321,14 +329,14 @@ static char* gmovie_subtitle_func(char* movie_file_path)
         movie_file_path = separator + 1;
     }
 
-    snprintf(full_path, sizeof(full_path), "text\\%s\\cuts\\%s", language, movie_file_path);
+    snprintf(full_path, sizeof(full_path), "text\\%s\\cuts\\%s", language != NULL ? language : "english", movie_file_path);
 
     separator = strrchr(full_path, '.');
-    if (*separator != '\0') {
+    if (separator != NULL) {
         *separator = '\0';
     }
 
-    strcpy(full_path + strlen(full_path), ".SVE");
+    bounded_append(full_path, sizeof(full_path), ".SVE");
 
     return full_path;
 }

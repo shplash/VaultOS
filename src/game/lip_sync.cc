@@ -1,4 +1,5 @@
 #include "game/lip_sync.h"
+#include "game/safe_text.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -72,7 +73,11 @@ static char* lips_fix_string(const char* fileName, size_t length)
     // 0x61222E
     static char tmp_str[50];
 
+    if (length >= sizeof(tmp_str)) {
+        length = sizeof(tmp_str) - 1;
+    }
     strncpy(tmp_str, fileName, length);
+    tmp_str[length] = '\0';
     return tmp_str;
 }
 
@@ -85,7 +90,9 @@ void lips_bkg_proc()
 
     v0 = head_marker_current;
 
-    if ((lip_info.flags & LIPS_FLAG_0x02) != 0) {
+    int usableCount = lip_info.marker_count < lip_info.phoneme_count ? lip_info.marker_count : lip_info.phoneme_count;
+    if ((lip_info.flags & LIPS_FLAG_0x02) != 0 && usableCount > 0
+        && lip_info.markers != NULL && lip_info.phonemes != NULL && v0 >= 0 && v0 < usableCount) {
         int v1 = soundGetPosition(lip_info.sound);
 
         speech_marker = &(lip_info.markers[v0]);
@@ -93,7 +100,7 @@ void lips_bkg_proc()
             head_phoneme_current = lip_info.phonemes[v0];
             v0++;
 
-            if (v0 >= lip_info.marker_count) {
+            if (v0 >= usableCount) {
                 v0 = 0;
                 head_phoneme_current = lip_info.phonemes[0];
 
@@ -109,7 +116,7 @@ void lips_bkg_proc()
             speech_marker = &(lip_info.markers[v0]);
         }
 
-        if (v0 >= lip_info.marker_count - 1) {
+        if (v0 >= usableCount - 1) {
             head_marker_current = v0;
 
             v5 = 0;
@@ -153,8 +160,13 @@ int lips_play_speech()
         debug_printf("Failed set of start_offset!\n");
     }
 
+    int usableCount = lip_info.marker_count < lip_info.phoneme_count ? lip_info.marker_count : lip_info.phoneme_count;
+    if (usableCount <= 0 || lip_info.markers == NULL || lip_info.phonemes == NULL) {
+        return -1;
+    }
+
     int v2 = head_marker_current;
-    while (1) {
+    while (v2 < usableCount) {
         head_marker_current = v2;
 
         SpeechMarker* speechEntry = &(lip_info.markers[v2]);
@@ -164,7 +176,12 @@ int lips_play_speech()
 
         v2++;
 
-        head_phoneme_current = lip_info.phonemes[v2];
+        if (v2 < usableCount) {
+            head_phoneme_current = lip_info.phonemes[v2];
+        }
+    }
+    if (v2 >= usableCount) {
+        head_marker_current = usableCount - 1;
     }
 
     int speechVolume = gsound_speech_volume_get();
@@ -269,31 +286,34 @@ int lips_load_file(const char* audioFileName, const char* headFileName)
     SpeechMarker* prev_speech_marker;
 
     char path[260];
-    strcpy(path, "SOUND\\SPEECH\\");
+    bounded_copy(path, sizeof(path), "SOUND\\SPEECH\\");
 
-    strcpy(lips_subdir_name, headFileName);
+    bounded_copy(lips_subdir_name, sizeof(lips_subdir_name), headFileName);
 
-    strcat(path, lips_subdir_name);
+    bounded_append(path, sizeof(path), lips_subdir_name);
 
-    strcat(path, "\\");
+    bounded_append(path, sizeof(path), "\\");
 
     sep = strchr(path, '.');
     if (sep != NULL) {
         *sep = '\0';
     }
 
-    strcpy(audioBaseName, audioFileName);
+    bounded_copy(audioBaseName, sizeof(audioBaseName), audioFileName);
 
     sep = strchr(audioBaseName, '.');
     if (sep != NULL) {
         *sep = '\0';
     }
 
-    strncpy(lip_info.file_name, audioBaseName, sizeof(lip_info.file_name));
+    bounded_copy(lip_info.file_name, sizeof(lip_info.file_name), audioBaseName);
+    // field_60 is reset to "LIP" after loading; do not trust a previous
+    // unterminated fixed-width value as a C string here.
+    bounded_copy(lip_info.field_60, sizeof(lip_info.field_60), "LIP");
 
-    strcat(path, lips_fix_string(lip_info.file_name, sizeof(lip_info.file_name)));
-    strcat(path, ".");
-    strcat(path, lip_info.field_60);
+    bounded_append(path, sizeof(path), lips_fix_string(lip_info.file_name, sizeof(lip_info.file_name)));
+    bounded_append(path, sizeof(path), ".");
+    bounded_append(path, sizeof(path), lip_info.field_60);
 
     lips_free_speech();
 
@@ -331,7 +351,12 @@ int lips_load_file(const char* audioFileName, const char* headFileName)
         }
     }
 
-    lip_info.phonemes = (unsigned char*)mem_malloc(lip_info.phoneme_count);
+    if (lip_info.phoneme_count < 0 || lip_info.phoneme_count > 1000000
+        || lip_info.marker_count < 0 || lip_info.marker_count > 100000) {
+        return -1;
+    }
+
+    lip_info.phonemes = (unsigned char*)mem_malloc(lip_info.phoneme_count > 0 ? lip_info.phoneme_count : 1);
     if (lip_info.phonemes == NULL) {
         debug_printf("Out of memory in lips_load_file.'\n");
         return -1;
@@ -349,11 +374,12 @@ int lips_load_file(const char* audioFileName, const char* headFileName)
             unsigned char phoneme = lip_info.phonemes[i];
             if (phoneme >= PHONEME_COUNT) {
                 debug_printf("\nLoad error: Speech phoneme %d is invalid (%d)!", i, phoneme);
+                lip_info.phonemes[i] = 0;
             }
         }
     }
 
-    lip_info.markers = (SpeechMarker*)mem_malloc(sizeof(*speech_marker) * lip_info.marker_count);
+    lip_info.markers = (SpeechMarker*)mem_malloc(sizeof(*speech_marker) * (lip_info.marker_count > 0 ? lip_info.marker_count : 1));
     if (lip_info.markers == NULL) {
         debug_printf("Out of memory in lips_load_file.'\n");
         return -1;
@@ -368,6 +394,10 @@ int lips_load_file(const char* audioFileName, const char* headFileName)
             }
         }
 
+        if (lip_info.marker_count == 0) {
+            db_fclose(stream);
+            return -1;
+        }
         speech_marker = &(lip_info.markers[0]);
 
         if (speech_marker->marker != 1 && speech_marker->marker != 0) {
@@ -407,15 +437,15 @@ int lips_load_file(const char* audioFileName, const char* headFileName)
         lip_info.field_4 = 22528;
     }
 
-    strcpy(lip_info.field_58, "VOC");
-    strcpy(lip_info.field_58, "ACM");
-    strcpy(lip_info.field_5C, "TXT");
-    strcpy(lip_info.field_60, "LIP");
+    bounded_copy(lip_info.field_58, sizeof(lip_info.field_58), "VOC");
+    bounded_copy(lip_info.field_58, sizeof(lip_info.field_58), "ACM");
+    bounded_copy(lip_info.field_5C, sizeof(lip_info.field_5C), "TXT");
+    bounded_copy(lip_info.field_60, sizeof(lip_info.field_60), "LIP");
 
     lips_make_speech();
 
     head_marker_current = 0;
-    head_phoneme_current = lip_info.phonemes[0];
+    head_phoneme_current = lip_info.phoneme_count > 0 ? lip_info.phonemes[0] : 0;
 
     return 0;
 }

@@ -1,6 +1,7 @@
 #include "game/game.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "game/actions.h"
@@ -623,7 +624,7 @@ int game_handle_input(int eventCode, bool isInCombatMode)
                 // Pipboy not available in combat!
                 MessageListItem messageListItem;
                 char title[128];
-                strcpy(title, getmsg(&misc_message_file, &messageListItem, 7));
+                snprintf(title, sizeof(title), "%s", getmsg(&misc_message_file, &messageListItem, 7));
                 dialog_out(title, NULL, 0, 192, 116, colorTable[32328], NULL, colorTable[32328], 0);
             } else {
                 gsound_play_sfx_file("ib1p1xx1");
@@ -691,7 +692,7 @@ int game_handle_input(int eventCode, bool isInCombatMode)
                 // Pipboy not available in combat!
                 MessageListItem messageListItem;
                 char title[128];
-                strcpy(title, getmsg(&misc_message_file, &messageListItem, 7));
+                snprintf(title, sizeof(title), "%s", getmsg(&misc_message_file, &messageListItem, 7));
                 dialog_out(title, NULL, 0, 192, 116, colorTable[32328], NULL, colorTable[32328], 0);
             } else {
                 gsound_play_sfx_file("ib1p1xx1");
@@ -814,6 +815,8 @@ int game_handle_input(int eventCode, bool isInCombatMode)
 
                 if (message_load(&messageList, path)) {
                     MessageListItem messageListItem;
+                    if (month < 1) month = 1;
+                    if (month > 12) month = 12;
                     messageListItem.num = 500 + month - 1;
                     if (message_search(&messageList, &messageListItem)) {
                         char* time = game_time_hour_str();
@@ -974,6 +977,7 @@ int game_load_info()
 // 0x43C668
 int game_load_info_vars(const char* path, const char* section, int* variablesListLengthPtr, int** variablesListPtr)
 {
+    if (path == NULL || variablesListLengthPtr == NULL || variablesListPtr == NULL) return -1;
     inven_reset_dude();
 
     DB_FILE* stream = db_fopen(path, "rt");
@@ -988,45 +992,69 @@ int game_load_info_vars(const char* path, const char* section, int* variablesLis
     }
 
     char string[260];
+    bool foundSection = section == NULL;
     if (section != NULL) {
+        size_t sectionLength = strlen(section);
         while (db_fgets(string, 258, stream)) {
-            if (strncmp(string, section, 16) == 0) {
+            if (strncmp(string, section, sectionLength) == 0) {
+                foundSection = true;
                 break;
             }
         }
     }
+    if (!foundSection) {
+        db_fclose(stream);
+        return -1;
+    }
 
+    int capacity = 0;
     while (db_fgets(string, 258, stream)) {
-        if (string[0] == '\n') {
+        if (string[0] == '\n' || string[0] == '\r' || string[0] == '\0') {
             continue;
         }
-
         if (string[0] == '/' && string[1] == '/') {
             continue;
         }
-
         char* semicolon = strchr(string, ';');
         if (semicolon != NULL) {
             *semicolon = '\0';
         }
-
-        *variablesListLengthPtr = *variablesListLengthPtr + 1;
-        *variablesListPtr = (int*)mem_realloc(*variablesListPtr, sizeof(int) * *variablesListLengthPtr);
-
-        if (*variablesListPtr == NULL) {
-            exit(1);
+        // Skip lines with no assignment/name content.
+        bool hasContent = false;
+        for (char* p = string; *p != '\0'; p++) {
+            if (*p != ' ' && *p != '\t' && *p != '\r' && *p != '\n') { hasContent = true; break; }
         }
-
+        if (!hasContent) continue;
+        if (*variablesListLengthPtr >= 100000) {
+            db_fclose(stream);
+            return -1;
+        }
+        if (*variablesListLengthPtr >= capacity) {
+            int newCapacity = capacity == 0 ? 64 : capacity * 2;
+            int* grown = (int*)mem_realloc(*variablesListPtr, sizeof(int) * (size_t)newCapacity);
+            if (grown == NULL) {
+                db_fclose(stream);
+                return -1;
+            }
+            *variablesListPtr = grown;
+            capacity = newCapacity;
+        }
+        int value = 0; // P5: never leave a slot uninitialized.
         char* equals = strchr(string, '=');
         if (equals != NULL) {
-            sscanf(equals + 1, "%d", *variablesListPtr + *variablesListLengthPtr - 1);
-        } else {
-            (*variablesListPtr)[*variablesListLengthPtr - 1] = 0;
+            char* end = NULL;
+            long parsed = strtol(equals + 1, &end, 10);
+            if (end != equals + 1) {
+                if (parsed > 2147483647L) parsed = 2147483647L;
+                if (parsed < -2147483647L - 1) parsed = -2147483647L - 1;
+                value = (int)parsed;
+            }
         }
+        (*variablesListPtr)[*variablesListLengthPtr] = value;
+        (*variablesListLengthPtr)++;
     }
 
     db_fclose(stream);
-
     return 0;
 }
 
@@ -1260,12 +1288,12 @@ static int game_init_databases()
     }
 
     config_get_string(&game_config, GAME_CONFIG_SYSTEM_KEY, GAME_CONFIG_MASTER_DAT_KEY, &main_file_name);
-    if (*main_file_name == '\0') {
+    if (main_file_name != NULL && *main_file_name == '\0') {
         main_file_name = NULL;
     }
 
     config_get_string(&game_config, GAME_CONFIG_SYSTEM_KEY, GAME_CONFIG_MASTER_PATCHES_KEY, &patch_file_name);
-    if (*patch_file_name == '\0') {
+    if (patch_file_name != NULL && *patch_file_name == '\0') {
         patch_file_name = NULL;
     }
 
@@ -1275,13 +1303,15 @@ static int game_init_databases()
         return -1;
     }
 
+    main_file_name = NULL;
     config_get_string(&game_config, GAME_CONFIG_SYSTEM_KEY, GAME_CONFIG_CRITTER_DAT_KEY, &main_file_name);
-    if (*main_file_name == '\0') {
+    if (main_file_name != NULL && *main_file_name == '\0') {
         main_file_name = NULL;
     }
 
+    patch_file_name = NULL;
     config_get_string(&game_config, GAME_CONFIG_SYSTEM_KEY, GAME_CONFIG_CRITTER_PATCHES_KEY, &patch_file_name);
-    if (*patch_file_name == '\0') {
+    if (patch_file_name != NULL && *patch_file_name == '\0') {
         patch_file_name = NULL;
     }
 
@@ -1300,10 +1330,11 @@ static int game_init_databases()
 // 0x43D53C
 static void game_splash_screen()
 {
-    int splash;
+    int splash = 0;
     config_get_value(&game_config, GAME_CONFIG_SYSTEM_KEY, GAME_CONFIG_SPLASH_KEY, &splash);
+    if (splash < 0 || splash >= SPLASH_COUNT) splash = 0;
 
-    DB_FILE* stream;
+    DB_FILE* stream = NULL;
     for (int index = 0; index < SPLASH_COUNT; index++) {
         char filePath[64];
         snprintf(filePath, sizeof(filePath), "art\\splash\\splash%d.rix", splash);
@@ -1336,11 +1367,18 @@ static void game_splash_screen()
         return;
     }
 
-    palette_set_to(black_palette);
-    db_fseek(stream, 10, SEEK_SET);
-    db_fread(palette, 1, 768, stream);
-    db_fread(data, 1, SPLASH_WIDTH * SPLASH_HEIGHT, stream);
+    memset(palette, 0, 768);
+    memset(data, 0, SPLASH_WIDTH * SPLASH_HEIGHT);
+    if (db_fseek(stream, 10, SEEK_SET) != 0
+        || db_fread(palette, 1, 768, stream) != 768
+        || db_fread(data, 1, SPLASH_WIDTH * SPLASH_HEIGHT, stream) != (size_t)(SPLASH_WIDTH * SPLASH_HEIGHT)) {
+        db_fclose(stream);
+        mem_free(data);
+        mem_free(palette);
+        return;
+    }
     db_fclose(stream);
+    palette_set_to(black_palette);
 
     int splashWindowX = (screenGetWidth() - SPLASH_WIDTH) / 2;
     int splashWindowY = (screenGetHeight() - SPLASH_HEIGHT) / 2;

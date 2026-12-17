@@ -1,4 +1,5 @@
 #include "game/pipboy.h"
+#include "game/safe_text.h"
 
 #include <ctype.h>
 #include <stdio.h>
@@ -620,7 +621,7 @@ static int StartPipboy(int intent)
     rest_time = 0;
     cursor_line = 0;
     hot_line_count = 0;
-    bottom_line = PIPBOY_WINDOW_CONTENT_VIEW_HEIGHT / text_height() - 1;
+    bottom_line = PIPBOY_WINDOW_CONTENT_VIEW_HEIGHT / (text_height() > 0 ? text_height() : 1) - 1;
     hot_line_start = 0;
     hot_back_line = 0;
 
@@ -743,7 +744,7 @@ static int StartPipboy(int intent)
                 const HolidayDescription* holidayDescription = &(SpclDate[holiday]);
                 const char* holidayName = getmsg(&pipboy_message_file, &pipmesg, holidayDescription->textId);
                 char holidayNameCopy[256];
-                strcpy(holidayNameCopy, holidayName);
+                bounded_copy(holidayNameCopy, sizeof(holidayNameCopy), holidayName);
 
                 int len = text_width(holidayNameCopy);
                 text_to_buf(scrn_buf + PIPBOY_WINDOW_WIDTH * (ginfo[PIPBOY_FRM_LOGO].height + 174) + 6 + ginfo[PIPBOY_FRM_LOGO].width / 2 + 323 - len / 2,
@@ -788,7 +789,7 @@ static int StartPipboy(int intent)
             const HolidayDescription* holidayDescription = &(SpclDate[holiday]);
             const char* holidayName = getmsg(&pipboy_message_file, &pipmesg, holidayDescription->textId);
             char holidayNameCopy[256];
-            strcpy(holidayNameCopy, holidayName);
+            bounded_copy(holidayNameCopy, sizeof(holidayNameCopy), holidayName);
 
             int length = text_width(holidayNameCopy);
             text_to_buf(scrn_buf + PIPBOY_WINDOW_WIDTH * (ginfo[PIPBOY_FRM_LOGO].height + 174) + 6 + ginfo[PIPBOY_FRM_LOGO].width / 2 + 323 - length / 2,
@@ -2023,7 +2024,7 @@ static void NixHotLines()
             end = 20;
         }
 
-        for (int index = hot_line_start; index < end; index++) {
+        for (int index = hot_line_start < 0 ? 0 : hot_line_start; index < end; index++) {
             win_delete_button(HotLines[index]);
         }
     }
@@ -2039,6 +2040,10 @@ static void NixHotLines()
 // 0x48938C
 static bool TimedRest(int hours, int minutes, int duration)
 {
+    if (hours < 0 || minutes < 0 || hours > 10000 || minutes > 100000) {
+        return false;
+    }
+
     gmouse_set_cursor(MOUSE_CURSOR_WAIT_WATCH);
 
     bool rc = false;
@@ -2187,7 +2192,9 @@ static bool TimedRest(int hours, int minutes, int duration)
             // First pass - healing dude is the top priority.
             int hpToHeal = maxHp - currentHp;
             int healingRate = stat_level(obj_dude, STAT_HEALING_RATE);
-            int hoursToHeal = (int)((double)hpToHeal / (double)healingRate * 3.0);
+            int hoursToHeal = (hpToHeal > 0 && healingRate > 0)
+                ? (int)((double)hpToHeal / (double)healingRate * 3.0)
+                : 0;
             while (!rc && hoursToHeal != 0) {
                 if (hoursToHeal <= 24) {
                     rc = TimedRest(hoursToHeal, 0, 0);
@@ -2205,7 +2212,7 @@ static bool TimedRest(int hours, int minutes, int duration)
             maxHp = stat_level(obj_dude, STAT_MAXIMUM_HIT_POINTS);
             hpToHeal = maxHp - currentHp;
 
-            while (!rc && hpToHeal != 0) {
+            while (!rc && hpToHeal > 0) {
                 currentHp = critter_get_hits(obj_dude);
                 maxHp = stat_level(obj_dude, STAT_MAXIMUM_HIT_POINTS);
                 hpToHeal = maxHp - currentHp;

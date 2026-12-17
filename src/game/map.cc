@@ -560,19 +560,20 @@ int map_get_local_var(int var, ProgramValue& value)
 // 0x473EA8
 int map_malloc_local_var(int a1)
 {
+    if (a1 < 0 || num_map_local_vars < 0 || a1 > 100000 - num_map_local_vars) return -1;
     int oldMapLocalVarsLength = num_map_local_vars;
-    num_map_local_vars += a1;
+    int newLength = num_map_local_vars + a1;
+    if (a1 == 0) return oldMapLocalVarsLength;
 
-    int* vars = (int*)mem_realloc(map_local_vars, sizeof(*vars) * num_map_local_vars);
+    int* vars = (int*)mem_realloc(map_local_vars, sizeof(*vars) * (size_t)newLength);
     if (vars == NULL) {
         debug_printf("\nError: Ran out of memory!");
+        return -1;
     }
-
     map_local_vars = vars;
-    memset((unsigned char*)vars + sizeof(*vars) * oldMapLocalVarsLength, 0, sizeof(*vars) * a1);
-
+    num_map_local_vars = newLength;
+    memset(vars + oldMapLocalVarsLength, 0, sizeof(*vars) * (size_t)a1);
     map_local_pointers.resize(num_map_local_vars);
-
     return oldMapLocalVarsLength;
 }
 
@@ -587,13 +588,15 @@ void map_set_entrance_hex(int tile, int elevation, int rotation)
 // 0x474044
 void map_set_name(const char* name)
 {
-    strcpy(map_data.name, name);
+    snprintf(map_data.name, sizeof(map_data.name), "%s", name != NULL ? name : "");
 }
 
 // 0x47406C
 void map_get_name(char* name)
 {
-    strcpy(name, map_data.name);
+    if (name == NULL) return;
+    map_data.name[sizeof(map_data.name) - 1] = '\0';
+    snprintf(name, sizeof(map_data.name), "%s", map_data.name);
 }
 
 // 0x474094
@@ -607,17 +610,17 @@ int map_get_name_idx(char* name, int map)
 
     name[0] = '\0';
 
-    // FIXME: Bad check.
-    if (map == -1 || map > MAP_COUNT) {
+    if (map < 0 || map >= MAP_COUNT) {
         return -1;
     }
 
     mesg.num = map;
-    if (message_search(&map_msg_file, &mesg) != 1) {
+    if (message_search(&map_msg_file, &mesg) != 1 || mesg.text == NULL) {
         return -1;
     }
 
-    strcpy(name, mesg.text);
+    // Callers pass char[16] (C10).
+    snprintf(name, 16, "%s", mesg.text);
 
     return 0;
 }
@@ -678,7 +681,7 @@ int get_map_idx_same(int map, int index)
 char* map_get_short_name(int map)
 {
     MessageListItem mesg;
-
+    if (map < 0 || map >= MAP_COUNT) return NULL;
     return getmsg(&map_msg_file, &mesg, shrtnames[map]);
 }
 
@@ -687,7 +690,7 @@ char* map_get_description_idx(int map)
 {
     MessageListItem mesg;
 
-    if (map > 0) {
+    if (map >= 0 && map < MAP_COUNT) {
         mesg.num = map + 100;
         if (message_search(&map_msg_file, &mesg) == 1) {
             return mesg.text;
@@ -817,6 +820,10 @@ char* map_file_path(char* name)
     // 0x6303CC
     static char map_path[COMPAT_MAX_PATH];
 
+    if (name == NULL || name[0] == '\0' || strstr(name, "..") != NULL) {
+        map_path[0] = '\0';
+        return map_path;
+    }
     if (*name != '\\') {
         // NOTE: Uppercased from "maps".
         snprintf(map_path, sizeof(map_path), "MAPS\\%s", name);
@@ -854,6 +861,7 @@ void map_new_map()
 // 0x474614
 int map_load(char* file_name)
 {
+    if (file_name == NULL || file_name[0] == '\0' || strlen(file_name) >= COMPAT_MAX_PATH) return -1;
     int rc;
     DB_FILE* stream;
     char* extension;
@@ -865,13 +873,13 @@ int map_load(char* file_name)
 
     extension = strstr(file_name, ".MAP");
     if (extension != NULL) {
-        strcpy(extension, ".SAV");
+        memcpy(extension, ".SAV", 5);
 
         file_path = map_file_path(file_name);
 
         stream = db_fopen(file_path, "rb");
-        strcpy(extension, ".MAP");
-        db_fclose(stream);
+        memcpy(extension, ".MAP", 5);
+        if (stream != NULL) db_fclose(stream);
 
         if (stream != NULL) {
             rc = map_load_in_game(file_name);
@@ -888,7 +896,7 @@ int map_load(char* file_name)
         }
 
         if (rc == 0) {
-            strcpy(map_data.name, file_name);
+            snprintf(map_data.name, sizeof(map_data.name), "%s", file_name);
             obj_dude->data.critter.combat.whoHitMe = NULL;
         }
     }
@@ -950,13 +958,12 @@ int map_load_file(DB_FILE* stream)
         // critters in the new map, so drop all pending actions with the map.
         scripts_clear_state();
 
-        if (map_data.globalVariablesCount < 0) {
-            map_data.globalVariablesCount = 0;
-        }
-
-        if (map_data.localVariablesCount < 0) {
-            map_data.localVariablesCount = 0;
-        }
+        if (map_data.globalVariablesCount < 0) map_data.globalVariablesCount = 0;
+        if (map_data.localVariablesCount < 0) map_data.localVariablesCount = 0;
+        error = "Invalid map variable count";
+        if (map_data.globalVariablesCount > 100000 || map_data.localVariablesCount > 100000) break;
+        if (map_data.enteringElevation < 0 || map_data.enteringElevation >= ELEVATION_COUNT
+            || map_data.enteringRotation < 0 || map_data.enteringRotation >= ROTATION_COUNT) break;
 
         error = "Error allocating global vars";
         // NOTE: Uninline.
@@ -1009,7 +1016,8 @@ int map_load_file(DB_FILE* stream)
                 *extension = '\0';
             }
 
-            strcat(path, ".GAM");
+            size_t used = strlen(path);
+            snprintf(path + used, sizeof(path) - used, ".GAM");
             game_load_info_vars(path, "MAP_GLOBAL_VARS:", &num_map_global_vars, &map_global_vars);
             map_data.globalVariablesCount = num_map_global_vars;
         }
@@ -1089,8 +1097,11 @@ int map_load_in_game(char* fileName)
 {
     debug_printf("\nMAP: Loading SAVED map.");
 
-    char mapName[16]; // TODO: Size is probably wrong.
+    if (fileName == NULL || fileName[0] == '\0' || strlen(fileName) >= 16
+        || strchr(fileName, '\\') != NULL || strchr(fileName, '/') != NULL || strstr(fileName, "..") != NULL) return -1;
+    char mapName[16];
     strmfe(mapName, fileName, "SAV");
+    mapName[sizeof(mapName) - 1] = '\0';
 
     int rc = map_load(mapName);
 
@@ -1146,6 +1157,7 @@ static int map_age_dead_critters()
     int capacity = 100;
     int count = 0;
     Object** objects = (Object**)mem_malloc(sizeof(*objects) * capacity);
+    if (objects == NULL) return -1;
 
     obj = obj_find_first();
     while (obj != NULL) {
@@ -1200,10 +1212,8 @@ static int map_age_dead_critters()
             obj_move_to_tile(blood, obj->tile, obj->elevation, NULL);
 
             Proto* proto;
-            proto_ptr(obj->pid, &proto);
-
             int frame = roll_random(0, 3);
-            if ((proto->critter.flags & 0x800)) {
+            if (proto_ptr(obj->pid, &proto) == 0 && proto != NULL && (proto->critter.flags & 0x800)) {
                 frame += 6;
             } else {
                 if (critter_kill_count_type(obj) != KILL_TYPE_RAT
@@ -1335,11 +1345,12 @@ int map_save()
     temp[0] = '\0';
 
     char* masterPatchesPath;
-    if (config_get_string(&game_config, GAME_CONFIG_SYSTEM_KEY, GAME_CONFIG_MASTER_PATCHES_KEY, &masterPatchesPath)) {
-        strcat(temp, masterPatchesPath);
+    if (config_get_string(&game_config, GAME_CONFIG_SYSTEM_KEY, GAME_CONFIG_MASTER_PATCHES_KEY, &masterPatchesPath)
+        && masterPatchesPath != NULL) {
+        snprintf(temp, sizeof(temp), "%s", masterPatchesPath);
         compat_mkdir(temp);
-
-        strcat(temp, "\\MAPS");
+        size_t used = strlen(temp);
+        snprintf(temp + used, sizeof(temp) - used, "\\MAPS");
         compat_mkdir(temp);
     }
 
@@ -1352,12 +1363,12 @@ int map_save()
             db_fclose(stream);
         } else {
             snprintf(temp, sizeof(temp), "Unable to open %s to write!", map_data.name);
-            debug_printf(temp);
+            debug_printf("%s", temp);
         }
 
         if (rc == 0) {
             snprintf(temp, sizeof(temp), "%s saved.", map_data.name);
-            debug_printf(temp);
+            debug_printf("%s", temp);
         }
     } else {
         debug_printf("\nError: map_save: map header corrupt!");
@@ -1481,20 +1492,20 @@ int map_save_in_game(bool a1)
     if (a1 && !YesWriteIndex(map_get_index_number(), map_elevation)) {
         debug_printf("\nNot saving RANDOM encounter map.");
 
-        strcpy(name, map_data.name);
+        snprintf(name, sizeof(name), "%s", map_data.name);
         strmfe(map_data.name, name, "SAV");
         MapDirEraseFile("MAPS\\", map_data.name);
-        strcpy(map_data.name, name);
+        snprintf(map_data.name, sizeof(map_data.name), "%s", name);
     } else {
         debug_printf("\n Saving \".SAV\" map.");
 
-        strcpy(name, map_data.name);
+        snprintf(name, sizeof(name), "%s", map_data.name);
         strmfe(map_data.name, name, "SAV");
         if (map_save() == -1) {
             return -1;
         }
 
-        strcpy(map_data.name, name);
+        snprintf(map_data.name, sizeof(map_data.name), "%s", name);
 
         automap_pip_save();
     }
@@ -1516,32 +1527,35 @@ void map_setup_paths()
     char path[COMPAT_MAX_PATH];
 
     char* masterPatchesPath;
-    if (config_get_string(&game_config, GAME_CONFIG_SYSTEM_KEY, GAME_CONFIG_MASTER_PATCHES_KEY, &masterPatchesPath)) {
-        strcpy(path, masterPatchesPath);
+    if (config_get_string(&game_config, GAME_CONFIG_SYSTEM_KEY, GAME_CONFIG_MASTER_PATCHES_KEY, &masterPatchesPath)
+        && masterPatchesPath != NULL) {
+        snprintf(path, sizeof(path), "%s", masterPatchesPath);
     } else {
-        strcpy(path, "DATA");
+        snprintf(path, sizeof(path), "DATA");
     }
 
     compat_mkdir(path);
 
-    strcat(path, "\\MAPS");
+    size_t used = strlen(path);
+    snprintf(path + used, sizeof(path) - used, "\\MAPS");
     compat_mkdir(path);
 }
 
 // 0x475AEC
 int map_match_map_name(const char* name)
 {
+    if (name == NULL || strlen(name) >= 16) return -1;
     char temp[16];
     char* extension;
     int index;
     char candidate[16];
 
-    strcpy(temp, name);
+    snprintf(temp, sizeof(temp), "%s", name);
     compat_strupr(temp);
 
     extension = strstr(temp, ".SAV");
     if (extension != NULL) {
-        strcpy(extension, ".MAP");
+        memcpy(extension, ".MAP", 5);
     }
 
     for (index = 0; index < MAP_COUNT; index++) {
@@ -1571,12 +1585,13 @@ static void map_match_map_number()
         return;
     }
 
-    strcpy(temp, map_data.name);
+    map_data.name[sizeof(map_data.name) - 1] = '\0';
+    snprintf(temp, sizeof(temp), "%s", map_data.name);
     compat_strupr(temp);
 
     extension = strstr(temp, ".SAV");
     if (extension != NULL) {
-        strcpy(extension, ".MAP");
+        memcpy(extension, ".MAP", 5);
     }
 
     for (index = 0; index < MAP_COUNT; index++) {
@@ -1647,13 +1662,15 @@ static void map_scroll_refresh_mapper(Rect* rect)
 static int map_allocate_global_vars(int count)
 {
     map_free_global_vars();
+    if (count < 0 || count > 100000) return -1;
 
     if (count != 0) {
-        map_global_vars = (int*)mem_malloc(sizeof(*map_global_vars) * count);
+        map_global_vars = (int*)mem_malloc(sizeof(*map_global_vars) * (size_t)count);
         if (map_global_vars == NULL) {
             return -1;
         }
 
+        memset(map_global_vars, 0, sizeof(*map_global_vars) * (size_t)count);
         map_global_pointers.resize(count);
     }
 
@@ -1688,13 +1705,15 @@ static int map_load_global_vars(DB_FILE* stream)
 static int map_allocate_local_vars(int count)
 {
     map_free_local_vars();
+    if (count < 0 || count > 100000) return -1;
 
     if (count != 0) {
-        map_local_vars = (int*)mem_malloc(sizeof(*map_local_vars) * count);
+        map_local_vars = (int*)mem_malloc(sizeof(*map_local_vars) * (size_t)count);
         if (map_local_vars == NULL) {
             return -1;
         }
 
+        memset(map_local_vars, 0, sizeof(*map_local_vars) * (size_t)count);
         map_local_pointers.resize(count);
     }
 
@@ -1859,6 +1878,9 @@ static int map_read_MapData(MapHeader* ptr, DB_FILE* stream)
     if (db_freadInt32(stream, &(ptr->lastVisitTime)) == -1) return -1;
     if (db_freadInt32List(stream, ptr->field_3C, 44) == -1) return -1;
 
+    ptr->name[sizeof(ptr->name) - 1] = '\0'; // C10
+    if (ptr->localVariablesCount < -100000 || ptr->localVariablesCount > 100000
+        || ptr->globalVariablesCount < -100000 || ptr->globalVariablesCount > 100000) return -1;
     return 0;
 }
 

@@ -1,4 +1,5 @@
 #include "game/credits.h"
+#include "game/safe_text.h"
 
 #include <string.h>
 
@@ -25,7 +26,7 @@ namespace fallout {
 
 #define CREDITS_WINDOW_SCROLLING_DELAY 38
 
-static bool credits_get_next_line(char* dest, int* font, int* color);
+static bool credits_get_next_line(char* dest, size_t destSize, int* font, int* color);
 
 // 0x56BEE0
 static DB_FILE* credits_file;
@@ -147,7 +148,7 @@ void credits(const char* filePath, int backgroundFid, bool useReversedStyle)
                                 int color;
                                 unsigned int tick = 0;
                                 bool stop = false;
-                                while (credits_get_next_line(str, &font, &color)) {
+                                while (credits_get_next_line(str, sizeof(str), &font, &color)) {
                                     text_font(font);
 
                                     int v19 = text_width(str);
@@ -305,7 +306,7 @@ void credits(const char* filePath, int backgroundFid, bool useReversedStyle)
 }
 
 // 0x42777C
-static bool credits_get_next_line(char* dest, int* font, int* color)
+static bool credits_get_next_line(char* dest, size_t destSize, int* font, int* color)
 {
     char string[256];
     while (db_fgets(string, 256, credits_file)) {
@@ -326,7 +327,7 @@ static bool credits_get_next_line(char* dest, int* font, int* color)
             pch = string;
         }
 
-        strcpy(dest, pch);
+        bounded_copy(dest, destSize, pch);
 
         return true;
     }

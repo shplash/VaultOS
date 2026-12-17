@@ -1,4 +1,5 @@
 #include "game/intface.h"
+#include "game/safe_text.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -933,7 +934,7 @@ int intface_load(DB_FILE* stream)
     intface_update_hit_points(false);
     intface_update_ac(false);
 
-    itemCurrentItem = hand;
+    itemCurrentItem = (hand == HAND_RIGHT) ? HAND_RIGHT : HAND_LEFT;
 
     intface_update_items(false);
 
@@ -1570,7 +1571,7 @@ void intface_end_window_open(bool animated)
     gsound_play_sfx_file("iciboxx1");
 
     if (animated) {
-        unsigned int delay = 1000 / art_frame_fps(art);
+        unsigned int delay = 1000 / (art_frame_fps(art) > 0 ? art_frame_fps(art) : 10);
         int time = 0;
         int frame = 0;
         while (frame < frameCount) {
@@ -1628,7 +1629,7 @@ void intface_end_window_close(bool animated)
     gsound_play_sfx_file("icibcxx1");
 
     if (animated) {
-        unsigned int delay = 1000 / art_frame_fps(art);
+        unsigned int delay = 1000 / (art_frame_fps(art) > 0 ? art_frame_fps(art) : 10);
         unsigned int time = 0;
         int frame = art_frame_max_frame(art);
 
@@ -2393,7 +2394,7 @@ static int construct_box_bar_win()
         IndicatorDescription* indicator = &(bbox[index]);
 
         char text[1024];
-        strcpy(text, getmsg(&messageList, &messageListItem, indicator->title));
+        bounded_copy(text, sizeof(text), getmsg(&messageList, &messageListItem, indicator->title));
 
         int color = indicator->isBad ? colorTable[31744] : colorTable[992];
 

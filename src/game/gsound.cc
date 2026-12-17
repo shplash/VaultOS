@@ -1,4 +1,5 @@
 #include "game/gsound.h"
+#include "game/safe_text.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -636,7 +637,7 @@ int gsound_background_play(const char* fileName, int a2, int a3, int a4)
     background_storage_requested = a3;
     background_loop_requested = a4;
 
-    strcpy(background_fname_requested, fileName);
+    bounded_copy(background_fname_requested, sizeof(background_fname_requested), fileName);
 
     if (!gsound_initialized) {
         return -1;
@@ -1157,6 +1158,10 @@ int gsound_play_sfx_file_volume(const char* a1, int a2)
 // 0x448A0C
 Sound* gsound_load_sound(const char* name, Object* object)
 {
+    if (name == NULL) {
+        return NULL;
+    }
+
     if (!gsound_initialized) {
         return NULL;
     }
@@ -1200,7 +1205,7 @@ Sound* gsound_load_sound(const char* name, Object* object)
     }
 
     if (object != NULL) {
-        if (FID_TYPE(object->fid) == OBJ_TYPE_CRITTER && (name[0] == 'H' || name[0] == 'N')) {
+        if (FID_TYPE(object->fid) == OBJ_TYPE_CRITTER && strlen(name) >= 6 && (name[0] == 'H' || name[0] == 'N')) {
             char v9 = name[1];
             if (v9 == 'A' || v9 == 'F' || v9 == 'M') {
                 if (v9 == 'A') {
@@ -1666,7 +1671,13 @@ static int gsound_close(int fileHandle)
         return -1;
     }
 
-    return db_fclose((DB_FILE*)intToPtr(fileHandle));
+    // Remove the registry entry as the file is closed, so the handle can
+    // never resolve to the freed DB_FILE afterwards.
+    DB_FILE* stream = (DB_FILE*)intToPtr(fileHandle, true);
+    if (stream == NULL) {
+        return -1;
+    }
+    return db_fclose(stream);
 }
 
 // 0x44935C
@@ -1676,7 +1687,11 @@ static int gsound_read(int fileHandle, void* buffer, unsigned int size)
         return -1;
     }
 
-    return db_fread(buffer, 1, size, (DB_FILE*)intToPtr(fileHandle));
+    DB_FILE* stream = (DB_FILE*)intToPtr(fileHandle);
+    if (stream == NULL || buffer == NULL) {
+        return -1;
+    }
+    return db_fread(buffer, 1, size, stream);
 }
 
 // 0x449378
@@ -1686,11 +1701,12 @@ static long gsound_seek(int fileHandle, long offset, int origin)
         return -1;
     }
 
-    if (db_fseek((DB_FILE*)intToPtr(fileHandle), offset, origin) != 0) {
+    DB_FILE* stream = (DB_FILE*)intToPtr(fileHandle);
+    if (stream == NULL || db_fseek(stream, offset, origin) != 0) {
         return -1;
     }
 
-    return db_ftell((DB_FILE*)intToPtr(fileHandle));
+    return db_ftell(stream);
 }
 
 // 0x44939C
@@ -1700,7 +1716,8 @@ static long gsound_tell(int handle)
         return -1;
     }
 
-    return db_ftell((DB_FILE*)intToPtr(handle));
+    DB_FILE* stream = (DB_FILE*)intToPtr(handle);
+    return stream != NULL ? db_ftell(stream) : -1;
 }
 
 // 0x4493A8
@@ -1710,7 +1727,8 @@ static long gsound_filesize(int handle)
         return -1;
     }
 
-    return db_filelength((DB_FILE*)intToPtr(handle));
+    DB_FILE* stream = (DB_FILE*)intToPtr(handle);
+    return stream != NULL ? db_filelength(stream) : -1;
 }
 
 // 0x4493B4
@@ -1869,7 +1887,7 @@ static int gsound_background_find_with_copy(char* dest, const char* src)
         return -1;
     }
 
-    strcpy(background_fname_copied, src);
+    bounded_copy(background_fname_copied, sizeof(background_fname_copied), src);
 
     strncpy(dest, outPath, COMPAT_MAX_PATH);
     dest[COMPAT_MAX_PATH] = '\0';
@@ -2031,6 +2049,9 @@ static int gsound_get_music_path(char** out_value, const char* key)
     config_get_string(&game_config, GAME_CONFIG_SOUND_KEY, key, out_value);
 
     value = *out_value;
+    if (value == NULL || value[0] == '\0') {
+        return -1;
+    }
     len = strlen(value);
 
     if (value[len - 1] == '\\' || value[len - 1] == '/') {
@@ -2045,7 +2066,7 @@ static int gsound_get_music_path(char** out_value, const char* key)
         return -1;
     }
 
-    strcpy(copy, value);
+    bounded_copy(copy, len + 2, value);
     copy[len] = '\\';
     copy[len + 1] = '\0';
 

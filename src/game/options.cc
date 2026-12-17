@@ -1,4 +1,5 @@
 #include "game/options.h"
+#include "game/safe_text.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -563,7 +564,7 @@ static int OptnStart()
         char text[128];
 
         const char* msg = getmsg(&optn_msgfl, &optnmesg, index / 2);
-        strcpy(text, msg);
+        bounded_copy(text, sizeof(text), msg);
 
         int textX = (ginfo[OPTIONS_WINDOW_FRM_BUTTON_ON].width - text_width(text)) / 2;
         if (textX < 0) {
@@ -724,7 +725,7 @@ int PauseWindow(bool is_world_map)
     text_font(104);
 
     messageItemText = getmsg(&optn_msgfl, &optnmesg, 301);
-    strcpy(path, messageItemText);
+    bounded_copy(path, sizeof(path), messageItemText);
 
     int length = text_width(path);
     text_to_buf(windowBuffer + frmSizes[PAUSE_WINDOW_FRM_BACKGROUND].width * 10 + 2 + (frmSizes[PAUSE_WINDOW_FRM_BACKGROUND].width - length) / 2,
@@ -1456,7 +1457,7 @@ static void UpdateThing(int index)
             const char* text = getmsg(&optn_msgfl, &optnmesg, meta->labelIds[valueIndex]);
 
             char copy[100]; // TODO: Size is probably wrong.
-            strcpy(copy, text);
+            bounded_copy(copy, sizeof(copy), text);
 
             int x = meta->knobX + bglbx[valueIndex];
             int len = text_width(copy);

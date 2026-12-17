@@ -87,7 +87,7 @@ int display_init()
         text_font(DISPLAY_MONITOR_FONT);
 
         max_ptr = DISPLAY_MONITOR_LINES_CAPACITY;
-        max_disp_ptr = DISPLAY_MONITOR_HEIGHT / text_height();
+        max_disp_ptr = DISPLAY_MONITOR_HEIGHT / (text_height() > 0 ? text_height() : 1);
         disp_start = 0;
         disp_curr = 0;
         text_font(oldFont);

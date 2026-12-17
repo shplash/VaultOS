@@ -48,17 +48,24 @@ int init_message()
     bad_total = 0;
     while (db_fgets(word, BADWORD_LENGTH_MAX - 1, stream)) {
         bad_total++;
+        if (bad_total > 100000) { db_fclose(stream); return -1; }
+    }
+    if (bad_total == 0) {
+        bad_word = NULL; bad_len = NULL;
+        db_fclose(stream);
+        return 0;
     }
 
     bad_word = (char**)mem_malloc(sizeof(*bad_word) * bad_total);
     if (bad_word == NULL) {
+        bad_total = 0;
         db_fclose(stream);
         return -1;
     }
 
     bad_len = (int*)mem_malloc(sizeof(*bad_len) * bad_total);
     if (bad_len == NULL) {
-        mem_free(bad_word);
+        mem_free(bad_word); bad_word = NULL; bad_total = 0;
         db_fclose(stream);
         return -1;
     }
@@ -66,15 +73,18 @@ int init_message()
     db_fseek(stream, 0, SEEK_SET);
 
     int index = 0;
-    for (; index < bad_total; index++) {
+    for (int line = 0; line < bad_total; line++) {
         if (!db_fgets(word, BADWORD_LENGTH_MAX - 1, stream)) {
             break;
         }
 
         int len = strlen(word);
-        if (word[len - 1] == '\n') {
+        while (len > 0 && (word[len - 1] == '\n' || word[len - 1] == '\r')) {
             len--;
             word[len] = '\0';
+        }
+        if (len == 0) {
+            continue; // C15: blank lines must not become empty badwords.
         }
 
         bad_word[index] = mem_strdup(word);
@@ -85,28 +95,18 @@ int init_message()
         compat_strupr(bad_word[index]);
 
         bad_len[index] = len;
+        index++;
     }
 
     db_fclose(stream);
-
-    if (index != bad_total) {
-        for (; index > 0; index--) {
-            mem_free(bad_word[index - 1]);
-        }
-
-        mem_free(bad_word);
-        mem_free(bad_len);
-
-        return -1;
-    }
-
+    bad_total = index;
     return 0;
 }
 
 // 0x476660
 void exit_message()
 {
-    for (int index = 0; index < bad_total; index++) {
+    for (int index = 0; bad_word != NULL && index < bad_total; index++) {
         mem_free(bad_word[index]);
     }
 
@@ -116,6 +116,8 @@ void exit_message()
     }
 
     bad_total = 0;
+    bad_word = NULL;
+    bad_len = NULL;
 }
 
 // 0x4766BC
@@ -304,44 +306,23 @@ bool message_make_path(char* dest, size_t size, const char* path)
 // 0x476A78
 bool message_find(MessageList* msg, int num, int* out_index)
 {
-    int r, l, mid;
-    int cmp;
-
-    if (msg->entries_num == 0) {
-        *out_index = 0;
-        return false;
+    if (msg == NULL || out_index == NULL) return false;
+    int lo = 0;
+    int hi = msg->entries_num > 0 ? msg->entries_num : 0;
+    while (lo < hi) {
+        int mid = lo + (hi - lo) / 2;
+        if (msg->entries[mid].num < num) lo = mid + 1;
+        else hi = mid;
     }
-
-    r = msg->entries_num - 1;
-    l = 0;
-
-    do {
-        mid = (l + r) / 2;
-        cmp = num - msg->entries[mid].num;
-        if (cmp == 0) {
-            *out_index = mid;
-            return true;
-        }
-
-        if (cmp > 0) {
-            l = l + 1;
-        } else {
-            r = r - 1;
-        }
-    } while (r >= l);
-
-    if (cmp < 0) {
-        *out_index = mid;
-    } else {
-        *out_index = mid + 1;
-    }
-
-    return false;
+    *out_index = lo;
+    return lo < msg->entries_num && msg->entries[lo].num == num;
 }
 
 // 0x476AD0
 bool message_add(MessageList* msg, MessageListItem* new_entry)
 {
+    if (msg == NULL || new_entry == NULL || new_entry->audio == NULL || new_entry->text == NULL) return false;
+    if (msg->entries_num < 0 || msg->entries_num > 1000000) return false;
     int index;
     MessageListItem* entries;
     MessageListItem* existing_entry;
@@ -391,6 +372,9 @@ bool message_add(MessageList* msg, MessageListItem* new_entry)
 
     existing_entry->text = mem_strdup(new_entry->text);
     if (existing_entry->text == NULL) {
+        mem_free(existing_entry->audio);
+        existing_entry->audio = NULL;
+        existing_entry->num = new_entry->num;
         return false;
     }
 
@@ -414,17 +398,21 @@ bool message_parse_number(int* out_num, const char* str)
     if (*ch == '+' || *ch == '-') {
         ch++;
     }
+    if (*ch == '\0') return false;
 
     while (*ch != '\0') {
-        if (!isdigit(*ch)) {
+        if (!isdigit((unsigned char)*ch)) {
             success = false;
             break;
         }
         ch++;
     }
-
-    *out_num = atoi(str);
-    return success;
+    if (!success) return false;
+    char* end = NULL;
+    long value = strtol(str, &end, 10);
+    if (end == str || *end != '\0' || value < -2147483647L - 1 || value > 2147483647L) return false;
+    *out_num = (int)value;
+    return true;
 }
 
 // Read next message file field, the `str` should be at least
@@ -494,6 +482,7 @@ char* getmsg(MessageList* msg, MessageListItem* entry, int num)
     // 0x505B1C
     static char message_error_str[] = "Error";
 
+    if (entry == NULL) return (char*)"Error";
     entry->num = num;
 
     if (!message_search(msg, entry)) {
@@ -534,10 +523,12 @@ bool message_filter(MessageList* messageList)
 
     for (int index = 0; index < messageList->entries_num; index++) {
         MessageListItem* item = &(messageList->entries[index]);
-        strcpy(bad_copy, item->text);
+        if (item->text == NULL) continue;
+        snprintf(bad_copy, sizeof(bad_copy), "%s", item->text);
         compat_strupr(bad_copy);
 
         for (int badwordIndex = 0; badwordIndex < bad_total; badwordIndex++) {
+            if (bad_word[badwordIndex] == NULL || bad_len[badwordIndex] <= 0) continue;
             // I don't quite understand the loop below. It has no stop
             // condition besides no matching substring. It also overwrites
             // already masked words on every iteration.
@@ -547,7 +538,7 @@ bool message_filter(MessageList* messageList)
                     break;
                 }
 
-                if (substr == bad_copy || (!isalpha(substr[-1]) && !isalpha(substr[bad_len[badwordIndex]]))) {
+                if (substr == bad_copy || (!isalpha((unsigned char)substr[-1]) && !isalpha((unsigned char)substr[bad_len[badwordIndex]]))) {
                     char* ptr = item->text + (substr - bad_copy);
 
                     for (int j = 0; j < bad_len[badwordIndex]; j++) {

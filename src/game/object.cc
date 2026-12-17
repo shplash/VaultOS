@@ -117,6 +117,8 @@ static ObjectListNode* find_ptr = NULL;
 
 // 0x505BB4
 static int* preload_list = NULL;
+static int preload_list_capacity = 0;
+static int obj_load_obj_depth(DB_FILE* stream, Object** objectPtr, int elevation, Object* owner, int depth);
 
 // 0x505BB8
 static int preload_list_index = 0;
@@ -416,6 +418,12 @@ static int obj_read_obj(Object* obj, DB_FILE* stream)
 
     obj->outline = 0;
     obj->owner = NULL;
+    if (FID_TYPE(obj->fid) < 0 || FID_TYPE(obj->fid) >= OBJ_TYPE_COUNT
+        || obj->rotation < 0 || obj->rotation >= ROTATION_COUNT
+        || obj->elevation < -1 || obj->elevation >= ELEVATION_COUNT) {
+        return -1;
+    }
+    if (obj->elevation == -1) obj->elevation = 0;
 
     if (proto_read_protoUpdateData(obj, stream) != 0) {
         return -1;
@@ -466,22 +474,23 @@ static int obj_load_func(DB_FILE* stream)
     if (db_freadInt(stream, &objectCount) == -1) {
         return -1;
     }
-
+    // C2: header total is advisory only; the list grows with objects read.
+    if (objectCount < 0 || objectCount > 1000000) {
+        return -1;
+    }
     if (preload_list != NULL) {
         mem_free(preload_list);
+        preload_list = NULL;
     }
-
-    if (objectCount != 0) {
-        preload_list = (int*)mem_malloc(sizeof(*preload_list) * objectCount);
-        if (preload_list == NULL) {
-            return -1;
-        }
-        preload_list_index = 0;
-    }
+    preload_list_index = 0;
+    preload_list_capacity = 0;
 
     for (int elevation = 0; elevation < ELEVATION_COUNT; elevation++) {
         int objectCountAtElevation;
         if (db_freadInt(stream, &objectCountAtElevation) == -1) {
+            return -1;
+        }
+        if (objectCountAtElevation < 0 || objectCountAtElevation > 200000) {
             return -1;
         }
 
@@ -510,6 +519,15 @@ static int obj_load_func(DB_FILE* stream)
             }
 
             objectListNode->obj->outline = 0;
+            if (preload_list_index >= preload_list_capacity) {
+                int newCapacity = preload_list_capacity == 0 ? 256 : preload_list_capacity * 2;
+                int* grown = (int*)mem_realloc(preload_list, sizeof(*grown) * (size_t)newCapacity);
+                if (grown == NULL) {
+                    return -1;
+                }
+                preload_list = grown;
+                preload_list_capacity = newCapacity;
+            }
             preload_list[preload_list_index++] = objectListNode->obj->fid;
 
             if (objectListNode->obj->sid != -1) {
@@ -533,11 +551,15 @@ static int obj_load_func(DB_FILE* stream)
             }
 
             Inventory* inventory = &(objectListNode->obj->data.inventory);
+            if (inventory->length < 0 || inventory->capacity < inventory->length || inventory->capacity > 10000) {
+                return -1;
+            }
             if (inventory->length != 0) {
-                inventory->items = (InventoryItem*)mem_malloc(sizeof(InventoryItem) * inventory->capacity);
+                inventory->items = (InventoryItem*)mem_malloc(sizeof(InventoryItem) * (size_t)inventory->capacity);
                 if (inventory->items == NULL) {
                     return -1;
                 }
+                memset(inventory->items, 0, sizeof(InventoryItem) * (size_t)inventory->capacity);
 
                 for (int inventoryItemIndex = 0; inventoryItemIndex < inventory->length; inventoryItemIndex++) {
                     InventoryItem* inventoryItem = &(inventory->items[inventoryItemIndex]);
@@ -548,6 +570,7 @@ static int obj_load_func(DB_FILE* stream)
 
                     if (fixMapInventory) {
                         inventoryItem->item = (Object*)mem_malloc(sizeof(Object));
+                        if (inventoryItem->item != NULL) memset(inventoryItem->item, 0, sizeof(Object));
                         if (inventoryItem->item == NULL) {
                             debug_printf("Error loading inventory\n");
                             return -1;
@@ -2885,7 +2908,10 @@ char* object_description(Object* obj)
 // 0x47E01C
 void obj_preload_art_cache(int flags)
 {
-    if (preload_list == NULL) {
+    if (preload_list == NULL || preload_list_index <= 0) {
+        if (preload_list != NULL) { mem_free(preload_list); preload_list = NULL; }
+        preload_list_index = 0;
+        preload_list_capacity = 0;
         return;
     }
 
@@ -2921,14 +2947,14 @@ void obj_preload_art_cache(int flags)
     int v11 = preload_list_index;
     int v12 = preload_list_index;
 
-    if (FID_TYPE(preload_list[v12 - 1]) == OBJ_TYPE_WALL) {
-        int objectType = OBJ_TYPE_ITEM;
-        do {
+    if (v12 > 0 && FID_TYPE(preload_list[v12 - 1]) == OBJ_TYPE_WALL) {
+        while (v12 > 0 && FID_TYPE(preload_list[v12 - 1]) == OBJ_TYPE_WALL) {
             v11--;
-            objectType = FID_TYPE(preload_list[v12 - 1]);
             v12--;
-        } while (objectType == OBJ_TYPE_WALL);
+        }
         v11++;
+        if (v11 < 0) v11 = 0;
+        if (v11 > preload_list_index) v11 = preload_list_index;
     }
 
     CacheEntry* cache_handle;
@@ -2963,8 +2989,8 @@ void obj_preload_art_cache(int flags)
 
     mem_free(preload_list);
     preload_list = NULL;
-
     preload_list_index = 0;
+    preload_list_capacity = 0;
 }
 
 // 0x47E250
@@ -3293,6 +3319,14 @@ int obj_save_obj(DB_FILE* stream, Object* object)
 // 0x47EAF8
 int obj_load_obj(DB_FILE* stream, Object** objectPtr, int elevation, Object* owner)
 {
+    return obj_load_obj_depth(stream, objectPtr, elevation, owner, 0);
+}
+
+static int obj_load_obj_depth(DB_FILE* stream, Object** objectPtr, int elevation, Object* owner, int depth)
+{
+    if (objectPtr == NULL) return -1;
+    *objectPtr = NULL;
+    if (stream == NULL || depth > 64) return -1; // C3: nested-container cap
     Object* obj;
 
     if (obj_create_object(&obj) == -1) {
@@ -3332,17 +3366,22 @@ int obj_load_obj(DB_FILE* stream, Object** objectPtr, int elevation, Object* own
     obj->owner = owner;
 
     Inventory* inventory = &(obj->data.inventory);
-    if (inventory->length <= 0) {
+    if (inventory->length < 0 || inventory->capacity < inventory->length || inventory->capacity > 10000) {
+        obj_destroy_object(&obj);
+        return -1;
+    }
+    if (inventory->length == 0) {
         inventory->capacity = 0;
         inventory->items = NULL;
         *objectPtr = obj;
         return 0;
     }
 
-    InventoryItem* inventoryItems = inventory->items = (InventoryItem*)mem_malloc(sizeof(*inventoryItems) * inventory->capacity);
+    InventoryItem* inventoryItems = inventory->items = (InventoryItem*)mem_malloc(sizeof(*inventoryItems) * (size_t)inventory->capacity);
     if (inventoryItems == NULL) {
         return -1;
     }
+    memset(inventoryItems, 0, sizeof(*inventoryItems) * (size_t)inventory->capacity);
 
     for (int inventoryItemIndex = 0; inventoryItemIndex < inventory->length; inventoryItemIndex++) {
         InventoryItem* inventoryItem = &(inventoryItems[inventoryItemIndex]);
@@ -3350,7 +3389,7 @@ int obj_load_obj(DB_FILE* stream, Object** objectPtr, int elevation, Object* own
             return -1;
         }
 
-        if (obj_load_obj(stream, &(inventoryItem->item), elevation, obj) != 0) {
+        if (obj_load_obj_depth(stream, &(inventoryItem->item), elevation, obj, depth + 1) != 0) {
             return -1;
         }
     }
@@ -3374,8 +3413,7 @@ int obj_save_dude(DB_FILE* stream)
     obj_dude->flags |= OBJECT_NO_SAVE;
 
     if (db_fwriteInt(stream, tile_center_tile) == -1) {
-        db_fclose(stream);
-        return -1;
+        return -1; // caller owns/closes the stream
     }
 
     return rc;
@@ -3391,8 +3429,12 @@ int obj_load_dude(DB_FILE* stream)
 
     scr_clear_dude_script();
 
-    Object* temp;
+    if (stream == NULL || obj_dude == NULL) return -1;
+    Object* temp = NULL;
     int rc = obj_load_obj(stream, &temp, -1, NULL);
+    if (rc != 0 || temp == NULL) {
+        return -1; // C4: never use temp after a failed load; caller closes stream.
+    }
 
     memcpy(obj_dude, temp, sizeof(*obj_dude));
 
@@ -3422,9 +3464,10 @@ int obj_load_dude(DB_FILE* stream)
 
     // Set ownership of inventory items from temporary instance to dude.
     Inventory* inventory = &(obj_dude->data.inventory);
+    if (inventory->length < 0 || (inventory->length > 0 && inventory->items == NULL)) return -1;
     for (int index = 0; index < inventory->length; index++) {
         InventoryItem* inventoryItem = &(inventory->items[index]);
-        inventoryItem->item->owner = obj_dude;
+        if (inventoryItem->item != NULL) inventoryItem->item->owner = obj_dude;
     }
 
     obj_fix_combat_cid_for_dude();
@@ -3447,8 +3490,7 @@ int obj_load_dude(DB_FILE* stream)
 
     int tile;
     if (db_freadInt(stream, &tile) == -1) {
-        db_fclose(stream);
-        return -1;
+        return -1; // C4: LoadSlot owns and closes flptr exactly once.
     }
 
     tile_set_center(tile, TILE_SET_CENTER_REFRESH_WINDOW | TILE_SET_CENTER_FLAG_IGNORE_SCROLL_RESTRICTIONS);
@@ -4904,8 +4946,10 @@ static int obj_preload_sort(const void* a1, const void* a2)
     int v1 = *(int*)a1;
     int v2 = *(int*)a2;
 
-    int v3 = cd_order[FID_TYPE(v1)];
-    int v4 = cd_order[FID_TYPE(v2)];
+    int t1 = FID_TYPE(v1);
+    int t2 = FID_TYPE(v2);
+    int v3 = (t1 >= 0 && t1 < 9) ? cd_order[t1] : 0;
+    int v4 = (t2 >= 0 && t2 < 9) ? cd_order[t2] : 0;
 
     int cmp = v3 - v4;
     if (cmp != 0) {

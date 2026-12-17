@@ -1,4 +1,5 @@
 #include "game/gdialog.h"
+#include "game/safe_text.h"
 
 #include <assert.h>
 #include <stdio.h>
@@ -1001,7 +1002,7 @@ int gDialogStart()
 // 0x43E5F8
 static int gdAddOption(int messageListId, int messageId, int reaction)
 {
-    if (gdNumOptions >= DIALOG_OPTION_ENTRIES_CAPACITY) {
+    if (gdNumOptions < 0 || gdNumOptions >= DIALOG_OPTION_ENTRIES_CAPACITY) {
         debug_printf("\nError: dialog: Ran out of options!");
         return -1;
     }
@@ -1021,7 +1022,7 @@ static int gdAddOption(int messageListId, int messageId, int reaction)
 // 0x43E65C
 static int gdAddOptionStr(int messageListId, const char* text, int reaction)
 {
-    if (gdNumOptions >= DIALOG_OPTION_ENTRIES_CAPACITY) {
+    if (gdNumOptions < 0 || gdNumOptions >= DIALOG_OPTION_ENTRIES_CAPACITY) {
         debug_printf("\nError: dialog: Ran out of options!");
         return -1;
     }
@@ -1031,7 +1032,7 @@ static int gdAddOptionStr(int messageListId, const char* text, int reaction)
     optionEntry->messageId = -4;
     optionEntry->reaction = reaction;
     optionEntry->btn = -1;
-    snprintf(optionEntry->text, sizeof(optionEntry->text), "%c %s", '\x95', text);
+    snprintf(optionEntry->text, sizeof(optionEntry->text), "%c %s", '\x95', text != NULL ? text : "");
 
     gdNumOptions++;
 
@@ -1047,6 +1048,9 @@ static int gdAddOptionStr(int messageListId, const char* text, int reaction)
 // 0x43E6D8
 int gDialogOption(int messageListId, int messageId, const char* proc, int reaction)
 {
+    if (gdNumOptions < 0 || gdNumOptions >= DIALOG_OPTION_ENTRIES_CAPACITY) {
+        return -1;
+    }
     dialogBlock.options[gdNumOptions].proc = 0;
 
     return gdAddOption(messageListId, messageId, reaction);
@@ -1061,6 +1065,12 @@ int gDialogOption(int messageListId, int messageId, const char* proc, int reacti
 // 0x43E718
 int gDialogOptionStr(int messageListId, const char* text, const char* proc, int reaction)
 {
+    if (gdNumOptions < 0 || gdNumOptions >= DIALOG_OPTION_ENTRIES_CAPACITY) {
+        return -1;
+    }
+    if (gdNumOptions < 0 || gdNumOptions >= DIALOG_OPTION_ENTRIES_CAPACITY) {
+        return -1;
+    }
     dialogBlock.options[gdNumOptions].proc = 0;
 
     return gdAddOptionStr(messageListId, text, reaction);
@@ -1069,6 +1079,9 @@ int gDialogOptionStr(int messageListId, const char* text, const char* proc, int 
 // 0x43E758
 int gDialogOptionProc(int messageListId, int messageId, int proc, int reaction)
 {
+    if (gdNumOptions < 0 || gdNumOptions >= DIALOG_OPTION_ENTRIES_CAPACITY) {
+        return -1;
+    }
     dialogBlock.options[gdNumOptions].proc = proc;
 
     return gdAddOption(messageListId, messageId, reaction);
@@ -1077,6 +1090,12 @@ int gDialogOptionProc(int messageListId, int messageId, int proc, int reaction)
 // 0x43E79C
 int gDialogOptionProcStr(int messageListId, const char* text, int proc, int reaction)
 {
+    if (gdNumOptions < 0 || gdNumOptions >= DIALOG_OPTION_ENTRIES_CAPACITY) {
+        return -1;
+    }
+    if (gdNumOptions < 0 || gdNumOptions >= DIALOG_OPTION_ENTRIES_CAPACITY) {
+        return -1;
+    }
     dialogBlock.options[gdNumOptions].proc = proc;
 
     return gdAddOptionStr(messageListId, text, reaction);
@@ -1107,7 +1126,7 @@ int gDialogReplyStr(Program* program, int messageListId, const char* text)
     dialogBlock.replyMessageListId = -4;
     dialogBlock.replyMessageId = -4;
 
-    strcpy(dialogBlock.replyText, text);
+    bounded_copy(dialogBlock.replyText, sizeof(dialogBlock.replyText), text);
 
     gdNumOptions = 0;
 
@@ -1162,7 +1181,7 @@ static void gdReviewFree()
 // 0x43E968
 static int gdAddReviewReply(int messageListId, int messageId)
 {
-    if (curReviewSlot >= DIALOG_REVIEW_ENTRIES_CAPACITY) {
+    if (curReviewSlot < 0 || curReviewSlot >= DIALOG_REVIEW_ENTRIES_CAPACITY) {
         debug_printf("\nError: Ran out of review slots!");
         return -1;
     }
@@ -1186,7 +1205,7 @@ static int gdAddReviewReply(int messageListId, int messageId)
 // 0x43E9DC
 static int gdAddReviewReplyStr(const char* string)
 {
-    if (curReviewSlot >= DIALOG_REVIEW_ENTRIES_CAPACITY) {
+    if (string == NULL || curReviewSlot < 0 || curReviewSlot >= DIALOG_REVIEW_ENTRIES_CAPACITY) {
         debug_printf("\nError: Ran out of review slots!");
         return -1;
     }
@@ -1201,7 +1220,10 @@ static int gdAddReviewReplyStr(const char* string)
     }
 
     entry->replyText = (char*)mem_malloc(strlen(string) + 1);
-    strcpy(entry->replyText, string);
+    if (entry->replyText == NULL) {
+        return -1;
+    }
+    bounded_copy(entry->replyText, strlen(string) + 1, string);
 
     entry->optionMessageListId = -3;
     entry->optionMessageId = -3;
@@ -1215,7 +1237,7 @@ static int gdAddReviewReplyStr(const char* string)
 // 0x43EACC
 static int gdAddReviewOptionChosen(int messageListId, int messageId)
 {
-    if (curReviewSlot >= DIALOG_REVIEW_ENTRIES_CAPACITY) {
+    if (curReviewSlot < 1 || curReviewSlot > DIALOG_REVIEW_ENTRIES_CAPACITY) {
         debug_printf("\nError: Ran out of review slots!");
         return -1;
     }
@@ -1231,7 +1253,7 @@ static int gdAddReviewOptionChosen(int messageListId, int messageId)
 // 0x43EB18
 static int gdAddReviewOptionChosenStr(const char* string)
 {
-    if (curReviewSlot >= DIALOG_REVIEW_ENTRIES_CAPACITY) {
+    if (string == NULL || curReviewSlot < 1 || curReviewSlot > DIALOG_REVIEW_ENTRIES_CAPACITY) {
         debug_printf("\nError: Ran out of review slots!");
         return -1;
     }
@@ -1241,7 +1263,10 @@ static int gdAddReviewOptionChosenStr(const char* string)
     entry->optionMessageId = -4;
 
     entry->optionText = (char*)mem_malloc(strlen(string) + 1);
-    strcpy(entry->optionText, string);
+    if (entry->optionText == NULL) {
+        return -1;
+    }
+    bounded_copy(entry->optionText, strlen(string) + 1, string);
 
     return 0;
 }
@@ -1799,7 +1824,7 @@ static void gDialogProcessUpdate()
                 messageListItem.num = 655;
                 if (stat_level(obj_dude, STAT_INTELLIGENCE) < 4) {
                     if (message_search(&proto_main_msg_file, &messageListItem)) {
-                        strcpy(dialogOptionEntry->text, messageListItem.text);
+                        bounded_copy(dialogOptionEntry->text, sizeof(dialogOptionEntry->text), messageListItem.text);
                     } else {
                         debug_printf("\nError...can't find message!");
                         return;
@@ -1807,7 +1832,7 @@ static void gDialogProcessUpdate()
                 }
             } else {
                 // TODO: Why only space?
-                strcpy(dialogOptionEntry->text, " ");
+                bounded_copy(dialogOptionEntry->text, sizeof(dialogOptionEntry->text), " ");
             }
         } else if (dialogOptionEntry->messageListId == -2) {
             // [Done]
@@ -2059,7 +2084,7 @@ static void head_bk()
         lips_bkg_proc();
 
         if (lips_draw_head) {
-            talk_to_display_frame(lipsFp, head_phoneme_lookup[head_phoneme_current]);
+            talk_to_display_frame(lipsFp, head_phoneme_lookup[head_phoneme_current >= 0 && head_phoneme_current < PHONEME_COUNT ? head_phoneme_current : 0]);
             lips_draw_head = false;
         }
 
@@ -3363,7 +3388,7 @@ static void talk_to_set_up_fidget(int headFrmId, int reaction)
 
     fidgetLastTime = 0;
     fidgetAnim = reaction;
-    fidgetTocksPerFrame = 1000 / art_frame_fps(fidgetFp);
+    fidgetTocksPerFrame = 1000 / (art_frame_fps(fidgetFp) > 0 ? art_frame_fps(fidgetFp) : 10);
 }
 
 // 0x441A30
@@ -3426,7 +3451,7 @@ static void talk_to_play_transition(int anim)
         debug_printf("\tError locking transition...\n");
     }
 
-    unsigned int delay = 1000 / art_frame_fps(headFrm);
+    unsigned int delay = 1000 / (art_frame_fps(headFrm) > 0 ? art_frame_fps(headFrm) : 10);
 
     int frame = 0;
     unsigned int time = 0;
@@ -3750,7 +3775,7 @@ static int about_init()
 
                                                                     about_input_string = (char*)mem_malloc(128);
                                                                     if (about_input_string != NULL) {
-                                                                        strcpy(about_restore_string, dialogBlock.replyText);
+                                                                        bounded_copy(about_restore_string, sizeof(about_restore_string), dialogBlock.replyText);
                                                                         about_reset_string();
                                                                         about_last_time = get_time();
                                                                         about_update_display(0);
@@ -3838,7 +3863,7 @@ static void about_loop()
     endTextInput();
 
     about_exit();
-    strcpy(dialogBlock.replyText, about_restore_string);
+    bounded_copy(dialogBlock.replyText, sizeof(dialogBlock.replyText), about_restore_string);
     dialogue_switch_mode = 0;
     talk_to_create_dialogue_win();
     gdialog_unhide();

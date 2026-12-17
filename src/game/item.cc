@@ -1,4 +1,5 @@
 #include "game/item.h"
+#include "game/safe_text.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -1843,7 +1844,7 @@ int item_m_use_charged_item(Object* critter, Object* miscItem)
             if (message_search(&item_message_file, &messageListItem)) {
                 char text[80];
                 const char* itemName = object_name(miscItem);
-                snprintf(text, sizeof(text), messageListItem.text, itemName);
+                format_message(text, sizeof(text), messageListItem.text, { MessageArg(itemName) });
                 display_print(text);
             }
         }
@@ -1889,7 +1890,7 @@ int item_m_trickle(Object* item, void* data)
             if (message_search(&item_message_file, &messageListItem)) {
                 char text[80];
                 const char* itemName = object_name(item);
-                snprintf(text, sizeof(text), messageListItem.text, itemName);
+                format_message(text, sizeof(text), messageListItem.text, { MessageArg(itemName) });
                 display_print(text);
             }
         }
@@ -1938,7 +1939,7 @@ int item_m_turn_on(Object* item)
             messageListItem.num = 5;
             if (message_search(&item_message_file, &messageListItem)) {
                 char* name = object_name(item);
-                snprintf(text, sizeof(text), messageListItem.text, name);
+                format_message(text, sizeof(text), messageListItem.text, { MessageArg(name) });
                 display_print(text);
             }
         }
@@ -1964,7 +1965,7 @@ int item_m_turn_on(Object* item)
         messageListItem.num = 6;
         if (message_search(&item_message_file, &messageListItem)) {
             char* name = object_name(item);
-            snprintf(text, sizeof(text), messageListItem.text, name);
+            format_message(text, sizeof(text), messageListItem.text, { MessageArg(name) });
             display_print(text);
         }
 
@@ -1973,7 +1974,7 @@ int item_m_turn_on(Object* item)
             messageListItem.num = 8;
             if (message_search(&item_message_file, &messageListItem)) {
                 int radiation = critter_get_rads(critter);
-                snprintf(text, sizeof(text), messageListItem.text, radiation);
+                format_message(text, sizeof(text), messageListItem.text, { MessageArg(radiation) });
                 display_print(text);
             }
         }
@@ -2012,7 +2013,7 @@ int item_m_turn_off(Object* item)
         if (message_search(&item_message_file, &messageListItem)) {
             const char* name = object_name(item);
             char text[80];
-            snprintf(text, sizeof(text), messageListItem.text, name);
+            format_message(text, sizeof(text), messageListItem.text, { MessageArg(name) });
             display_print(text);
         }
     }
@@ -2194,7 +2195,7 @@ static void perform_drug_effect(Object* critter, int* stats, int* mods, bool isI
                 name = critter_name(critter);
                 // %s succumbs to the adverse effects of chems.
                 text = getmsg(&item_message_file, &messageListItem, 600);
-                snprintf(v24, sizeof(v24), text, name);
+                format_message(v24, sizeof(v24), text, { MessageArg(name) });
             }
         }
 
@@ -2212,7 +2213,7 @@ static void perform_drug_effect(Object* critter, int* stats, int* mods, bool isI
                 messageListItem.num = after < before ? 2 : 1;
                 if (message_search(&item_message_file, &messageListItem)) {
                     char* statName = stat_name(stat);
-                    snprintf(str, sizeof(str), messageListItem.text, after < before ? before - after : after - before, statName);
+                    format_message(str, sizeof(str), messageListItem.text, { MessageArg(after < before ? before - after : after - before), MessageArg(statName) });
                     display_print(str);
                     statsChanged = true;
                 }
@@ -2233,14 +2234,14 @@ static void perform_drug_effect(Object* critter, int* stats, int* mods, bool isI
             // You suffer a fatal heart attack from chem overdose.
             messageListItem.num = 4;
             if (message_search(&item_message_file, &messageListItem)) {
-                strcpy(v24, messageListItem.text);
+                bounded_copy(v24, sizeof(v24), messageListItem.text);
                 // TODO: Why message is ignored?
             }
         } else {
             name = critter_name(critter);
             // %s succumbs to the adverse effects of chems.
             text = getmsg(&item_message_file, &messageListItem, 600);
-            snprintf(v24, sizeof(v24), text, name);
+            format_message(v24, sizeof(v24), text, { MessageArg(name) });
             // TODO: Why message is ignored?
         }
     }

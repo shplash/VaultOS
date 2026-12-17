@@ -1,4 +1,5 @@
 #include "game/editor.h"
+#include "game/safe_text.h"
 
 #include <assert.h>
 #include <ctype.h>
@@ -680,11 +681,11 @@ int editor_design(bool isCreationMode)
 
                     // You must use all character points
                     messageListItemText = getmsg(&editor_message_file, &mesg, 118);
-                    strcpy(line1, messageListItemText);
+                    bounded_copy(line1, sizeof(line1), messageListItemText);
 
                     // before starting the game!
                     messageListItemText = getmsg(&editor_message_file, &mesg, 119);
-                    strcpy(line2, messageListItemText);
+                    bounded_copy(line2, sizeof(line2), messageListItemText);
 
                     dialog_out(line1, lines, 1, 192, 126, colorTable[32328], 0, colorTable[32328], 0);
                     win_draw(edit_win);
@@ -695,11 +696,11 @@ int editor_design(bool isCreationMode)
 
                     // You must select all tag skills
                     messageListItemText = getmsg(&editor_message_file, &mesg, 142);
-                    strcpy(line1, messageListItemText);
+                    bounded_copy(line1, sizeof(line1), messageListItemText);
 
                     // before starting the game!
                     messageListItemText = getmsg(&editor_message_file, &mesg, 143);
-                    strcpy(line2, messageListItemText);
+                    bounded_copy(line2, sizeof(line2), messageListItemText);
 
                     dialog_out(line1, lines, 1, 192, 126, colorTable[32328], 0, colorTable[32328], 0);
                     win_draw(edit_win);
@@ -710,11 +711,11 @@ int editor_design(bool isCreationMode)
 
                     // All stats must be between 1 and 10
                     messageListItemText = getmsg(&editor_message_file, &mesg, 157);
-                    strcpy(line1, messageListItemText);
+                    bounded_copy(line1, sizeof(line1), messageListItemText);
 
                     // before starting the game!
                     messageListItemText = getmsg(&editor_message_file, &mesg, 158);
-                    strcpy(line2, messageListItemText);
+                    bounded_copy(line2, sizeof(line2), messageListItemText);
 
                     dialog_out(line1, lines, 1, 192, 126, colorTable[32328], 0, colorTable[32328], 0);
                     win_draw(edit_win);
@@ -972,13 +973,13 @@ static int CharEditStart()
         text_font(103);
 
         str = getmsg(&editor_message_file, &mesg, 109);
-        strcpy(perks, str);
+        bounded_copy(perks, sizeof(perks), str);
 
         str = getmsg(&editor_message_file, &mesg, 110);
-        strcpy(karma, str);
+        bounded_copy(karma, sizeof(karma), str);
 
         str = getmsg(&editor_message_file, &mesg, 111);
-        strcpy(kills, str);
+        bounded_copy(kills, sizeof(kills), str);
 
         // perks selected
         len = text_width(perks);
@@ -1461,10 +1462,18 @@ int get_input_str(int win, int cancelKeyCode, char* text, int maxLength, int x, 
         maxLength = 255;
     }
 
-    char copy[257];
-    strcpy(copy, text);
+    if (text == NULL || maxLength < 0) {
+        return -1;
+    }
 
-    int nameLength = strlen(text);
+    char copy[257];
+    bounded_copy(copy, sizeof(copy), text);
+
+    int nameLength = (int)strlen(copy);
+    if (nameLength > maxLength) {
+        nameLength = maxLength;
+        copy[nameLength] = '\0';
+    }
     copy[nameLength] = ' ';
     copy[nameLength + 1] = '\0';
 
@@ -1544,7 +1553,7 @@ int get_input_str(int win, int cancelKeyCode, char* text, int maxLength, int x, 
 
     if (rc == 0 || nameLength > 0) {
         copy[nameLength] = '\0';
-        strcpy(text, copy);
+        bounded_copy(text, maxLength + 1, copy);
     }
 
     return rc;
@@ -1574,15 +1583,23 @@ bool isdoschar(int ch)
 // 0x42DFD8
 char* strmfe(char* dest, const char* name, const char* ext)
 {
+    // No destination size in this legacy signature; smallest known caller
+    // buffer is 16 bytes (map_data.name) and valid names are 8.3, so cap
+    // the result at 15 chars + NUL instead of overflowing that caller.
     char* save = dest;
+    size_t length = 0;
 
-    while (*name != '\0' && *name != '.') {
-        *dest++ = *name++;
+    if (name != NULL) {
+        while (*name != '\0' && *name != '.' && length < 11) {
+            *dest++ = *name++;
+            length++;
+        }
     }
 
     *dest++ = '.';
+    length++;
 
-    strcpy(dest, ext);
+    bounded_copy(dest, 16 - length, ext);
 
     return save;
 }
@@ -1638,7 +1655,7 @@ static void DrawFolder()
                 if (perkLevel > 1) {
                     snprintf(perkName, sizeof(perkName), "%s (%d)", perk_name(perk), perkLevel);
                 } else {
-                    strcpy(perkName, perk_name(perk));
+                    bounded_copy(perkName, sizeof(perkName), perk_name(perk));
                 }
 
                 if (count - 1 == selected_perk_line) {
@@ -1935,7 +1952,7 @@ static void PrintLevelWin()
 {
     int color;
     int y;
-    char formattedValueBuffer[8];
+    char formattedValueBuffer[32];
     char stringBuffer[128];
 
     if (glblmode == 1) {
@@ -2078,7 +2095,7 @@ static void PrintGender()
     gender = stat_level(obj_dude, STAT_GENDER);
     str = getmsg(&editor_message_file, &mesg, 107 + gender);
 
-    strcpy(text, str);
+    bounded_copy(text, sizeof(text), str);
 
     width = GInfo[EDITOR_GRAPHIC_SEX_ON].width;
     x = (width / 2) - (text_width(text) / 2);
@@ -2137,7 +2154,7 @@ static void PrintBigname()
     text_font(103);
 
     str = critter_name(obj_dude);
-    strcpy(text, str);
+    bounded_copy(text, sizeof(text), str);
 
     if (text_width(text) > 100) {
         pch = text;
@@ -2883,7 +2900,7 @@ static int NameWindow()
     text_font(101);
 
     char name[64];
-    strcpy(name, critter_name(obj_dude));
+    bounded_copy(name, sizeof(name), critter_name(obj_dude));
 
     if (strcmp(name, "None") == 0) {
         name[0] = '\0';
@@ -2892,7 +2909,7 @@ static int NameWindow()
     // NOTE: I don't understand the nameCopy, not sure what it is used for. It's
     // definitely there, but I just don' get it.
     char nameCopy[64];
-    strcpy(nameCopy, name);
+    bounded_copy(nameCopy, sizeof(nameCopy), name);
 
     if (get_input_str(win, 500, nameCopy, 11, 23, 19, colorTable[992], 100, 0) != -1) {
         if (nameCopy[0] != '\0') {
@@ -2915,7 +2932,7 @@ static int NameWindow()
 
     PrintName(windowBuf, GInfo[EDITOR_GRAPHIC_CHARWIN].width);
 
-    strcpy(nameCopy, name);
+    bounded_copy(nameCopy, sizeof(nameCopy), name);
 
     win_delete(win);
 
@@ -2935,7 +2952,7 @@ static void PrintName(unsigned char* buf, int pitch)
     v4 = critter_name(obj_dude);
 
     // TODO: Check.
-    strcpy(str, v4);
+    bounded_copy(str, sizeof(str), v4);
 
     text_to_buf(buf + 19 * pitch + 21, str, pitch, pitch, colorTable[992]);
 }
@@ -3475,7 +3492,7 @@ static int OptionWindow()
                 memcpy(down[index], grphbmp[43], size);
                 memcpy(up[index], grphbmp[42], size);
 
-                strcpy(string4, getmsg(&editor_message_file, &mesg, 600 + index));
+                bounded_copy(string4, sizeof(string4), getmsg(&editor_message_file, &mesg, 600 + index));
 
                 int offset = width * 7 + width / 2 - text_width(string4) / 2;
                 text_to_buf(up[index] + offset, string4, width, width, colorTable[18979]);
@@ -3523,8 +3540,8 @@ static int OptionWindow()
                 rc = 2;
             } else if (keyCode == 503 || keyCode == KEY_UPPERCASE_E || keyCode == KEY_LOWERCASE_E) {
                 // ERASE
-                strcpy(string5, getmsg(&editor_message_file, &mesg, 605));
-                strcpy(string2, getmsg(&editor_message_file, &mesg, 606));
+                bounded_copy(string5, sizeof(string5), getmsg(&editor_message_file, &mesg, 605));
+                bounded_copy(string2, sizeof(string2), getmsg(&editor_message_file, &mesg, 606));
 
                 if (dialog_out(NULL, dialogBody, 2, 169, 126, colorTable[992], NULL, colorTable[992], DIALOG_BOX_YES_NO) != 0) {
                     ResetPlayer();
@@ -3544,24 +3561,24 @@ static int OptionWindow()
                 // PRINT TO FILE
                 string4[0] = '\0';
 
-                strcat(string4, "*.");
-                strcat(string4, "TXT");
+                bounded_append(string4, sizeof(string4), "*.");
+                bounded_append(string4, sizeof(string4), "TXT");
 
                 char** fileList;
                 int fileListLength = db_get_file_list(string4, &fileList, NULL, 0);
                 if (fileListLength != -1) {
                     // PRINT
-                    strcpy(string1, getmsg(&editor_message_file, &mesg, 616));
+                    bounded_copy(string1, sizeof(string1), getmsg(&editor_message_file, &mesg, 616));
 
                     // PRINT TO FILE
-                    strcpy(string4, getmsg(&editor_message_file, &mesg, 602));
+                    bounded_copy(string4, sizeof(string4), getmsg(&editor_message_file, &mesg, 602));
 
                     if (save_file_dialog(string4, fileList, string1, fileListLength, 168, 80, 0) == 0) {
-                        strcat(string1, ".");
-                        strcat(string1, "TXT");
+                        bounded_append(string1, sizeof(string1), ".");
+                        bounded_append(string1, sizeof(string1), "TXT");
 
                         string4[0] = '\0';
-                        strcat(string4, string1);
+                        bounded_append(string4, sizeof(string4), string1);
 
                         if (db_access(string4)) {
                             // already exists
@@ -3570,7 +3587,7 @@ static int OptionWindow()
                                 compat_strupr(string1),
                                 getmsg(&editor_message_file, &mesg, 609));
 
-                            strcpy(string5, getmsg(&editor_message_file, &mesg, 610));
+                            bounded_copy(string5, sizeof(string5), getmsg(&editor_message_file, &mesg, 610));
 
                             if (dialog_out(string4, dialogBody, 1, 169, 126, colorTable[32328], NULL, colorTable[32328], 0x10) != 0) {
                                 rc = 1;
@@ -3583,7 +3600,7 @@ static int OptionWindow()
 
                         if (rc != 0) {
                             string4[0] = '\0';
-                            strcat(string4, string1);
+                            bounded_append(string4, sizeof(string4), string1);
 
                             if (Save_as_ASCII(string4) == 0) {
                                 snprintf(string4, sizeof(string4),
@@ -3608,7 +3625,7 @@ static int OptionWindow()
                 } else {
                     gsound_play_sfx_file("iisxxxx1");
 
-                    strcpy(string4, getmsg(&editor_message_file, &mesg, 615));
+                    bounded_copy(string4, sizeof(string4), getmsg(&editor_message_file, &mesg, 615));
                     dialog_out(string4, NULL, 0, 169, 126, colorTable[32328], NULL, colorTable[32328], 0);
 
                     rc = 0;
@@ -3616,8 +3633,8 @@ static int OptionWindow()
             } else if (keyCode == 501 || keyCode == KEY_UPPERCASE_L || keyCode == KEY_LOWERCASE_L) {
                 // LOAD
                 string4[0] = '\0';
-                strcat(string4, "*.");
-                strcat(string4, "GCD");
+                bounded_append(string4, sizeof(string4), "*.");
+                bounded_append(string4, sizeof(string4), "GCD");
 
                 char** fileNameList;
                 int fileNameListLength = db_get_file_list(string4, &fileNameList, NULL, 0);
@@ -3633,7 +3650,7 @@ static int OptionWindow()
 
                     if (loadFileDialogRc == 0) {
                         string4[0] = '\0';
-                        strcat(string4, string3);
+                        bounded_append(string4, sizeof(string4), string3);
 
                         int oldRemainingCharacterPoints = character_points;
 
@@ -3664,9 +3681,9 @@ static int OptionWindow()
                             critter_adjust_hits(obj_dude, 1000);
                             gsound_play_sfx_file("iisxxxx1");
 
-                            strcpy(string4, getmsg(&editor_message_file, &mesg, 612));
-                            strcat(string4, string3);
-                            strcat(string4, "!");
+                            bounded_copy(string4, sizeof(string4), getmsg(&editor_message_file, &mesg, 612));
+                            bounded_append(string4, sizeof(string4), string3);
+                            bounded_append(string4, sizeof(string4), "!");
 
                             dialog_out(string4, NULL, 0, 169, 126, colorTable[32328], NULL, colorTable[32328], 0);
                         }
@@ -3679,7 +3696,7 @@ static int OptionWindow()
                     gsound_play_sfx_file("iisxxxx1");
 
                     // Error reading file list!
-                    strcpy(string4, getmsg(&editor_message_file, &mesg, 615));
+                    bounded_copy(string4, sizeof(string4), getmsg(&editor_message_file, &mesg, 615));
                     rc = 0;
 
                     dialog_out(string4, NULL, 0, 169, 126, colorTable[32328], NULL, colorTable[32328], 0);
@@ -3687,28 +3704,28 @@ static int OptionWindow()
             } else if (keyCode == 500 || keyCode == KEY_UPPERCASE_S || keyCode == KEY_LOWERCASE_S) {
                 // SAVE
                 string4[0] = '\0';
-                strcat(string4, "*.");
-                strcat(string4, "GCD");
+                bounded_append(string4, sizeof(string4), "*.");
+                bounded_append(string4, sizeof(string4), "GCD");
 
                 char** fileNameList;
                 int fileNameListLength = db_get_file_list(string4, &fileNameList, NULL, 0);
                 if (fileNameListLength != -1) {
-                    strcpy(string1, getmsg(&editor_message_file, &mesg, 617));
-                    strcpy(string4, getmsg(&editor_message_file, &mesg, 600));
+                    bounded_copy(string1, sizeof(string1), getmsg(&editor_message_file, &mesg, 617));
+                    bounded_copy(string4, sizeof(string4), getmsg(&editor_message_file, &mesg, 600));
 
                     if (save_file_dialog(string4, fileNameList, string1, fileNameListLength, 168, 80, 0) == 0) {
-                        strcat(string1, ".");
-                        strcat(string1, "GCD");
+                        bounded_append(string1, sizeof(string1), ".");
+                        bounded_append(string1, sizeof(string1), "GCD");
 
                         string4[0] = '\0';
-                        strcat(string4, string1);
+                        bounded_append(string4, sizeof(string4), string1);
 
                         bool shouldSave;
                         if (db_access(string4)) {
                             snprintf(string4, sizeof(string4), "%s %s",
                                 compat_strupr(string1),
                                 getmsg(&editor_message_file, &mesg, 609));
-                            strcpy(string5, getmsg(&editor_message_file, &mesg, 610));
+                            bounded_copy(string5, sizeof(string5), getmsg(&editor_message_file, &mesg, 610));
 
                             if (dialog_out(string4, dialogBody, 1, 169, 126, colorTable[32328], NULL, colorTable[32328], DIALOG_BOX_YES_NO) != 0) {
                                 shouldSave = true;
@@ -3724,7 +3741,7 @@ static int OptionWindow()
                             trait_set(temp_trait[0], temp_trait[1]);
 
                             string4[0] = '\0';
-                            strcat(string4, string1);
+                            bounded_append(string4, sizeof(string4), string1);
 
                             if (pc_save_data(string4) != 0) {
                                 gsound_play_sfx_file("iisxxxx1");
@@ -3775,7 +3792,7 @@ static int OptionWindow()
     // printing character details.
 
     char pattern[512];
-    strcpy(pattern, "*.TXT");
+    bounded_copy(pattern, sizeof(pattern), "*.TXT");
 
     char** fileNames;
     int filesCount = db_get_file_list(pattern, &fileNames, NULL, 0);
@@ -3783,23 +3800,23 @@ static int OptionWindow()
         gsound_play_sfx_file("iisxxxx1");
 
         // Error reading file list!
-        strcpy(pattern, getmsg(&editor_message_file, &mesg, 615));
+        bounded_copy(pattern, sizeof(pattern), getmsg(&editor_message_file, &mesg, 615));
         dialog_out(pattern, NULL, 0, 169, 126, colorTable[32328], NULL, colorTable[32328], 0);
         return 0;
     }
 
     // PRINT
     char fileName[512];
-    strcpy(fileName, getmsg(&editor_message_file, &mesg, 616));
+    bounded_copy(fileName, sizeof(fileName), getmsg(&editor_message_file, &mesg, 616));
 
     char title[512];
-    strcpy(title, getmsg(&editor_message_file, &mesg, 602));
+    bounded_copy(title, sizeof(title), getmsg(&editor_message_file, &mesg, 602));
 
     if (save_file_dialog(title, fileNames, fileName, filesCount, 168, 80, 0) == 0) {
-        strcat(fileName, ".TXT");
+        bounded_append(fileName, sizeof(fileName), ".TXT");
 
         title[0] = '\0';
-        strcat(title, fileName);
+        bounded_append(title, sizeof(title), fileName);
 
         int v42 = 0;
         if (db_access(title)) {
@@ -3809,7 +3826,7 @@ static int OptionWindow()
                 getmsg(&editor_message_file, &mesg, 609));
 
             char line2[512];
-            strcpy(line2, getmsg(&editor_message_file, &mesg, 610));
+            bounded_copy(line2, sizeof(line2), getmsg(&editor_message_file, &mesg, 610));
 
             const char* lines[] = { line2 };
             v42 = dialog_out(title, lines, 1, 169, 126, colorTable[32328], NULL, colorTable[32328], 0x10);
@@ -3822,7 +3839,7 @@ static int OptionWindow()
 
         if (v42) {
             title[0] = '\0';
-            strcpy(title, fileName);
+            bounded_copy(title, sizeof(title), fileName);
 
             if (Save_as_ASCII(title) != 0) {
                 gsound_play_sfx_file("iisxxxx1");
@@ -3871,25 +3888,25 @@ static int Save_as_ASCII(const char* fileName)
     char padding[256];
 
     // FALLOUT
-    strcpy(title1, getmsg(&editor_message_file, &mesg, 620));
+    bounded_copy(title1, sizeof(title1), getmsg(&editor_message_file, &mesg, 620));
 
     // NOTE: Uninline.
     padding[0] = '\0';
     AddSpaces(padding, (80 - strlen(title1)) / 2 - 2);
 
-    strcat(padding, title1);
-    strcat(padding, "\n");
+    bounded_append(padding, sizeof(padding), title1);
+    bounded_append(padding, sizeof(padding), "\n");
     db_fputs(padding, stream);
 
     // VAULT-13 PERSONNEL RECORD
-    strcpy(title1, getmsg(&editor_message_file, &mesg, 621));
+    bounded_copy(title1, sizeof(title1), getmsg(&editor_message_file, &mesg, 621));
 
     // NOTE: Uninline.
     padding[0] = '\0';
     AddSpaces(padding, (80 - strlen(title1)) / 2 - 2);
 
-    strcat(padding, title1);
-    strcat(padding, "\n");
+    bounded_append(padding, sizeof(padding), title1);
+    bounded_append(padding, sizeof(padding), "\n");
     db_fputs(padding, stream);
 
     int month;
@@ -3908,8 +3925,8 @@ static int Save_as_ASCII(const char* fileName)
     padding[0] = '\0';
     AddSpaces(padding, (80 - strlen(title1)) / 2 - 2);
 
-    strcat(padding, title1);
-    strcat(padding, "\n");
+    bounded_append(padding, sizeof(padding), title1);
+    bounded_append(padding, sizeof(padding), "\n");
     db_fputs(padding, stream);
 
     // Blank line
@@ -3927,7 +3944,7 @@ static int Save_as_ASCII(const char* fileName)
         padding[0] = '\0';
         AddSpaces(padding, paddingLength);
 
-        strcat(title1, padding);
+        bounded_append(title1, sizeof(title1), padding);
     }
 
     // Age
@@ -3960,7 +3977,7 @@ static int Save_as_ASCII(const char* fileName)
         padding[0] = '\0';
         AddSpaces(padding, paddingLength);
 
-        strcat(title1, padding);
+        bounded_append(title1, sizeof(title1), padding);
     }
 
     snprintf(title2, sizeof(title2),
@@ -4274,10 +4291,10 @@ static int Save_as_ASCII(const char* fileName)
 
             AddSpaces(title2, length);
 
-            strcat(title1, title2);
+            bounded_append(title1, sizeof(title1), title2);
         }
 
-        strcat(title1, "\n");
+        bounded_append(title1, sizeof(title1), "\n");
         db_fputs(title1, stream);
     }
 
@@ -4484,19 +4501,19 @@ char* itostndn(int value, char* dest)
             if (v18 > 0 || v3) {
                 char temp[64]; // TODO: Size is probably wrong.
                 compat_itoa(v18, temp, 10);
-                strcat(dest, temp);
+                bounded_append(dest, 16, temp);
 
                 v3 = true;
 
                 value -= v16[index] * v18;
 
                 if (index == 0 || index == 3) {
-                    strcat(dest, ",");
+                    bounded_append(dest, 16, ",");
                 }
             }
         }
     } else {
-        strcpy(dest, "0");
+        bounded_copy(dest, 16, "0");
     }
 
     return savedDest;
@@ -4582,7 +4599,7 @@ static int DrawCard(int graphicId, const char* name, const char* attributes, cha
         }
     }
 
-    strcpy(old_str1, name);
+    bounded_copy(old_str1, sizeof(old_str1), name);
     old_fid1 = graphicId;
     frstc_draw1 = true;
 
@@ -4672,7 +4689,7 @@ static void InfoButton(int eventCode)
             if (offset < 0) {
                 offset = 0;
             }
-            info_line = offset / (text_height() + 1) + 10;
+            info_line = offset / (text_height() + 1 != 0 ? text_height() + 1 : 1) + 10;
 
             if (folder == EDITOR_FOLDER_KILLS && mouse_xpos > 174) {
                 info_line += 10;
@@ -4821,9 +4838,9 @@ static void SliderBtn(int keyCode)
 
                         snprintf(title, sizeof(title), "%s:", skill_name(skill_cursor));
                         // At maximum level.
-                        strcpy(body1, getmsg(&editor_message_file, &mesg, 132));
+                        bounded_copy(body1, sizeof(body1), getmsg(&editor_message_file, &mesg, 132));
                         // Unable to increment it.
-                        strcpy(body2, getmsg(&editor_message_file, &mesg, 133));
+                        bounded_copy(body2, sizeof(body2), getmsg(&editor_message_file, &mesg, 133));
                         dialog_out(title, body, 2, 192, 126, colorTable[32328], NULL, colorTable[32328], DIALOG_BOX_LARGE);
                         rc = -1;
                     }
@@ -4831,7 +4848,7 @@ static void SliderBtn(int keyCode)
                     gsound_play_sfx_file("iisxxxx1");
 
                     // Not enough skill points available.
-                    strcpy(title, getmsg(&editor_message_file, &mesg, 136));
+                    bounded_copy(title, sizeof(title), getmsg(&editor_message_file, &mesg, 136));
                     dialog_out(title, NULL, 0, 192, 126, colorTable[32328], NULL, colorTable[32328], DIALOG_BOX_LARGE);
                     rc = -1;
                 }
@@ -4849,9 +4866,9 @@ static void SliderBtn(int keyCode)
 
                     snprintf(title, sizeof(title), "%s:", skill_name(skill_cursor));
                     // At minimum level.
-                    strcpy(body1, getmsg(&editor_message_file, &mesg, 134));
+                    bounded_copy(body1, sizeof(body1), getmsg(&editor_message_file, &mesg, 134));
                     // Unable to decrement it.
-                    strcpy(body2, getmsg(&editor_message_file, &mesg, 135));
+                    bounded_copy(body2, sizeof(body2), getmsg(&editor_message_file, &mesg, 135));
                     dialog_out(title, body, 2, 192, 126, colorTable[32328], NULL, colorTable[32328], DIALOG_BOX_LARGE);
                     rc = -1;
                 }
@@ -4949,10 +4966,10 @@ static void TagSkillSelect(int skill)
             gsound_play_sfx_file("iisxxxx1");
 
             char line1[128];
-            strcpy(line1, getmsg(&editor_message_file, &mesg, 140));
+            bounded_copy(line1, sizeof(line1), getmsg(&editor_message_file, &mesg, 140));
 
             char line2[128];
-            strcpy(line2, getmsg(&editor_message_file, &mesg, 141));
+            bounded_copy(line2, sizeof(line2), getmsg(&editor_message_file, &mesg, 141));
 
             const char* lines[] = { line2 };
             dialog_out(line1, lines, 1, 192, 126, colorTable[32328], 0, colorTable[32328], 0);
@@ -5068,10 +5085,10 @@ static void TraitSelect(int trait)
             gsound_play_sfx_file("iisxxxx1");
 
             char line1[128];
-            strcpy(line1, getmsg(&editor_message_file, &mesg, 148));
+            bounded_copy(line1, sizeof(line1), getmsg(&editor_message_file, &mesg, 148));
 
             char line2[128];
-            strcpy(line2, getmsg(&editor_message_file, &mesg, 149));
+            bounded_copy(line2, sizeof(line2), getmsg(&editor_message_file, &mesg, 149));
 
             const char* lines = { line2 };
             dialog_out(line1, &lines, 1, 192, 126, colorTable[32328], 0, colorTable[32328], 0);
@@ -5123,8 +5140,8 @@ static int ListKarma()
         color = colorTable[32747];
     }
 
-    strcpy(text, getmsg(&editor_message_file, &mesg, 1000));
-    strcat(text, compat_itoa(game_global_vars[GVAR_PLAYER_REPUATION], buffer, 10));
+    bounded_copy(text, sizeof(text), getmsg(&editor_message_file, &mesg, 1000));
+    bounded_append(text, sizeof(text), compat_itoa(game_global_vars[GVAR_PLAYER_REPUATION], buffer, 10));
     text_to_buf(win_buf + 640 * 362 + 34, text, 640, 640, color);
 
     count = 1;
@@ -5187,6 +5204,13 @@ int editor_load(DB_FILE* stream)
         return -1;
     if (db_freadByte(stream, &free_perk) == -1)
         return -1;
+
+    if (last_level < 1) {
+        last_level = 1;
+    } else if (last_level > PC_LEVEL_MAX) {
+        last_level = PC_LEVEL_MAX;
+    }
+    free_perk = free_perk ? 1 : 0;
 
     return 0;
 }
@@ -6140,7 +6164,7 @@ static int DrawCard2(int frmId, const char* name, const char* rank, char* descri
         }
     }
 
-    strcpy(old_str2, name);
+    bounded_copy(old_str2, sizeof(old_str2), name);
     old_fid2 = frmId;
     frstc_draw2 = true;
 

@@ -17,7 +17,7 @@ namespace fallout {
 #define CONFIG_INITIAL_CAPACITY 10
 
 static bool config_parse_line(Config* config, char* string);
-static bool config_split_line(char* string, char* key, char* value);
+static bool config_split_line(char* string, char* key, size_t keySize, char* value, size_t valueSize);
 static bool config_add_section(Config* config, const char* sectionKey);
 static bool config_strip_white_space(char* string);
 
@@ -75,9 +75,11 @@ bool config_cmd_line_parse(Config* config, int argc, char** argv)
         return false;
     }
 
+    if (argc < 0 || (argc > 0 && argv == NULL)) return false;
     for (int arg = 0; arg < argc; arg++) {
         char* pch;
         char* string = argv[arg];
+        if (string == NULL) continue;
 
         // Find opening bracket.
         pch = strchr(string, '[');
@@ -97,7 +99,8 @@ bool config_cmd_line_parse(Config* config, int argc, char** argv)
 
         char key[260];
         char value[260];
-        if (config_split_line(pch + 1, key, value)) {
+        if (sectionKey[0] == '\0' || strlen(sectionKey) >= 260) { *pch = ']'; continue; }
+        if (config_split_line(pch + 1, key, sizeof(key), value, sizeof(value))) {
             if (!config_set_string(config, sectionKey, key, value)) {
                 *pch = ']';
                 return false;
@@ -149,6 +152,7 @@ bool config_set_string(Config* config, const char* sectionKey, const char* key, 
             return false;
         }
         sectionIndex = assoc_search(config, sectionKey);
+        if (sectionIndex == -1) return false;
     }
 
     assoc_pair* sectionEntry = &(config->list[sectionIndex]);
@@ -190,8 +194,13 @@ bool config_get_value(Config* config, const char* sectionKey, const char* key, i
         return false;
     }
 
-    *valuePtr = atoi(stringValue);
-
+    if (stringValue == NULL) return false;
+    char* end = NULL;
+    long v = strtol(stringValue, &end, 10);
+    if (end == stringValue) return false;
+    if (v > 2147483647L) v = 2147483647L;
+    if (v < -2147483647L - 1) v = -2147483647L - 1;
+    *valuePtr = (int)v;
     return true;
 }
 
@@ -208,7 +217,9 @@ bool config_get_values(Config* config, const char* sectionKey, const char* key, 
     }
 
     char temp[CONFIG_FILE_MAX_LINE_LENGTH];
-    string = strncpy(temp, string, CONFIG_FILE_MAX_LINE_LENGTH - 1);
+    if (string == NULL) return false;
+    snprintf(temp, sizeof(temp), "%s", string);
+    string = temp;
 
     while (1) {
         char* pch = strchr(string, ',');
@@ -369,14 +380,15 @@ static bool config_parse_line(Config* config, char* string)
         pch = strchr(sectionKey, ']');
         if (pch != NULL) {
             *pch = '\0';
-            strcpy(section, sectionKey);
+            if (strlen(sectionKey) >= sizeof(section)) return false;
+            snprintf(section, sizeof(section), "%s", sectionKey);
             return config_strip_white_space(section);
         }
     }
 
     char key[260];
     char value[260];
-    if (!config_split_line(string, key, value)) {
+    if (!config_split_line(string, key, sizeof(key), value, sizeof(value))) {
         return false;
     }
 
@@ -389,24 +401,25 @@ static bool config_parse_line(Config* config, char* string)
 // Both key and value are trimmed.
 //
 // 0x426D14
-static bool config_split_line(char* string, char* key, char* value)
+static bool config_split_line(char* string, char* key, size_t keySize, char* value, size_t valueSize)
 {
-    if (string == NULL || key == NULL || value == NULL) {
+    if (string == NULL || key == NULL || value == NULL || keySize == 0 || valueSize == 0) {
         return false;
     }
 
-    // Find equals character.
     char* pch = strchr(string, '=');
     if (pch == NULL) {
         return false;
     }
 
-    *pch = '\0';
-
-    strcpy(key, string);
-    strcpy(value, pch + 1);
-
-    *pch = '=';
+    size_t keyLength = (size_t)(pch - string);
+    size_t valueLength = strlen(pch + 1);
+    if (keyLength >= keySize || valueLength >= valueSize) {
+        return false; // reject overlong argv/file entries instead of overflowing (C13)
+    }
+    memcpy(key, string, keyLength);
+    key[keyLength] = '\0';
+    memcpy(value, pch + 1, valueLength + 1);
 
     config_strip_white_space(key);
     config_strip_white_space(value);
@@ -460,18 +473,18 @@ static bool config_strip_white_space(char* string)
     // Starting from the end of the string, loop while it's a whitespace and
     // decrement string length.
     char* pch = string + length - 1;
-    while (length != 0 && isspace(*pch)) {
+    while (length != 0 && isspace((unsigned char)*pch)) {
         length--;
         pch--;
     }
-
-    // pch now points to the last non-whitespace character.
+    if (length == 0) {
+        string[0] = '\0';
+        return true;
+    }
     pch[1] = '\0';
 
-    // Starting from the beginning of the string loop while it's a whitespace
-    // and decrement string length.
     pch = string;
-    while (isspace(*pch)) {
+    while (isspace((unsigned char)*pch)) {
         pch++;
         length--;
     }

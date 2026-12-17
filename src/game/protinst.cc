@@ -31,6 +31,70 @@
 
 namespace fallout {
 
+// C11: .msg text is data, not a printf format. Substitute only the
+// conversions the caller declares (kinds: 's' string, 'd' int, in order);
+// anything else (%n, %x, width/precision, mismatched/missing args) is
+// emitted literally. %% emits one %.
+static void protinst_format_append(char* dest, size_t destSize, const char* templ,
+    const char* kinds, const char* const* strings, const int* ints)
+{
+    if (dest == NULL || destSize == 0) return;
+    size_t used = strlen(dest);
+    if (used >= destSize) { dest[destSize - 1] = '\0'; return; }
+    if (templ == NULL) return;
+    size_t argIndex = 0;
+    size_t stringIndex = 0;
+    size_t intIndex = 0;
+    for (size_t i = 0; templ[i] != '\0' && used + 1 < destSize; i++) {
+        if (templ[i] != '%') {
+            dest[used++] = templ[i];
+            continue;
+        }
+        char conv = templ[i + 1];
+        if (conv == '%') {
+            dest[used++] = '%';
+            i++;
+            continue;
+        }
+        if ((conv == 's' || conv == 'd' || conv == 'i') && kinds != NULL && kinds[argIndex] == (conv == 's' ? 's' : 'd')) {
+            char number[32];
+            const char* piece;
+            if (conv == 's') {
+                piece = (strings != NULL && strings[stringIndex] != NULL) ? strings[stringIndex] : "";
+                stringIndex++;
+            } else {
+                snprintf(number, sizeof(number), "%d", ints != NULL ? ints[intIndex] : 0);
+                intIndex++;
+                piece = number;
+            }
+            argIndex++;
+            i++;
+            for (size_t k = 0; piece[k] != '\0' && used + 1 < destSize; k++) dest[used++] = piece[k];
+            continue;
+        }
+        // Unknown/mismatched conversion: literal '%', next char handled normally.
+        dest[used++] = '%';
+    }
+    dest[used] = '\0';
+}
+
+static void protinst_format(char* dest, size_t destSize, const char* templ,
+    const char* kinds, const char* const* strings, const int* ints)
+{
+    if (dest == NULL || destSize == 0) return;
+    dest[0] = '\0';
+    protinst_format_append(dest, destSize, templ, kinds, strings, ints);
+}
+
+static void protinst_append(char* dest, size_t destSize, const char* text)
+{
+    if (dest == NULL || destSize == 0 || text == NULL) return;
+    size_t used = strlen(dest);
+    if (used >= destSize) { dest[destSize - 1] = '\0'; return; }
+    snprintf(dest + used, destSize - used, "%s", text);
+}
+
+
 static int obj_use_book(Object* item_obj);
 static int obj_use_flare(Object* critter_obj, Object* item_obj);
 static int obj_use_explosive(Object* explosive);
@@ -43,6 +107,7 @@ static int check_door_state(Object* a1, Object* a2);
 // 0x489F60
 int obj_sid(Object* object, int* sidPtr)
 {
+    if (object == NULL || sidPtr == NULL) return -1;
     *sidPtr = object->sid;
     if (*sidPtr == -1) {
         return -1;
@@ -54,6 +119,7 @@ int obj_sid(Object* object, int* sidPtr)
 // 0x489F74
 int obj_new_sid(Object* object, int* sidPtr)
 {
+    if (object == NULL || sidPtr == NULL) return -1;
     *sidPtr = -1;
 
     Proto* proto;
@@ -61,16 +127,16 @@ int obj_new_sid(Object* object, int* sidPtr)
         return -1;
     }
 
-    int sid;
+    int sid = -1; // P8: never use uninitialized sid in release builds.
     int objectType = PID_TYPE(object->pid);
-    if (objectType < OBJ_TYPE_TILE) {
+    if (objectType >= 0 && objectType < OBJ_TYPE_TILE) {
         sid = proto->sid;
     } else if (objectType == OBJ_TYPE_TILE) {
         sid = proto->tile.sid;
     } else if (objectType == OBJ_TYPE_MISC) {
         sid = -1;
     } else {
-        assert(false && "Should be unreachable");
+        return -1;
     }
 
     if (sid == -1) {
@@ -113,7 +179,7 @@ int obj_new_sid(Object* object, int* sidPtr)
 // 0x48A080
 int obj_new_sid_inst(Object* obj, int scriptType, int a3)
 {
-    if (a3 == -1) {
+    if (obj == NULL || a3 == -1) {
         return -1;
     }
 
@@ -158,6 +224,7 @@ int obj_look_at(Object* a1, Object* a2)
 // 0x48A20C
 int obj_look_at_func(Object* a1, Object* a2, void (*a3)(char* string))
 {
+    if (a1 == NULL || a2 == NULL || a3 == NULL) return -1;
     int sid = -1;
     bool scriptOverrides = false;
 
@@ -199,9 +266,9 @@ int obj_look_at_func(Object* a1, Object* a2, void (*a3)(char* string))
             const char* objectName = object_name(a2);
 
             char formattedText[260];
-            snprintf(formattedText, sizeof(formattedText), messageListItem.text, objectName);
-
-            a3(formattedText);
+            const char* strings[] = { objectName };
+            protinst_format(formattedText, sizeof(formattedText), messageListItem.text, "s", strings, NULL);
+            if (a3 != NULL) a3(formattedText);
         }
     }
 
@@ -223,6 +290,7 @@ int obj_examine(Object* a1, Object* a2)
 // 0x48A348
 int obj_examine_func(Object* critter, Object* target, void (*fn)(char* string))
 {
+    if (target == NULL || fn == NULL) return -1;
     int sid = -1;
     bool scriptOverrides = false;
 
@@ -271,6 +339,7 @@ int obj_examine_func(Object* critter, Object* target, void (*fn)(char* string))
     }
 
     char formattedText[260];
+    formattedText[0] = '\0';
 
     int type = PID_TYPE(target->pid);
     if (type == OBJ_TYPE_CRITTER) {
@@ -283,7 +352,7 @@ int obj_examine_func(Object* critter, Object* target, void (*fn)(char* string))
             } else {
                 // 535: He has %d/%d hps
                 // 536: She has %d/%d hps
-                hpMessageListItem.num = 535 + stat_level(target, STAT_GENDER);
+                hpMessageListItem.num = 535 + (stat_level(target, STAT_GENDER) == 1 ? 1 : 0);
             }
 
             Object* item2 = inven_right_hand(target);
@@ -293,7 +362,7 @@ int obj_examine_func(Object* critter, Object* target, void (*fn)(char* string))
 
             if (!message_search(&proto_main_msg_file, &hpMessageListItem)) {
                 debug_printf("\nError: Can't find msg num!");
-                exit(1);
+                return 0; // missing .msg entry must not kill the game
             }
 
             if (item2 != NULL) {
@@ -307,37 +376,27 @@ int obj_examine_func(Object* critter, Object* target, void (*fn)(char* string))
 
                 if (!message_search(&proto_main_msg_file, &weaponMessageListItem)) {
                     debug_printf("\nError: Can't find msg num!");
-                    exit(1);
+                    return 0; // missing .msg entry must not kill the game
                 }
 
-                char format[80];
-                snprintf(format, sizeof(format), "%s%s", hpMessageListItem.text, weaponMessageListItem.text);
-
+                const int maxiumHitPoints = stat_level(target, STAT_MAXIMUM_HIT_POINTS);
+                const int currentHitPoints = stat_level(target, STAT_CURRENT_HIT_POINTS);
+                const char* weaponName = object_name(item2);
+                {
+                    const int ints[] = { currentHitPoints, maxiumHitPoints };
+                    protinst_format(formattedText, sizeof(formattedText), hpMessageListItem.text, "dd", NULL, ints);
+                }
                 if (item_w_caliber(item2) != 0) {
                     const int ammoTypePid = item_w_ammo_pid(item2);
                     const char* ammoName = proto_name(ammoTypePid);
                     const int ammoCapacity = item_w_max_ammo(item2);
                     const int ammoQuantity = item_w_curr_ammo(item2);
-                    const char* weaponName = object_name(item2);
-                    const int maxiumHitPoints = stat_level(target, STAT_MAXIMUM_HIT_POINTS);
-                    const int currentHitPoints = stat_level(target, STAT_CURRENT_HIT_POINTS);
-                    snprintf(formattedText, sizeof(formattedText),
-                        format,
-                        currentHitPoints,
-                        maxiumHitPoints,
-                        weaponName,
-                        ammoQuantity,
-                        ammoCapacity,
-                        ammoName);
+                    const char* strings[] = { weaponName, ammoName };
+                    const int ints[] = { ammoQuantity, ammoCapacity };
+                    protinst_format_append(formattedText, sizeof(formattedText), weaponMessageListItem.text, "sdds", strings, ints);
                 } else {
-                    const char* weaponName = object_name(item2);
-                    const int maxiumHitPoints = stat_level(target, STAT_MAXIMUM_HIT_POINTS);
-                    const int currentHitPoints = stat_level(target, STAT_CURRENT_HIT_POINTS);
-                    snprintf(formattedText, sizeof(formattedText),
-                        format,
-                        currentHitPoints,
-                        maxiumHitPoints,
-                        weaponName);
+                    const char* strings[] = { weaponName };
+                    protinst_format_append(formattedText, sizeof(formattedText), weaponMessageListItem.text, "s", strings, NULL);
                 }
             } else {
                 MessageListItem endingMessageListItem;
@@ -350,13 +409,16 @@ int obj_examine_func(Object* critter, Object* target, void (*fn)(char* string))
 
                 if (!message_search(&proto_main_msg_file, &endingMessageListItem)) {
                     debug_printf("\nError: Can't find msg num!");
-                    exit(1);
+                    return 0; // missing .msg entry must not kill the game
                 }
 
                 const int maxiumHitPoints = stat_level(target, STAT_MAXIMUM_HIT_POINTS);
                 const int currentHitPoints = stat_level(target, STAT_CURRENT_HIT_POINTS);
-                snprintf(formattedText, sizeof(formattedText), hpMessageListItem.text, currentHitPoints, maxiumHitPoints);
-                strcat(formattedText, endingMessageListItem.text);
+                {
+                    const int ints[] = { currentHitPoints, maxiumHitPoints };
+                    protinst_format(formattedText, sizeof(formattedText), hpMessageListItem.text, "dd", NULL, ints);
+                }
+                protinst_append(formattedText, sizeof(formattedText), endingMessageListItem.text);
             }
         } else {
             int v12 = 0;
@@ -373,14 +435,16 @@ int obj_examine_func(Object* critter, Object* target, void (*fn)(char* string))
             } else if (currentHitPoints == maxiumHitPoints) {
                 v16 = 4;
             } else {
-                v16 = (currentHitPoints * 3) / maxiumHitPoints + 1;
+                v16 = maxiumHitPoints > 0 ? (int)((long long)currentHitPoints * 3 / maxiumHitPoints) + 1 : 0;
+                if (v16 < 0) v16 = 0;
+                if (v16 > 4) v16 = 4;
             }
 
             MessageListItem hpMessageListItem;
             hpMessageListItem.num = 500 + v16;
             if (!message_search(&proto_main_msg_file, &hpMessageListItem)) {
                 debug_printf("\nError: Can't find msg num!");
-                exit(1);
+                return 0; // missing .msg entry must not kill the game
             }
 
             if (v16 > 4) {
@@ -388,7 +452,7 @@ int obj_examine_func(Object* critter, Object* target, void (*fn)(char* string))
                 hpMessageListItem.num = 550;
                 if (!message_search(&proto_main_msg_file, &hpMessageListItem)) {
                     debug_printf("\nError: Can't find msg num!");
-                    exit(1);
+                    return 0; // missing .msg entry must not kill the game
                 }
 
                 debug_printf("%s", hpMessageListItem.text);
@@ -401,19 +465,21 @@ int obj_examine_func(Object* critter, Object* target, void (*fn)(char* string))
                 v66.num = 520 + v12;
                 if (!message_search(&proto_main_msg_file, &v66)) {
                     debug_printf("\nError: Can't find msg num!");
-                    exit(1);
+                    return 0; // missing .msg entry must not kill the game
                 }
 
-                snprintf(formattedText, sizeof(formattedText), v66.text, hpMessageListItem.text);
+                { const char* strings[] = { hpMessageListItem.text };
+                  protinst_format(formattedText, sizeof(formattedText), v66.text, "s", strings, NULL); }
             } else {
                 MessageListItem v63;
-                v63.num = 522 + stat_level(target, STAT_GENDER);
+                v63.num = 522 + (stat_level(target, STAT_GENDER) == 1 ? 1 : 0);
                 if (!message_search(&proto_main_msg_file, &v63)) {
                     debug_printf("\nError: Can't find msg num!");
-                    exit(1);
+                    return 0; // missing .msg entry must not kill the game
                 }
 
-                snprintf(formattedText, sizeof(formattedText), v63.text, hpMessageListItem.text);
+                { const char* strings[] = { hpMessageListItem.text };
+                  protinst_format(formattedText, sizeof(formattedText), v63.text, "s", strings, NULL); }
             }
         }
 
@@ -430,10 +496,10 @@ int obj_examine_func(Object* critter, Object* target, void (*fn)(char* string))
 
             if (!message_search(&proto_main_msg_file, &v63)) {
                 debug_printf("\nError: Can't find msg num!");
-                exit(1);
+                return 0; // missing .msg entry must not kill the game
             }
 
-            strcat(formattedText, v63.text);
+            protinst_append(formattedText, sizeof(formattedText), v63.text);
         }
 
         fn(formattedText);
@@ -445,14 +511,16 @@ int obj_examine_func(Object* critter, Object* target, void (*fn)(char* string))
                 weaponMessageListItem.num = 526;
 
                 if (!message_search(&proto_main_msg_file, &weaponMessageListItem)) {
-                    exit(1);
+                    return 0; // missing .msg entry must not kill the game
                 }
 
                 int ammoTypePid = item_w_ammo_pid(target);
                 const char* ammoName = proto_name(ammoTypePid);
                 int ammoCapacity = item_w_max_ammo(target);
                 int ammoQuantity = item_w_curr_ammo(target);
-                snprintf(formattedText, sizeof(formattedText), weaponMessageListItem.text, ammoQuantity, ammoCapacity, ammoName);
+                { const char* strings[] = { ammoName };
+                  const int ints[] = { ammoQuantity, ammoCapacity };
+                  protinst_format(formattedText, sizeof(formattedText), weaponMessageListItem.text, "dds", strings, ints); }
                 fn(formattedText);
             }
         }
@@ -938,7 +1006,8 @@ static int protinst_default_use_item(Object* a1, Object* a2, Object* item)
                 return -1;
             }
 
-            snprintf(formattedText, sizeof(formattedText), messageListItem.text, object_name(item), object_name(a2));
+            { const char* strings[] = { object_name(item), object_name(a2) };
+              protinst_format(formattedText, sizeof(formattedText), messageListItem.text, "ss", strings, NULL); }
             display_print(formattedText);
         }
 
@@ -1169,7 +1238,8 @@ int obj_use(Object* a1, Object* a2)
 
             char formattedText[260];
             const char* name = object_name(a2);
-            snprintf(formattedText, sizeof(formattedText), messageListItem.text, name);
+            { const char* strings[] = { name };
+              protinst_format(formattedText, sizeof(formattedText), messageListItem.text, "s", strings, NULL); }
             display_print(formattedText);
         }
     }
@@ -1422,7 +1492,8 @@ int obj_use_container(Object* critter, Object* item)
 
         char formattedText[260];
         const char* objectName = object_name(item);
-        snprintf(formattedText, sizeof(formattedText), messageListItem.text, objectName);
+        { const char* strings[] = { objectName };
+          protinst_format(formattedText, sizeof(formattedText), messageListItem.text, "s", strings, NULL); }
         display_print(formattedText);
     }
 

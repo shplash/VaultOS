@@ -1,4 +1,5 @@
 #include "game/moviefx.h"
+#include "game/safe_text.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -121,14 +122,14 @@ int moviefx_start(const char* filePath)
     int rc = -1;
 
     char path[COMPAT_MAX_PATH];
-    strcpy(path, filePath);
+    bounded_copy(path, sizeof(path), filePath);
 
     char* pch = strrchr(path, '.');
     if (pch != NULL) {
         *pch = '\0';
     }
 
-    strcpy(path + strlen(path), ".cfg");
+    bounded_append(path, sizeof(path), ".cfg");
 
     int* movieEffectFrameList;
 
@@ -138,6 +139,10 @@ int moviefx_start(const char* filePath)
 
     int movieEffectsLength;
     if (!config_get_value(&config, "info", "total_effects", &movieEffectsLength)) {
+        goto out;
+    }
+
+    if (movieEffectsLength <= 0 || movieEffectsLength > 10000) {
         goto out;
     }
 

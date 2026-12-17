@@ -1,4 +1,5 @@
 #include "game/party.h"
+#include "game/safe_text.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -42,14 +43,39 @@ typedef struct PartyMember {
 
 static Object* partyMemberFindID(int id);
 static int partyMemberNewObjID();
-static int partyMemberNewObjIDRecurseFind(Object* object, int objectId);
-static int partyMemberPrepItemSave(Object* object);
+static int partyMemberNewObjIDRecurseFind(Object* object, int objectId, int depth);
+static int partyMemberPrepItemSave(Object* object, int depth);
 static int partyMemberItemSaveAll(Object* object);
-static int partyMemberItemSave(Object* object);
+static int partyMemberItemSave(Object* object, int depth);
 static int partyMemberItemRecover(PartyMember* partyMember);
 static int partyMemberItemRecoverAll();
 static int partyMemberClearItemList();
 static int partyFixMultipleMembers();
+
+
+// A script's local-var offset/count come from the save file; only copy
+// when the whole range lies inside map_local_vars.
+static bool partyLocalVarsValid(Script* script)
+{
+    return script != NULL
+        && script->scr_num_local_vars > 0
+        && script->scr_num_local_vars <= 10000
+        && script->scr_local_var_offset >= 0
+        && script->scr_local_var_offset <= num_map_local_vars
+        && script->scr_num_local_vars <= num_map_local_vars - script->scr_local_var_offset
+        && map_local_vars != NULL;
+}
+
+
+// Inventory length/capacity come from the save file; never walk past
+// the allocated items array.
+static int partyInventoryLength(Inventory* inventory)
+{
+    if (inventory == NULL || inventory->items == NULL || inventory->length <= 0 || inventory->capacity <= 0) {
+        return 0;
+    }
+    return inventory->length < inventory->capacity ? inventory->length : inventory->capacity;
+}
 
 // 0x50630C
 PartyMember* itemSaveListHead = NULL;
@@ -265,7 +291,7 @@ int partyMemberPrepLoad()
 
             memcpy(partyMember->script, script, sizeof(*script));
 
-            if (script->scr_num_local_vars != 0 && script->scr_local_var_offset != -1) {
+            if (partyLocalVarsValid(script)) {
                 partyMember->vars = (int*)mem_malloc(sizeof(*partyMember->vars) * script->scr_num_local_vars);
                 if (partyMember->vars == NULL) {
                     GNWSystemError("\n  Error!: partyMemberPrepLoad: Out of memory!");
@@ -333,9 +359,18 @@ int partyMemberRecoverLoad()
 
             script->scr_flags |= (SCRIPT_FLAG_0x08 | SCRIPT_FLAG_0x10);
 
-            if (partyMember->vars != NULL) {
+            if (partyMember->vars != NULL && script->scr_num_local_vars > 0 && script->scr_num_local_vars <= 10000) {
                 script->scr_local_var_offset = map_malloc_local_var(script->scr_num_local_vars);
-                memcpy(map_local_vars + script->scr_local_var_offset, partyMember->vars, sizeof(int) * script->scr_num_local_vars);
+                if (map_local_vars != NULL && script->scr_local_var_offset >= 0
+                    && script->scr_local_var_offset <= num_map_local_vars
+                    && script->scr_num_local_vars <= num_map_local_vars - script->scr_local_var_offset) {
+                    memcpy(map_local_vars + script->scr_local_var_offset, partyMember->vars, sizeof(int) * script->scr_num_local_vars);
+                }
+            } else {
+                script->scr_local_var_offset = -1;
+                if (script->scr_num_local_vars < 0 || script->scr_num_local_vars > 10000) {
+                    script->scr_num_local_vars = 0;
+                }
             }
 
             debug_printf("[Party Member %d]: %s\n", index, critter_name(partyMember->object));
@@ -366,6 +401,14 @@ int partyMemberLoad(DB_FILE* stream)
 
     if (db_freadInt(stream, &partyMemberCount) == -1) return -1;
     if (db_freadInt(stream, &partyMemberItemCount) == -1) return -1;
+
+    // partyMemberList/objectIds hold 20 entries; the count comes from
+    // the save file.
+    if (partyMemberCount < 0 || partyMemberCount > 20
+        || partyMemberItemCount < 0 || partyMemberItemCount > 1000000) {
+        partyMemberCount = 0;
+        return -1;
+    }
 
     partyMemberList[0].object = obj_dude;
 
@@ -539,19 +582,19 @@ static int partyMemberNewObjID()
             Inventory* inventory = &(object->data.inventory);
 
             int index;
-            for (index = 0; index < inventory->length; index++) {
+            for (index = 0; index < partyInventoryLength(inventory); index++) {
                 InventoryItem* inventoryItem = &(inventory->items[index]);
                 Object* item = inventoryItem->item;
                 if (item->id == curID) {
                     break;
                 }
 
-                if (partyMemberNewObjIDRecurseFind(item, curID)) {
+                if (partyMemberNewObjIDRecurseFind(item, curID, 0)) {
                     break;
                 }
             }
 
-            if (index < inventory->length) {
+            if (index < partyInventoryLength(inventory)) {
                 break;
             }
 
@@ -565,16 +608,19 @@ static int partyMemberNewObjID()
 }
 
 // 0x485BA0
-static int partyMemberNewObjIDRecurseFind(Object* obj, int objectId)
+static int partyMemberNewObjIDRecurseFind(Object* obj, int objectId, int depth)
 {
+    if (obj == NULL || depth > 32) {
+        return 0;
+    }
     Inventory* inventory = &(obj->data.inventory);
-    for (int index = 0; index < inventory->length; index++) {
+    for (int index = 0; index < partyInventoryLength(inventory); index++) {
         InventoryItem* inventoryItem = &(inventory->items[index]);
         if (inventoryItem->item->id == objectId) {
             return 1;
         }
 
-        if (partyMemberNewObjIDRecurseFind(inventoryItem->item, objectId)) {
+        if (partyMemberNewObjIDRecurseFind(inventoryItem->item, objectId, depth + 1)) {
             return 1;
         }
     }
@@ -594,8 +640,8 @@ int partyMemberPrepItemSaveAll()
         object = partyMemberList[partyMemberIndex].object;
 
         inventory = &(object->data.inventory);
-        for (inventoryItemIndex = 0; inventoryItemIndex < inventory->length; inventoryItemIndex++) {
-            partyMemberPrepItemSave(inventory->items[inventoryItemIndex].item);
+        for (inventoryItemIndex = 0; inventoryItemIndex < partyInventoryLength(inventory); inventoryItemIndex++) {
+            partyMemberPrepItemSave(inventory->items[inventoryItemIndex].item, 0);
         }
     }
 
@@ -603,8 +649,11 @@ int partyMemberPrepItemSaveAll()
 }
 
 // 0x485C40
-static int partyMemberPrepItemSave(Object* object)
+static int partyMemberPrepItemSave(Object* object, int depth)
 {
+    if (object == NULL || depth > 32) {
+        return 0;
+    }
     if (object->sid != -1) {
         Script* script;
         if (scr_ptr(object->sid, &script) == -1) {
@@ -616,9 +665,9 @@ static int partyMemberPrepItemSave(Object* object)
     }
 
     Inventory* inventory = &(object->data.inventory);
-    for (int index = 0; index < inventory->length; index++) {
+    for (int index = 0; index < partyInventoryLength(inventory); index++) {
         InventoryItem* inventoryItem = &(inventory->items[index]);
-        partyMemberPrepItemSave(inventoryItem->item);
+        partyMemberPrepItemSave(inventoryItem->item, depth + 1);
     }
 
     return 0;
@@ -632,17 +681,20 @@ static int partyMemberItemSaveAll(Object* object)
     int index;
 
     inventory = &(object->data.inventory);
-    for (index = 0; index < inventory->length; index++) {
+    for (index = 0; index < partyInventoryLength(inventory); index++) {
         inventoryItem = &(inventory->items[index]);
-        partyMemberItemSave(inventoryItem->item);
+        partyMemberItemSave(inventoryItem->item, 0);
     }
 
     return 0;
 }
 
 // 0x485CDC
-static int partyMemberItemSave(Object* object)
+static int partyMemberItemSave(Object* object, int depth)
 {
+    if (object == NULL || depth > 32) {
+        return 0;
+    }
     Script* script;
     PartyMember* node;
     PartyMember* temp;
@@ -676,7 +728,7 @@ static int partyMemberItemSave(Object* object)
 
         memcpy(node->script, script, sizeof(*script));
 
-        if (script->scr_num_local_vars != 0 && script->scr_local_var_offset != -1) {
+        if (partyLocalVarsValid(script)) {
             node->vars = (int*)mem_malloc(sizeof(*node->vars) * script->scr_num_local_vars);
             if (node->vars == NULL) {
                 GNWSystemError("\n  Error!: partyMemberItemSave: Out of memory!");
@@ -694,8 +746,8 @@ static int partyMemberItemSave(Object* object)
     }
 
     inventory = &(object->data.inventory);
-    for (index = 0; index < inventory->length; index++) {
-        partyMemberItemSave(inventory->items[index].item);
+    for (index = 0; index < partyInventoryLength(inventory); index++) {
+        partyMemberItemSave(inventory->items[index].item, depth + 1);
     }
 
     return 0;
@@ -730,9 +782,18 @@ static int partyMemberItemRecover(PartyMember* partyMember)
     mem_free(partyMember->script);
     partyMember->script = NULL;
 
-    if (partyMember->vars != NULL) {
+    if (partyMember->vars != NULL && script->scr_num_local_vars > 0 && script->scr_num_local_vars <= 10000) {
         script->scr_local_var_offset = map_malloc_local_var(script->scr_num_local_vars);
-        memcpy(map_local_vars + script->scr_local_var_offset, partyMember->vars, sizeof(int) * script->scr_num_local_vars);
+        if (map_local_vars != NULL && script->scr_local_var_offset >= 0
+            && script->scr_local_var_offset <= num_map_local_vars
+            && script->scr_num_local_vars <= num_map_local_vars - script->scr_local_var_offset) {
+            memcpy(map_local_vars + script->scr_local_var_offset, partyMember->vars, sizeof(int) * script->scr_num_local_vars);
+        }
+    } else {
+        script->scr_local_var_offset = -1;
+        if (script->scr_num_local_vars < 0 || script->scr_num_local_vars > 10000) {
+            script->scr_num_local_vars = 0;
+        }
     }
 
     return 0;

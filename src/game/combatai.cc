@@ -1,4 +1,5 @@
 #include "game/combatai.h"
+#include "game/safe_text.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -320,7 +321,10 @@ static AiPacket* ai_cap(Object* obj)
 
     debug_printf("Missing AI Packet\n");
 
-    return &(cap[0]);
+    // cap is NULL when ai.txt failed to load; callers dereference the
+    // result, so hand back a zeroed packet instead of cap[0].
+    static AiPacket missingPacket;
+    return num_caps > 0 ? &(cap[0]) : &missingPacket;
 }
 
 // 0x424B40
@@ -1176,6 +1180,9 @@ static int ai_try_attack(Object* critter, Object* target)
 // 0x425BC8
 void combat_ai_begin(int critters_count, Object** critters)
 {
+    if (critters_count < 0 || critters == NULL) {
+        critters_count = 0;
+    }
     curr_crit_num = critters_count;
 
     if (critters_count != 0) {
@@ -1400,6 +1407,7 @@ int combatai_msg(Object* critter, Attack* attack, int type, int delay)
     int start;
     int end;
     char* string;
+    size_t stringSize;
     MessageListItem messageListItem;
 
     if (PID_TYPE(critter->pid) != OBJ_TYPE_CRITTER) {
@@ -1432,27 +1440,37 @@ int combatai_msg(Object* critter, Attack* attack, int type, int delay)
         start = ai->run_start;
         end = ai->move_start;
         string = attack_str;
+        stringSize = sizeof(attack_str);
         break;
     case AI_MESSAGE_TYPE_MOVE:
         start = ai->move_start;
         end = ai->attack_start;
         string = attack_str;
+        stringSize = sizeof(attack_str);
         break;
     case AI_MESSAGE_TYPE_ATTACK:
         start = ai->attack_start;
         end = ai->miss_start;
         string = attack_str;
+        stringSize = sizeof(attack_str);
         break;
     case AI_MESSAGE_TYPE_MISS:
         start = ai->miss_start;
         end = ai->hit_start[0];
         string = target_str;
+        stringSize = sizeof(target_str);
         break;
-    case AI_MESSAGE_TYPE_HIT:
-        start = ai->hit_start[attack->defenderHitLocation];
-        end = ai->hit_start[attack->defenderHitLocation + 1];
+    case AI_MESSAGE_TYPE_HIT: {
+        int hitLocation = attack != NULL ? attack->defenderHitLocation : HIT_LOCATION_TORSO;
+        if (hitLocation < 0 || hitLocation >= HIT_LOCATION_SPECIFIC_COUNT) {
+            hitLocation = HIT_LOCATION_TORSO;
+        }
+        start = ai->hit_start[hitLocation];
+        end = hitLocation + 1 < HIT_LOCATION_SPECIFIC_COUNT ? ai->hit_start[hitLocation + 1] : ai->last_msg;
         string = target_str;
+        stringSize = sizeof(target_str);
         break;
+    }
     default:
         return -1;
     }
@@ -1467,7 +1485,7 @@ int combatai_msg(Object* critter, Attack* attack, int type, int delay)
     }
 
     debug_printf("%s said message %d\n", object_name(critter), messageListItem.num);
-    strcpy(string, messageListItem.text);
+    bounded_copy(string, stringSize, messageListItem.text);
 
     // TODO: Get rid of casts.
     return register_object_call(critter, (void*)type, (AnimationCallback*)ai_print_msg, delay);
@@ -1477,6 +1495,7 @@ int combatai_msg(Object* critter, Attack* attack, int type, int delay)
 static int ai_print_msg(Object* critter, int type)
 {
     char* string;
+    size_t stringSize;
     AiPacket* ai;
     Rect rect;
 
@@ -1488,9 +1507,11 @@ static int ai_print_msg(Object* critter, int type)
     case AI_MESSAGE_TYPE_HIT:
     case AI_MESSAGE_TYPE_MISS:
         string = target_str;
+        stringSize = sizeof(target_str);
         break;
     default:
         string = attack_str;
+        stringSize = sizeof(attack_str);
         break;
     }
 

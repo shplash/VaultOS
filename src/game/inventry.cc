@@ -1,4 +1,5 @@
 #include "game/inventry.h"
+#include "game/safe_text.h"
 
 #include <assert.h>
 #include <limits.h>
@@ -47,6 +48,17 @@
 #include "plib/gnw/text.h"
 
 namespace fallout {
+
+// Inventory length/capacity come from the save file; never walk past
+// the allocated items array.
+static int invenInventoryLength(Inventory* inventory)
+{
+    if (inventory == NULL || inventory->items == NULL || inventory->length <= 0 || inventory->capacity <= 0) {
+        return 0;
+    }
+    return inventory->length < inventory->capacity ? inventory->length : inventory->capacity;
+}
+
 
 #define INVENTORY_WINDOW_X 80
 #define INVENTORY_WINDOW_Y 0
@@ -540,7 +552,7 @@ void handle_inventory()
                 display_inventory(stack_offset[curr_stack], -1, INVENTORY_WINDOW_TYPE_NORMAL);
             }
         } else if (keyCode == KEY_ARROW_DOWN) {
-            if (inven_cur_disp + stack_offset[curr_stack] < pud->length) {
+            if (inven_cur_disp + stack_offset[curr_stack] < invenInventoryLength(pud)) {
                 stack_offset[curr_stack] += 1;
                 display_inventory(stack_offset[curr_stack], -1, INVENTORY_WINDOW_TYPE_NORMAL);
             }
@@ -574,7 +586,7 @@ void handle_inventory()
                             display_inventory(stack_offset[curr_stack], -1, INVENTORY_WINDOW_TYPE_NORMAL);
                         }
                     } else if (wheelY < 0) {
-                        if (inven_cur_disp + stack_offset[curr_stack] < pud->length) {
+                        if (inven_cur_disp + stack_offset[curr_stack] < invenInventoryLength(pud)) {
                             stack_offset[curr_stack] += 1;
                             display_inventory(stack_offset[curr_stack], -1, INVENTORY_WINDOW_TYPE_NORMAL);
                         }
@@ -1287,7 +1299,7 @@ bool setup_inventory(int inventoryWindowType)
     i_worn = NULL;
     i_lhand = NULL;
 
-    for (int index = 0; index < pud->length; index++) {
+    for (int index = 0; index < invenInventoryLength(pud); index++) {
         InventoryItem* inventoryItem = &(pud->items[index]);
         Object* item = inventoryItem->item;
         if ((item->flags & OBJECT_IN_LEFT_HAND) != 0) {
@@ -1508,7 +1520,7 @@ void display_inventory(int first_item_index, int selected_index, int inventoryWi
     }
 
     int y = 0;
-    for (int index = 0; index + first_item_index < pud->length && index < inven_cur_disp; index += 1) {
+    for (int index = 0; index + first_item_index < invenInventoryLength(pud) && index < inven_cur_disp; index += 1) {
         int offset;
         if (inventoryWindowType == INVENTORY_WINDOW_TYPE_TRADE) {
             offset = pitch * (y + INVENTORY_TRADE_LEFT_SCROLLER_Y_PAD) + INVENTORY_TRADE_LEFT_SCROLLER_X_PAD;
@@ -1631,7 +1643,7 @@ void display_target_inventory(int first_item_index, int selected_index, Inventor
     }
 
     int y = 0;
-    for (int index = 0; index < inven_cur_disp && first_item_index + index < inventory->length; index++) {
+    for (int index = 0; index < inven_cur_disp && first_item_index + index < invenInventoryLength(inventory); index++) {
         int offset;
         switch (inventoryWindowType) {
         case INVENTORY_WINDOW_TYPE_LOOT:
@@ -2138,7 +2150,7 @@ void inven_pickup(int keyCode, int first_item_index)
         mouseGetPositionInWindow(i_wid, &x, &y);
 
         int index = (y - 39) / 48;
-        if (index + first_item_index < pud->length) {
+        if (index + first_item_index < invenInventoryLength(pud)) {
             Object* v19 = pud->items[index + first_item_index].item;
             if (v19 != a1a) {
                 // TODO: Needs checking usage of v19
@@ -2406,22 +2418,22 @@ void use_inventory_on(Object* a1)
             }
             break;
         case KEY_END:
-            stack_offset[curr_stack] = pud->length - inven_cur_disp;
+            stack_offset[curr_stack] = invenInventoryLength(pud) - inven_cur_disp;
             if (stack_offset[curr_stack] < 0) {
                 stack_offset[curr_stack] = 0;
             }
             display_inventory(stack_offset[curr_stack], -1, INVENTORY_WINDOW_TYPE_USE_ITEM_ON);
             break;
         case KEY_ARROW_DOWN:
-            if (stack_offset[curr_stack] + inven_cur_disp < pud->length) {
+            if (stack_offset[curr_stack] + inven_cur_disp < invenInventoryLength(pud)) {
                 stack_offset[curr_stack] += 1;
                 display_inventory(stack_offset[curr_stack], -1, INVENTORY_WINDOW_TYPE_USE_ITEM_ON);
             }
             break;
         case KEY_PAGE_DOWN:
             stack_offset[curr_stack] += inven_cur_disp;
-            if (stack_offset[curr_stack] + inven_cur_disp >= pud->length) {
-                stack_offset[curr_stack] = pud->length - inven_cur_disp;
+            if (stack_offset[curr_stack] + inven_cur_disp >= invenInventoryLength(pud)) {
+                stack_offset[curr_stack] = invenInventoryLength(pud) - inven_cur_disp;
                 if (stack_offset[curr_stack] < 0) {
                     stack_offset[curr_stack] = 0;
                 }
@@ -2444,7 +2456,7 @@ void use_inventory_on(Object* a1)
                         inven_action_cursor(keyCode, INVENTORY_WINDOW_TYPE_USE_ITEM_ON);
                     } else {
                         int inventoryItemIndex = stack_offset[curr_stack] + keyCode - 1000;
-                        if (inventoryItemIndex < pud->length) {
+                        if (inventoryItemIndex < invenInventoryLength(pud)) {
                             InventoryItem* inventoryItem = &(pud->items[inventoryItemIndex]);
                             action_use_an_item_on_object(stack[0], a1, inventoryItem->item);
                             keyCode = KEY_ESCAPE;
@@ -2464,7 +2476,7 @@ void use_inventory_on(Object* a1)
                             display_inventory(stack_offset[curr_stack], -1, INVENTORY_WINDOW_TYPE_USE_ITEM_ON);
                         }
                     } else if (wheelY < 0) {
-                        if (inven_cur_disp + stack_offset[curr_stack] < pud->length) {
+                        if (inven_cur_disp + stack_offset[curr_stack] < invenInventoryLength(pud)) {
                             stack_offset[curr_stack] += 1;
                             display_inventory(stack_offset[curr_stack], -1, INVENTORY_WINDOW_TYPE_USE_ITEM_ON);
                         }
@@ -2499,7 +2511,7 @@ Object* inven_right_hand(Object* critter)
     }
 
     inventory = &(critter->data.inventory);
-    for (i = 0; i < inventory->length; i++) {
+    for (i = 0; i < invenInventoryLength(inventory); i++) {
         item = inventory->items[i].item;
         if (item->flags & OBJECT_IN_RIGHT_HAND) {
             return item;
@@ -2521,7 +2533,7 @@ Object* inven_left_hand(Object* critter)
     }
 
     inventory = &(critter->data.inventory);
-    for (i = 0; i < inventory->length; i++) {
+    for (i = 0; i < invenInventoryLength(inventory); i++) {
         item = inventory->items[i].item;
         if (item->flags & OBJECT_IN_LEFT_HAND) {
             return item;
@@ -2543,7 +2555,7 @@ Object* inven_worn(Object* critter)
     }
 
     inventory = &(critter->data.inventory);
-    for (i = 0; i < inventory->length; i++) {
+    for (i = 0; i < invenInventoryLength(inventory); i++) {
         item = inventory->items[i].item;
         if (item->flags & OBJECT_WORN) {
             return item;
@@ -2558,7 +2570,7 @@ int inven_pid_is_carried(Object* obj, int pid)
 {
     Inventory* inventory = &(obj->data.inventory);
 
-    for (int index = 0; index < inventory->length; index++) {
+    for (int index = 0; index < invenInventoryLength(inventory); index++) {
         InventoryItem* inventoryItem = &(inventory->items[index]);
         if (inventoryItem->item->pid == pid) {
             return 1;
@@ -2573,7 +2585,7 @@ Object* inven_pid_is_carried_ptr(Object* obj, int pid)
 {
     Inventory* inventory = &(obj->data.inventory);
 
-    for (int index = 0; index < inventory->length; index++) {
+    for (int index = 0; index < invenInventoryLength(inventory); index++) {
         InventoryItem* inventoryItem = &(inventory->items[index]);
         if (inventoryItem->item->pid == pid) {
             return inventoryItem->item;
@@ -2589,7 +2601,7 @@ int inven_pid_quantity_carried(Object* object, int pid)
     int quantity = 0;
 
     Inventory* inventory = &(object->data.inventory);
-    for (int index = 0; index < inventory->length; index++) {
+    for (int index = 0; index < invenInventoryLength(inventory); index++) {
         InventoryItem* inventoryItem = &(inventory->items[index]);
         if (inventoryItem->item->pid == pid) {
             quantity += inventoryItem->quantity;
@@ -2854,19 +2866,22 @@ Object* inven_find_type(Object* obj, int itemType, int* indexPtr)
         indexPtr = &dummy;
     }
 
+    if (*indexPtr < -1) {
+        *indexPtr = -1;
+    }
     *indexPtr += 1;
 
     Inventory* inventory = &(obj->data.inventory);
 
     // TODO: Refactor with for loop.
-    if (*indexPtr >= inventory->length) {
+    if (*indexPtr >= invenInventoryLength(inventory)) {
         return NULL;
     }
 
     while (itemType != -1 && item_get_type(inventory->items[*indexPtr].item) != itemType) {
         *indexPtr += 1;
 
-        if (*indexPtr >= inventory->length) {
+        if (*indexPtr >= invenInventoryLength(inventory)) {
             return NULL;
         }
     }
@@ -2875,22 +2890,29 @@ Object* inven_find_type(Object* obj, int itemType, int* indexPtr)
 }
 
 // 0x465B44
-Object* inven_find_id(Object* obj, int id)
+static Object* inven_find_id_depth(Object* obj, int id, int depth)
 {
+    if (obj == NULL || depth > 32) {
+        return NULL;
+    }
+
     if (obj->id == id) {
         return obj;
     }
 
     Inventory* inventory = &(obj->data.inventory);
-    for (int index = 0; index < inventory->length; index++) {
+    for (int index = 0; index < invenInventoryLength(inventory); index++) {
         InventoryItem* inventoryItem = &(inventory->items[index]);
         Object* item = inventoryItem->item;
+        if (item == NULL) {
+            continue;
+        }
         if (item->id == id) {
             return item;
         }
 
         if (item_get_type(item) == ITEM_TYPE_CONTAINER) {
-            item = inven_find_id(item, id);
+            item = inven_find_id_depth(item, id, depth + 1);
             if (item != NULL) {
                 return item;
             }
@@ -2898,6 +2920,11 @@ Object* inven_find_id(Object* obj, int id)
     }
 
     return NULL;
+}
+
+Object* inven_find_id(Object* obj, int id)
+{
+    return inven_find_id_depth(obj, id, 0);
 }
 
 // 0x465B98
@@ -3093,7 +3120,7 @@ int inven_from_button(int keyCode, Object** a2, Object*** a3, Object** a4)
 
         if (keyCode < 2000) {
             index = stack_offset[curr_stack] + keyCode - 1000;
-            if (index >= pud->length) {
+            if (index >= invenInventoryLength(pud)) {
                 break;
             }
 
@@ -3102,7 +3129,7 @@ int inven_from_button(int keyCode, Object** a2, Object*** a3, Object** a4)
             owner = stack[curr_stack];
         } else if (keyCode < 2300) {
             index = target_stack_offset[target_curr_stack] + keyCode - 2000;
-            if (index >= target_pud->length) {
+            if (index >= invenInventoryLength(target_pud)) {
                 break;
             }
 
@@ -3111,7 +3138,7 @@ int inven_from_button(int keyCode, Object** a2, Object*** a3, Object** a4)
             owner = target_stack[target_curr_stack];
         } else if (keyCode < 2400) {
             index = ptable_offset + keyCode - 2300;
-            if (index >= ptable_pud->length) {
+            if (index >= invenInventoryLength(ptable_pud)) {
                 break;
             }
 
@@ -3120,7 +3147,7 @@ int inven_from_button(int keyCode, Object** a2, Object*** a3, Object** a4)
             owner = ptable;
         } else {
             index = btable_offset + keyCode - 2400;
-            if (index >= btable_pud->length) {
+            if (index >= invenInventoryLength(btable_pud)) {
                 break;
             }
 
@@ -3300,7 +3327,7 @@ void inven_obj_examine_func(Object* critter, Object* item)
         }
 
         char formattedText[40];
-        snprintf(formattedText, sizeof(formattedText), messageListItem.text, weight);
+        format_message(formattedText, sizeof(formattedText), messageListItem.text, { MessageArg(weight) });
         inven_display_msg(formattedText);
     }
 
@@ -3945,7 +3972,7 @@ int loot_container(Object* a1, Object* a2)
                 display_body(a2->fid, INVENTORY_WINDOW_TYPE_LOOT);
             }
         } else if (keyCode == KEY_ARROW_DOWN) {
-            if (stack_offset[curr_stack] + inven_cur_disp < pud->length) {
+            if (stack_offset[curr_stack] + inven_cur_disp < invenInventoryLength(pud)) {
                 stack_offset[curr_stack] += 1;
                 display_inventory(stack_offset[curr_stack], -1, INVENTORY_WINDOW_TYPE_LOOT);
             }
@@ -3973,7 +4000,7 @@ int loot_container(Object* a1, Object* a2)
                 win_draw(i_wid);
             }
         } else if (keyCode == KEY_CTRL_ARROW_DOWN) {
-            if (target_stack_offset[target_curr_stack] + inven_cur_disp < target_pud->length) {
+            if (target_stack_offset[target_curr_stack] + inven_cur_disp < invenInventoryLength(target_pud)) {
                 target_stack_offset[target_curr_stack] += 1;
                 display_target_inventory(target_stack_offset[target_curr_stack], -1, target_pud, INVENTORY_WINDOW_TYPE_LOOT);
                 win_draw(i_wid);
@@ -3993,7 +4020,7 @@ int loot_container(Object* a1, Object* a2)
                         inven_action_cursor(keyCode, INVENTORY_WINDOW_TYPE_LOOT);
                     } else {
                         int index = keyCode - 1000;
-                        if (index + stack_offset[curr_stack] < pud->length) {
+                        if (index + stack_offset[curr_stack] < invenInventoryLength(pud)) {
                             gStealCount += 1;
                             gStealSize += item_size(stack[curr_stack]);
 
@@ -4017,7 +4044,7 @@ int loot_container(Object* a1, Object* a2)
                         inven_action_cursor(keyCode, INVENTORY_WINDOW_TYPE_LOOT);
                     } else {
                         int index = keyCode - 2000;
-                        if (index + target_stack_offset[target_curr_stack] < target_pud->length) {
+                        if (index + target_stack_offset[target_curr_stack] < invenInventoryLength(target_pud)) {
                             gStealCount += 1;
                             gStealSize += item_size(stack[curr_stack]);
 
@@ -4046,7 +4073,7 @@ int loot_container(Object* a1, Object* a2)
                             display_inventory(stack_offset[curr_stack], -1, INVENTORY_WINDOW_TYPE_LOOT);
                         }
                     } else if (wheelY < 0) {
-                        if (stack_offset[curr_stack] + inven_cur_disp < pud->length) {
+                        if (stack_offset[curr_stack] + inven_cur_disp < invenInventoryLength(pud)) {
                             stack_offset[curr_stack] += 1;
                             display_inventory(stack_offset[curr_stack], -1, INVENTORY_WINDOW_TYPE_LOOT);
                         }
@@ -4062,7 +4089,7 @@ int loot_container(Object* a1, Object* a2)
                             win_draw(i_wid);
                         }
                     } else if (wheelY < 0) {
-                        if (target_stack_offset[target_curr_stack] + inven_cur_disp < target_pud->length) {
+                        if (target_stack_offset[target_curr_stack] + inven_cur_disp < invenInventoryLength(target_pud)) {
                             target_stack_offset[target_curr_stack] += 1;
                             display_target_inventory(target_stack_offset[target_curr_stack], -1, target_pud, INVENTORY_WINDOW_TYPE_LOOT);
                             win_draw(i_wid);
@@ -4119,7 +4146,7 @@ int loot_container(Object* a1, Object* a2)
                     messageListItem.num = 29;
                     if (message_search(&inventry_message_file, &messageListItem)) {
                         char formattedText[200];
-                        snprintf(formattedText, sizeof(formattedText), messageListItem.text, stealingXp);
+                        format_message(formattedText, sizeof(formattedText), messageListItem.text, { MessageArg(stealingXp) });
                         display_print(formattedText);
                     }
 
@@ -4570,7 +4597,7 @@ static void display_table_inventories(int win, Object* a2, Object* a3, int a4)
 
         unsigned char* dest = windowBuffer + INVENTORY_TRADE_WINDOW_WIDTH * INVENTORY_TRADE_INNER_LEFT_SCROLLER_Y_PAD + INVENTORY_TRADE_INNER_LEFT_SCROLLER_X_PAD;
         Inventory* inventory = &(a2->data.inventory);
-        for (int index = 0; index < inven_cur_disp && index + ptable_offset < inventory->length; index++) {
+        for (int index = 0; index < inven_cur_disp && index + ptable_offset < invenInventoryLength(inventory); index++) {
             InventoryItem* inventoryItem = &(inventory->items[index + ptable_offset]);
             int inventoryFid = item_inv_fid(inventoryItem->item);
             scale_art(inventoryFid,
@@ -4616,7 +4643,7 @@ static void display_table_inventories(int win, Object* a2, Object* a3, int a4)
 
         unsigned char* dest = windowBuffer + INVENTORY_TRADE_WINDOW_WIDTH * INVENTORY_TRADE_INNER_RIGHT_SCROLLER_Y_PAD + INVENTORY_TRADE_INNER_RIGHT_SCROLLER_X_PAD;
         Inventory* inventory = &(a3->data.inventory);
-        for (int index = 0; index < inven_cur_disp && index + btable_offset < inventory->length; index++) {
+        for (int index = 0; index < inven_cur_disp && index + btable_offset < invenInventoryLength(inventory); index++) {
             InventoryItem* inventoryItem = &(inventory->items[index + btable_offset]);
             int inventoryFid = item_inv_fid(inventoryItem->item);
             scale_art(inventoryFid,
@@ -4779,17 +4806,17 @@ void barter_inventory(int win, Object* a2, Object* a3, Object* a4, int a5)
                 display_table_inventories(win, a3, a4, -1);
             }
         } else if (keyCode == KEY_ARROW_DOWN) {
-            if (stack_offset[curr_stack] + inven_cur_disp < pud->length) {
+            if (stack_offset[curr_stack] + inven_cur_disp < invenInventoryLength(pud)) {
                 stack_offset[curr_stack] += 1;
                 display_inventory(stack_offset[curr_stack], -1, INVENTORY_WINDOW_TYPE_TRADE);
             }
         } else if (keyCode == KEY_PAGE_DOWN) {
-            if (ptable_offset + inven_cur_disp < ptable_pud->length) {
+            if (ptable_offset + inven_cur_disp < invenInventoryLength(ptable_pud)) {
                 ptable_offset += 1;
                 display_table_inventories(win, a3, a4, -1);
             }
         } else if (keyCode == KEY_CTRL_PAGE_DOWN) {
-            if (btable_offset + inven_cur_disp < btable_pud->length) {
+            if (btable_offset + inven_cur_disp < invenInventoryLength(btable_pud)) {
                 btable_offset++;
                 display_table_inventories(win, a3, a4, -1);
             }
@@ -4805,7 +4832,7 @@ void barter_inventory(int win, Object* a2, Object* a3, Object* a4, int a5)
                 win_draw(i_wid);
             }
         } else if (keyCode == KEY_CTRL_ARROW_DOWN) {
-            if (target_stack_offset[target_curr_stack] + inven_cur_disp < target_pud->length) {
+            if (target_stack_offset[target_curr_stack] + inven_cur_disp < invenInventoryLength(target_pud)) {
                 target_stack_offset[target_curr_stack] += 1;
                 display_target_inventory(target_stack_offset[target_curr_stack], -1, target_pud, INVENTORY_WINDOW_TYPE_TRADE);
                 win_draw(i_wid);
@@ -4826,7 +4853,7 @@ void barter_inventory(int win, Object* a2, Object* a3, Object* a4, int a5)
                         display_table_inventories(win, a3, NULL, -1);
                     } else {
                         int index = keyCode - 1000;
-                        if (index + stack_offset[curr_stack] < pud->length) {
+                        if (index + stack_offset[curr_stack] < invenInventoryLength(pud)) {
                             InventoryItem* inventoryItem = &(pud->items[index + stack_offset[curr_stack]]);
                             barter_move_inventory(inventoryItem->item, inventoryItem->quantity, index, stack_offset[curr_stack], a2, a3, true);
                             display_target_inventory(target_stack_offset[target_curr_stack], -1, target_pud, INVENTORY_WINDOW_TYPE_TRADE);
@@ -4842,7 +4869,7 @@ void barter_inventory(int win, Object* a2, Object* a3, Object* a4, int a5)
                         display_table_inventories(win, NULL, a4, -1);
                     } else {
                         int index = keyCode - 2000;
-                        if (index + target_stack_offset[target_curr_stack] < target_pud->length) {
+                        if (index + target_stack_offset[target_curr_stack] < invenInventoryLength(target_pud)) {
                             InventoryItem* inventoryItem = &(target_pud->items[index + target_stack_offset[target_curr_stack]]);
                             barter_move_inventory(inventoryItem->item, inventoryItem->quantity, index, target_stack_offset[target_curr_stack], a2, a4, false);
                             display_target_inventory(target_stack_offset[target_curr_stack], -1, target_pud, INVENTORY_WINDOW_TYPE_TRADE);
@@ -4858,7 +4885,7 @@ void barter_inventory(int win, Object* a2, Object* a3, Object* a4, int a5)
                         display_table_inventories(win, a3, NULL, -1);
                     } else {
                         int index = keyCode - 2300;
-                        if (index < ptable_pud->length) {
+                        if (index < invenInventoryLength(ptable_pud)) {
                             InventoryItem* inventoryItem = &(ptable_pud->items[index + ptable_offset]);
                             barter_move_from_table_inventory(inventoryItem->item, inventoryItem->quantity, index, a2, a3, true);
                             display_target_inventory(target_stack_offset[target_curr_stack], -1, target_pud, INVENTORY_WINDOW_TYPE_TRADE);
@@ -4874,7 +4901,7 @@ void barter_inventory(int win, Object* a2, Object* a3, Object* a4, int a5)
                         display_table_inventories(win, NULL, a4, -1);
                     } else {
                         int index = keyCode - 2400;
-                        if (index < btable_pud->length) {
+                        if (index < invenInventoryLength(btable_pud)) {
                             InventoryItem* inventoryItem = &(btable_pud->items[index + btable_offset]);
                             barter_move_from_table_inventory(inventoryItem->item, inventoryItem->quantity, index, a2, a4, false);
                             display_target_inventory(target_stack_offset[target_curr_stack], -1, target_pud, INVENTORY_WINDOW_TYPE_TRADE);
@@ -4896,7 +4923,7 @@ void barter_inventory(int win, Object* a2, Object* a3, Object* a4, int a5)
                             display_inventory(stack_offset[curr_stack], -1, INVENTORY_WINDOW_TYPE_TRADE);
                         }
                     } else if (wheelY < 0) {
-                        if (stack_offset[curr_stack] + inven_cur_disp < pud->length) {
+                        if (stack_offset[curr_stack] + inven_cur_disp < invenInventoryLength(pud)) {
                             stack_offset[curr_stack] += 1;
                             display_inventory(stack_offset[curr_stack], -1, INVENTORY_WINDOW_TYPE_TRADE);
                         }
@@ -4911,7 +4938,7 @@ void barter_inventory(int win, Object* a2, Object* a3, Object* a4, int a5)
                             display_table_inventories(win, a3, a4, -1);
                         }
                     } else if (wheelY < 0) {
-                        if (ptable_offset + inven_cur_disp < ptable_pud->length) {
+                        if (ptable_offset + inven_cur_disp < invenInventoryLength(ptable_pud)) {
                             ptable_offset += 1;
                             display_table_inventories(win, a3, a4, -1);
                         }
@@ -4927,7 +4954,7 @@ void barter_inventory(int win, Object* a2, Object* a3, Object* a4, int a5)
                             win_draw(i_wid);
                         }
                     } else if (wheelY < 0) {
-                        if (target_stack_offset[target_curr_stack] + inven_cur_disp < target_pud->length) {
+                        if (target_stack_offset[target_curr_stack] + inven_cur_disp < invenInventoryLength(target_pud)) {
                             target_stack_offset[target_curr_stack] += 1;
                             display_target_inventory(target_stack_offset[target_curr_stack], -1, target_pud, INVENTORY_WINDOW_TYPE_TRADE);
                             win_draw(i_wid);
@@ -4943,7 +4970,7 @@ void barter_inventory(int win, Object* a2, Object* a3, Object* a4, int a5)
                             display_table_inventories(win, a3, a4, -1);
                         }
                     } else if (wheelY < 0) {
-                        if (btable_offset + inven_cur_disp < btable_pud->length) {
+                        if (btable_offset + inven_cur_disp < invenInventoryLength(btable_pud)) {
                             btable_offset += 1;
                             display_table_inventories(win, a3, a4, -1);
                         }
@@ -4984,7 +5011,7 @@ void container_enter(int keyCode, int inventoryWindowType)
 {
     if (keyCode >= 2000) {
         int index = target_stack_offset[target_curr_stack] + keyCode - 2000;
-        if (index < target_pud->length && target_curr_stack < 9) {
+        if (index < invenInventoryLength(target_pud) && target_curr_stack < 9) {
             InventoryItem* inventoryItem = &(target_pud->items[index]);
             Object* item = inventoryItem->item;
             if (item_get_type(item) == ITEM_TYPE_CONTAINER) {
@@ -5001,7 +5028,7 @@ void container_enter(int keyCode, int inventoryWindowType)
         }
     } else {
         int index = stack_offset[curr_stack] + keyCode - 1000;
-        if (index < pud->length && curr_stack < 9) {
+        if (index >= 0 && index < invenInventoryLength(pud) && curr_stack >= 0 && curr_stack < 9) {
             InventoryItem* inventoryItem = &(pud->items[index]);
             Object* item = inventoryItem->item;
             if (item_get_type(item) == ITEM_TYPE_CONTAINER) {

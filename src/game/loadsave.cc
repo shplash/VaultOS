@@ -63,6 +63,34 @@
 
 namespace fallout {
 
+// C9: a save-map filename from SAVE.DAT must be a plain *.SAV basename.
+static bool loadsave_valid_sav_basename(const char* name)
+{
+    if (name == NULL) return false;
+    size_t length = strlen(name);
+    if (length < 5 || length > 15) return false;
+    if (strchr(name, '\\') != NULL || strchr(name, '/') != NULL || strstr(name, "..") != NULL) return false;
+    for (size_t i = 0; i + 4 < length; i++) {
+        char c = name[i];
+        bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+            || c == '_' || c == '-' || c == '$' || c == '#';
+        if (!ok) return false;
+    }
+    const char* ext = name + length - 4;
+    return ext[0] == '.'
+        && (ext[1] == 'S' || ext[1] == 's')
+        && (ext[2] == 'A' || ext[2] == 'a')
+        && (ext[3] == 'V' || ext[3] == 'v');
+}
+
+static bool loadsave_valid_basename(const char* name)
+{
+    if (name == NULL || name[0] == '\0' || strlen(name) > 64) return false;
+    if (strchr(name, '\\') != NULL || strchr(name, '/') != NULL || strstr(name, "..") != NULL) return false;
+    return true;
+}
+
+
 #define LOAD_SAVE_SIGNATURE "FALLOUT SAVE FILE"
 #define LOAD_SAVE_DESCRIPTION_LENGTH 30
 #define LOAD_SAVE_HANDLER_COUNT 27
@@ -430,7 +458,7 @@ void loadsave_request_slot(int slot)
 {
     // The launcher numbers its slots as the folders are numbered, one to ten,
     // and the game indexes them from zero: SLOT01 is the first.
-    requested_slot = slot - 1;
+    requested_slot = (slot >= 1 && slot <= LOADSAVE_SLOT_COUNT) ? slot - 1 : -1;
 }
 
 int loadsave_pending_slot(void)
@@ -481,7 +509,7 @@ static bool slot_directory(char* out, size_t size)
         return false;
     }
 
-    strcpy(out, path);
+    snprintf(out, size, "%s", path);
     return true;
 }
 
@@ -857,9 +885,9 @@ static int save_automatic(int slot, bool quiet)
 
             MessageListItem messageListItem;
             // Error saving game!
-            strcpy(str0, getmsg(&lsgame_msgfl, &messageListItem, 132));
+            snprintf(str0, sizeof(str0), "%s", getmsg(&lsgame_msgfl, &messageListItem, 132));
             // Unable to save game.
-            strcpy(str1, getmsg(&lsgame_msgfl, &messageListItem, 133));
+            snprintf(str1, sizeof(str1), "%s", getmsg(&lsgame_msgfl, &messageListItem, 133));
 
             const char* body[] = {
                 str1,
@@ -912,14 +940,14 @@ int SaveGame(int mode)
         gsound_play_sfx_file("iisxxxx1");
 
         // Error loading save game list!
-        strcpy(str0, getmsg(&lsgame_msgfl, &messageListItem, 106));
+        snprintf(str0, sizeof(str0), "%s", getmsg(&lsgame_msgfl, &messageListItem, 106));
         // Save game directory:
-        strcpy(str1, getmsg(&lsgame_msgfl, &messageListItem, 107));
+        snprintf(str1, sizeof(str1), "%s", getmsg(&lsgame_msgfl, &messageListItem, 107));
 
         snprintf(str2, sizeof(str2), "\"%s\\\"", "SAVEGAME");
 
         // TODO: Check.
-        strcpy(str2, getmsg(&lsgame_msgfl, &messageListItem, 108));
+        snprintf(str2, sizeof(str2), "%s", getmsg(&lsgame_msgfl, &messageListItem, 108));
 
         const char* body[] = {
             str1,
@@ -1186,9 +1214,9 @@ int SaveGame(int mode)
                 debug_printf("\nLOADSAVE: ** Error getting save file comment **\n");
 
                 // Error saving game!
-                strcpy(str0, getmsg(&lsgame_msgfl, &lsgmesg, 132));
+                snprintf(str0, sizeof(str0), "%s", getmsg(&lsgame_msgfl, &lsgmesg, 132));
                 // Unable to save game.
-                strcpy(str1, getmsg(&lsgame_msgfl, &lsgmesg, 133));
+                snprintf(str1, sizeof(str1), "%s", getmsg(&lsgame_msgfl, &lsgmesg, 133));
 
                 const char* body[1] = {
                     str1,
@@ -1204,9 +1232,9 @@ int SaveGame(int mode)
                     gsound_play_sfx_file("iisxxxx1");
 
                     // Error saving game!
-                    strcpy(str0, getmsg(&lsgame_msgfl, &lsgmesg, 132));
+                    snprintf(str0, sizeof(str0), "%s", getmsg(&lsgame_msgfl, &lsgmesg, 132));
                     // Unable to save game.
-                    strcpy(str1, getmsg(&lsgame_msgfl, &lsgmesg, 133));
+                    snprintf(str1, sizeof(str1), "%s", getmsg(&lsgame_msgfl, &lsgmesg, 133));
 
                     rc = -1;
 
@@ -1220,15 +1248,15 @@ int SaveGame(int mode)
                         gsound_play_sfx_file("iisxxxx1");
 
                         // Error loading save agme list!
-                        strcpy(str0, getmsg(&lsgame_msgfl, &lsgmesg, 106));
+                        snprintf(str0, sizeof(str0), "%s", getmsg(&lsgame_msgfl, &lsgmesg, 106));
                         // Save game directory:
-                        strcpy(str1, getmsg(&lsgame_msgfl, &lsgmesg, 107));
+                        snprintf(str1, sizeof(str1), "%s", getmsg(&lsgame_msgfl, &lsgmesg, 107));
 
                         snprintf(str2, sizeof(str2), "\"%s\\\"", "SAVEGAME");
 
                         char text[260];
                         // Doesn't exist or is corrupted.
-                        strcpy(text, getmsg(&lsgame_msgfl, &lsgmesg, 107));
+                        snprintf(text, sizeof(text), "%s", getmsg(&lsgame_msgfl, &lsgmesg, 107));
 
                         const char* body[2] = {
                             str1,
@@ -1472,7 +1500,7 @@ int LoadGame(int mode)
     // load screen: the same slot load the quick path uses, with the state that
     // screen has ready before it.
     const int requestedSlot = loadsave_take_pending_slot();
-    if (requestedSlot >= 0) {
+    if (requestedSlot >= 0 && requestedSlot < LOADSAVE_SLOT_COUNT) {
         if (!config_get_string(&game_config, GAME_CONFIG_SYSTEM_KEY, GAME_CONFIG_MASTER_PATCHES_KEY, &patches)) {
             debug_printf("\nLOADSAVE: Error reading patches config variable! Using default.\n");
             patches = emgpath;
@@ -1550,8 +1578,8 @@ int LoadGame(int mode)
 
         gmouse_set_cursor(MOUSE_CURSOR_ARROW);
         gsound_play_sfx_file("iisxxxx1");
-        strcpy(str0, getmsg(&lsgame_msgfl, &messageListItem, 134));
-        strcpy(str1, getmsg(&lsgame_msgfl, &messageListItem, 135));
+        snprintf(str0, sizeof(str0), "%s", getmsg(&lsgame_msgfl, &messageListItem, 134));
+        snprintf(str1, sizeof(str1), "%s", getmsg(&lsgame_msgfl, &messageListItem, 135));
         dialog_out(str0, body, 1, 169, 116, colorTable[32328], 0, colorTable[32328], DIALOG_BOX_LARGE);
 
         message_exit(&lsgame_msgfl);
@@ -1588,8 +1616,8 @@ int LoadGame(int mode)
         win_draw(lsgwin);
         renderPresent();
         gsound_play_sfx_file("iisxxxx1");
-        strcpy(str0, getmsg(&lsgame_msgfl, &lsgmesg, 106));
-        strcpy(str1, getmsg(&lsgame_msgfl, &lsgmesg, 107));
+        snprintf(str0, sizeof(str0), "%s", getmsg(&lsgame_msgfl, &lsgmesg, 106));
+        snprintf(str1, sizeof(str1), "%s", getmsg(&lsgame_msgfl, &lsgmesg, 107));
         snprintf(str2, sizeof(str2), "\"%s\\\"", "SAVEGAME");
         dialog_out(str0, body, 2, 169, 116, colorTable[32328], 0, colorTable[32328], DIALOG_BOX_LARGE);
         LSGameEnd(windowType);
@@ -1851,16 +1879,16 @@ int LoadGame(int mode)
             switch (LSstatus[slot_cursor]) {
             case SLOT_STATE_UNSUPPORTED_VERSION:
                 gsound_play_sfx_file("iisxxxx1");
-                strcpy(str0, getmsg(&lsgame_msgfl, &lsgmesg, 134));
-                strcpy(str1, getmsg(&lsgame_msgfl, &lsgmesg, 136));
-                strcpy(str2, getmsg(&lsgame_msgfl, &lsgmesg, 135));
+                snprintf(str0, sizeof(str0), "%s", getmsg(&lsgame_msgfl, &lsgmesg, 134));
+                snprintf(str1, sizeof(str1), "%s", getmsg(&lsgame_msgfl, &lsgmesg, 136));
+                snprintf(str2, sizeof(str2), "%s", getmsg(&lsgame_msgfl, &lsgmesg, 135));
                 dialog_out(str0, body, 2, 169, 116, colorTable[32328], 0, colorTable[32328], DIALOG_BOX_LARGE);
                 rc = -1;
                 break;
             case SLOT_STATE_ERROR:
                 gsound_play_sfx_file("iisxxxx1");
-                strcpy(str0, getmsg(&lsgame_msgfl, &lsgmesg, 134));
-                strcpy(str1, getmsg(&lsgame_msgfl, &lsgmesg, 136));
+                snprintf(str0, sizeof(str0), "%s", getmsg(&lsgame_msgfl, &lsgmesg, 134));
+                snprintf(str1, sizeof(str1), "%s", getmsg(&lsgame_msgfl, &lsgmesg, 136));
                 dialog_out(str0, body, 1, 169, 116, colorTable[32328], 0, colorTable[32328], DIALOG_BOX_LARGE);
                 rc = -1;
                 break;
@@ -1868,8 +1896,8 @@ int LoadGame(int mode)
                 if (LoadSlot(slot_cursor) == -1) {
                     gmouse_set_cursor(MOUSE_CURSOR_ARROW);
                     gsound_play_sfx_file("iisxxxx1");
-                    strcpy(str0, getmsg(&lsgame_msgfl, &lsgmesg, 134));
-                    strcpy(str1, getmsg(&lsgame_msgfl, &lsgmesg, 135));
+                    snprintf(str0, sizeof(str0), "%s", getmsg(&lsgame_msgfl, &lsgmesg, 134));
+                    snprintf(str1, sizeof(str1), "%s", getmsg(&lsgame_msgfl, &lsgmesg, 135));
                     dialog_out(str0, body, 1, 169, 116, colorTable[32328], 0, colorTable[32328], DIALOG_BOX_LARGE);
                     map_new_map();
                     game_user_wants_to_quit = 2;
@@ -2157,6 +2185,7 @@ static int SaveSlot()
     // The three automatic slots are written by their own saves, never by the save
     // window: the window's cursor cannot reach them, and this is the second lock
     // on the same door.
+    if (slot_cursor < 0 || slot_cursor >= LOADSAVE_SLOT_COUNT) return -1;
     if (!saving_automatic && !loadsave_slot_is_manual(slot_cursor)) {
         return -1;
     }
@@ -2178,7 +2207,7 @@ static int SaveSlot()
     }
 
     snprintf(gmpath, sizeof(gmpath), "%s\\%s%.2d\\", "SAVEGAME", "SLOT", slot_cursor + 1);
-    strcat(gmpath, "SAVE.DAT");
+    { size_t used = strlen(gmpath); snprintf(gmpath + used, sizeof(gmpath) - used, "SAVE.DAT"); }
 
     debug_printf("\nLOADSAVE: Save name: %s\n", gmpath);
 
@@ -2251,6 +2280,8 @@ int isLoadingGame()
 // 0x46FCCC
 static int LoadSlot(int slot)
 {
+    if (slot < 0 || slot >= LOADSAVE_SLOT_COUNT) return -1;
+    LSData[slot].description[sizeof(LSData[slot].description) - 1] = '\0';
     gmouse_set_cursor(MOUSE_CURSOR_WAIT_PLANET);
 
     if (isInCombat()) {
@@ -2272,7 +2303,7 @@ static int LoadSlot(int slot)
     slot_cursor = slot;
 
     snprintf(gmpath, sizeof(gmpath), "%s\\%s%.2d\\", "SAVEGAME", "SLOT", slot + 1);
-    strcat(gmpath, "SAVE.DAT");
+    { size_t used = strlen(gmpath); snprintf(gmpath + used, sizeof(gmpath) - used, "SAVE.DAT"); }
 
     LoadSaveSlotData* ptr = &(LSData[slot]);
     debug_printf("\nLOADSAVE: Load name: %s\n", ptr->description);
@@ -2349,6 +2380,7 @@ static void GetTimeDate(short* day, short* month, short* year, int* hour)
 // 0x46FF80
 static int SaveHeader(int slot)
 {
+    if (slot < 0 || slot >= LOADSAVE_SLOT_COUNT || flptr == NULL) return -1;
     ls_error_code = 4;
 
     LoadSaveSlotData* ptr = &(LSData[slot]);
@@ -2375,7 +2407,9 @@ static int SaveHeader(int slot)
     }
 
     char* characterName = critter_name(obj_dude);
-    strncpy(ptr->characterName, characterName, 32);
+    memset(ptr->characterName, 0, sizeof(ptr->characterName));
+    if (characterName != NULL) strncpy(ptr->characterName, characterName, sizeof(ptr->characterName) - 1);
+    ptr->description[sizeof(ptr->description) - 1] = '\0';
 
     if (db_fwrite(ptr->characterName, 32, 1, flptr) != 1) {
         return -1;
@@ -2431,10 +2465,12 @@ static int SaveHeader(int slot)
     }
 
     char mapName[128];
-    strcpy(mapName, map_data.name);
+    map_data.name[sizeof(map_data.name) - 1] = '\0';
+    snprintf(mapName, sizeof(mapName), "%s", map_data.name);
 
     char* v1 = strmfe(str, mapName, "sav");
-    strncpy(ptr->fileName, v1, 16);
+    memset(ptr->fileName, 0, sizeof(ptr->fileName));
+    if (v1 != NULL) strncpy(ptr->fileName, v1, sizeof(ptr->fileName) - 1);
     if (db_fwrite(ptr->fileName, 16, 1, flptr) != 1) {
         return -1;
     }
@@ -2458,6 +2494,7 @@ static int SaveHeader(int slot)
 // 0x470350
 static int LoadHeader(int slot)
 {
+    if (slot < 0 || slot >= LOADSAVE_SLOT_COUNT || flptr == NULL) return -1;
     ls_error_code = 3;
 
     LoadSaveSlotData* ptr = &(LSData[slot]);
@@ -2536,8 +2573,23 @@ static int LoadHeader(int slot)
         return -1;
     }
 
-    ls_error_code = 0;
+    // C8: fixed-width fields are not NUL-terminated in the file.
+    ptr->signature[sizeof(ptr->signature) - 1] = '\0';
+    ptr->characterName[sizeof(ptr->characterName) - 1] = '\0';
+    ptr->description[sizeof(ptr->description) - 1] = '\0';
+    ptr->fileName[sizeof(ptr->fileName) - 1] = '\0';
+    if (ptr->gameMonth < 1 || ptr->gameMonth > 12 || ptr->gameDay < 1 || ptr->gameDay > 31
+        || ptr->elevation < 0 || ptr->elevation >= ELEVATION_COUNT
+        || ptr->map < -1 || ptr->map >= MAP_COUNT) {
+        ls_error_code = 3;
+        return -1;
+    }
+    if (ptr->fileName[0] != '\0' && !loadsave_valid_sav_basename(ptr->fileName)) {
+        ls_error_code = 3;
+        return -1;
+    }
 
+    ls_error_code = 0;
     return 0;
 }
 
@@ -2593,7 +2645,8 @@ static void ShowSlotList(int a1)
         y += text_height();
         switch (LSstatus[index]) {
         case SLOT_STATE_OCCUPIED:
-            strcpy(str, LSData[index].description);
+            LSData[index].description[sizeof(LSData[index].description) - 1] = '\0';
+            snprintf(str, sizeof(str), "%s", LSData[index].description);
             break;
         case SLOT_STATE_EMPTY:
             // - EMPTY -
@@ -2622,6 +2675,7 @@ static void ShowSlotList(int a1)
 // 0x4708D4
 static void DrawInfoBox(int a1)
 {
+    if (a1 < 0 || a1 >= LOADSAVE_SLOT_COUNT) return;
     buf_to_buf(lsbmp[LOAD_SAVE_FRM_BACKGROUND] + LS_WINDOW_WIDTH * 254 + 396, 164, 60, LS_WINDOW_WIDTH, lsgbuf + LS_WINDOW_WIDTH * 254 + 396, 640);
 
     unsigned char* dest;
@@ -2639,7 +2693,10 @@ static void DrawInfoBox(int a1)
             int v6 = 25 * (v4 / 60 % 24);
             int time = 4 * v6 + minutes;
 
-            text = getmsg(&lsgame_msgfl, &lsgmesg, 116 + ptr->gameMonth);
+            int month = ptr->gameMonth;
+            if (month < 1) month = 1;
+            if (month > 12) month = 12;
+            text = getmsg(&lsgame_msgfl, &lsgmesg, 116 + month);
             snprintf(str, sizeof(str), "%.2d %s %.4d   %.4d", ptr->gameDay, text, ptr->gameYear, time);
 
             int v2 = text_height();
@@ -2647,13 +2704,17 @@ static void DrawInfoBox(int a1)
 
             const char* v22 = map_get_elev_idx(ptr->map, ptr->elevation);
             const char* v9 = map_get_short_name(ptr->map);
-            snprintf(str, sizeof(str), "%s %s", v9, v22);
+            snprintf(str, sizeof(str), "%s %s", v9 != NULL ? v9 : "", v22 != NULL ? v22 : "");
 
             int y = v2 + 3 + v2 + 256;
             short beginnings[WORD_WRAP_MAX_COUNT];
             short count;
             if (word_wrap(str, 164, beginnings, &count) == 0) {
+                if (count < 0) count = 0;
+                if (count > WORD_WRAP_MAX_COUNT) count = WORD_WRAP_MAX_COUNT;
                 for (int index = 0; index < count - 1; index += 1) {
+                    if (beginnings[index] < 0 || beginnings[index + 1] < beginnings[index]
+                        || beginnings[index + 1] > (short)strlen(str)) break;
                     char* beginning = str + beginnings[index];
                     char* ending = str + beginnings[index + 1];
                     char c = *ending;
@@ -2691,6 +2752,7 @@ static void DrawInfoBox(int a1)
 // 0x470C3C
 static int LoadTumbSlot(int a1)
 {
+    if (slot_cursor < 0 || slot_cursor >= LOADSAVE_SLOT_COUNT) return -1;
     DB_FILE* stream;
     int v2;
 
@@ -2726,6 +2788,7 @@ static int LoadTumbSlot(int a1)
 // 0x470D50
 static int GetComment(int a1)
 {
+    if (a1 < 0 || a1 >= LOADSAVE_SLOT_COUNT) return 0;
     // Maintain original position in original resolution, otherwise center it.
     int commentWindowX = screenGetWidth() != 640
         ? (screenGetWidth() - ginfo[LOAD_SAVE_FRM_BOX].width) / 2
@@ -2772,7 +2835,7 @@ static int GetComment(int a1)
     msg = getmsg(&lsgame_msgfl, &lsgmesg, 130);
 
     char title[260];
-    strcpy(title, msg);
+    snprintf(title, sizeof(title), "%s", msg != NULL ? msg : "");
 
     int width = text_width(title);
     text_to_buf(windowBuffer + ginfo[LOAD_SAVE_FRM_BOX].width * 7 + (ginfo[LOAD_SAVE_FRM_BOX].width - width) / 2,
@@ -2824,8 +2887,9 @@ static int GetComment(int a1)
     win_draw(window);
 
     char description[LOAD_SAVE_DESCRIPTION_LENGTH];
-    if (LSstatus[slot_cursor] == SLOT_STATE_OCCUPIED) {
-        strncpy(description, LSData[a1].description, LOAD_SAVE_DESCRIPTION_LENGTH);
+    if (slot_cursor >= 0 && slot_cursor < LOADSAVE_SLOT_COUNT && LSstatus[slot_cursor] == SLOT_STATE_OCCUPIED) {
+        LSData[a1].description[LOAD_SAVE_DESCRIPTION_LENGTH - 1] = '\0';
+        snprintf(description, sizeof(description), "%s", LSData[a1].description);
     } else {
         memset(description, '\0', LOAD_SAVE_DESCRIPTION_LENGTH);
     }
@@ -2833,8 +2897,7 @@ static int GetComment(int a1)
     int rc;
 
     if (get_input_str2(window, 507, 508, description, LOAD_SAVE_DESCRIPTION_LENGTH - 1, 24, 35, colorTable[992], lsbmp[LOAD_SAVE_FRM_BOX][ginfo[1].width * 35 + 24], 0) == 0) {
-        strncpy(LSData[a1].description, description, LOAD_SAVE_DESCRIPTION_LENGTH);
-        LSData[a1].description[LOAD_SAVE_DESCRIPTION_LENGTH - 1] = '\0';
+        snprintf(LSData[a1].description, LOAD_SAVE_DESCRIPTION_LENGTH, "%s", description);
         rc = 1;
     } else {
         rc = 0;
@@ -2852,12 +2915,13 @@ static int get_input_str2(int win, int doneKeyCode, int cancelKeyCode, char* des
     int windowWidth = win_width(win);
     int lineHeight = text_height();
     unsigned char* windowBuffer = win_get_buf(win);
-    if (maxLength > 255) {
-        maxLength = 255;
-    }
+    if (description == NULL || windowBuffer == NULL) return -1;
+    if (maxLength > 254) maxLength = 254;
+    if (maxLength < 0) maxLength = 0;
 
     char text[256];
-    strcpy(text, description);
+    snprintf(text, sizeof(text), "%s", description);
+    if ((int)strlen(text) > maxLength) text[maxLength] = '\0';
 
     int textLength = strlen(text);
     text[textLength] = ' ';
@@ -2945,8 +3009,11 @@ static int get_input_str2(int win, int doneKeyCode, int cancelKeyCode, char* des
     endTextInput();
 
     if (rc == 0) {
+        if (textLength < 0) textLength = 0;
+        if (textLength > maxLength) textLength = maxLength;
         text[textLength] = '\0';
-        strcpy(description, text);
+        // Caller buffer is at least maxLength+1 (description[30], max 29).
+        memcpy(description, text, (size_t)textLength + 1);
     }
 
     return rc;
@@ -2961,6 +3028,7 @@ static int DummyFunc(DB_FILE* stream)
 // 0x471448
 static int PrepLoad(DB_FILE* stream)
 {
+    if (slot_cursor < 0 || slot_cursor >= LOADSAVE_SLOT_COUNT) return -1;
     game_reset();
     map_data.name[0] = '\0';
     set_game_time(LSData[slot_cursor].gameTime);
@@ -2970,6 +3038,8 @@ static int PrepLoad(DB_FILE* stream)
 // 0x471474
 static int EndLoad(DB_FILE* stream)
 {
+    if (slot_cursor < 0 || slot_cursor >= LOADSAVE_SLOT_COUNT) return -1;
+    LSData[slot_cursor].characterName[sizeof(LSData[slot_cursor].characterName) - 1] = '\0';
     PlayCityMapMusic();
     critter_pc_set_name(LSData[slot_cursor].characterName);
     intface_redraw();
@@ -2994,9 +3064,11 @@ static int GameMap2Slot(DB_FILE* stream)
 
     snprintf(str0, sizeof(str0), "%s\\*.%s", "MAPS", "SAV");
 
+    if (slot_cursor < 0 || slot_cursor >= LOADSAVE_SLOT_COUNT) return -1;
     char** fileNameList;
     int fileNameListLength = db_get_file_list(str0, &fileNameList, NULL, 0);
-    if (fileNameListLength == -1) {
+    if (fileNameListLength < 0 || fileNameListLength > 1024) {
+        if (fileNameListLength >= 0) db_free_file_list(&fileNameList, NULL);
         return -1;
     }
 
@@ -3019,11 +3091,15 @@ static int GameMap2Slot(DB_FILE* stream)
 
     snprintf(gmpath, sizeof(gmpath), "%s\\%s\\%s%.2d\\", patches, "SAVEGAME", "SLOT", slot_cursor + 1);
     strmfe(str0, "AUTOMAP.DB", "SAV");
-    strcat(gmpath, str0);
+    { size_t used = strlen(gmpath); snprintf(gmpath + used, sizeof(gmpath) - used, "%s", str0); }
     compat_remove(gmpath);
 
     for (int index = 0; index < fileNameListLength; index += 1) {
         char* string = fileNameList[index];
+        if (!loadsave_valid_sav_basename(string)) {
+            db_free_file_list(&fileNameList, NULL);
+            return -1;
+        }
         if (db_fwrite(string, strlen(string) + 1, 1, stream) == -1) {
             db_free_file_list(&fileNameList, NULL);
             return -1;
@@ -3075,12 +3151,13 @@ static int GameMap2Slot(DB_FILE* stream)
 // 0x4717E0
 static int SlotMap2Game(DB_FILE* stream)
 {
+    if (stream == NULL || slot_cursor < 0 || slot_cursor >= LOADSAVE_SLOT_COUNT) return -1;
     int fileNameListLength;
     if (db_freadInt(stream, &fileNameListLength) == -1) {
         return -1;
     }
 
-    if (fileNameListLength == 0) {
+    if (fileNameListLength <= 0 || fileNameListLength > 1024) {
         return -1;
     }
 
@@ -3094,8 +3171,12 @@ static int SlotMap2Game(DB_FILE* stream)
 
     for (int index = 0; index < fileNameListLength; index += 1) {
         char fileName[COMPAT_MAX_PATH];
+        fileName[0] = '\0';
         if (mygets(fileName, stream) == -1) {
-            break;
+            return -1;
+        }
+        if (!loadsave_valid_sav_basename(fileName)) {
+            return -1; // C9: reject ..\..\X.SAV and friends
         }
 
         snprintf(str0, sizeof(str0), "%s\\%s%.2d\\%s", "SAVEGAME", "SLOT", slot_cursor + 1, fileName);
@@ -3146,28 +3227,22 @@ static int SlotMap2Game(DB_FILE* stream)
 // 0x471A44
 static int mygets(char* dest, DB_FILE* stream)
 {
-    int index = 14;
-    while (true) {
+    if (dest == NULL || stream == NULL) return -1;
+    // At most 15 chars + NUL; always terminate (C9).
+    for (int index = 0; index < 16; index++) {
         int c = db_fgetc(stream);
         if (c == -1) {
+            dest[index] = '\0';
             return -1;
         }
-
-        index -= 1;
-
-        *dest = c & 0xFF;
-        dest += 1;
-
-        if (index == -1 || c == '\0') {
-            break;
+        if (c == '\0') {
+            dest[index] = '\0';
+            return index == 0 ? -1 : 0;
         }
+        dest[index] = (char)(c & 0xFF);
     }
-
-    if (index == 0) {
-        return -1;
-    }
-
-    return 0;
+    dest[15] = '\0';
+    return -1; // no terminator within bound
 }
 
 // 0x471A88
@@ -3190,8 +3265,9 @@ static int copy_file(const char* a1, const char* a2)
         goto out;
     }
 
+    if (a1 == NULL || a2 == NULL) goto out;
     length = db_filelength(stream1);
-    if (length == -1) {
+    if (length < 0 || length > 256 * 1024 * 1024) {
         goto out;
     }
 
@@ -3261,7 +3337,9 @@ int MapDirErase(const char* relativePath, const char* extension)
         return -1;
     }
 
+    if (relativePath == NULL || extension == NULL) return -1;
     while (--fileListLength >= 0) {
+        if (!loadsave_valid_basename(fileList[fileListLength])) continue;
         snprintf(path, sizeof(path), "%s\\%s%s", patches, relativePath, fileList[fileListLength]);
         if (compat_remove(path) != 0) {
             db_free_file_list(&fileList, NULL);
@@ -3276,6 +3354,7 @@ int MapDirErase(const char* relativePath, const char* extension)
 // 0x471CFC
 int MapDirEraseFile(const char* a1, const char* a2)
 {
+    if (a1 == NULL || !loadsave_valid_basename(a2)) return -1;
     char path[COMPAT_MAX_PATH];
 
     snprintf(path, sizeof(path), "%s\\%s%s", patches, a1, a2);
@@ -3289,12 +3368,13 @@ int MapDirEraseFile(const char* a1, const char* a2)
 // 0x471D38
 static int SaveBackup()
 {
+    if (slot_cursor < 0 || slot_cursor >= LOADSAVE_SLOT_COUNT) return -1;
     debug_printf("\nLOADSAVE: Backing up save slot files..\n");
 
     snprintf(gmpath, sizeof(gmpath), "%s\\%s\\%s%.2d\\", patches, "SAVEGAME", "SLOT", slot_cursor + 1);
-    strcpy(str0, gmpath);
+    snprintf(str0, sizeof(str0), "%s", gmpath);
 
-    strcat(str0, "SAVE.DAT");
+    { size_t used = strlen(str0); if (used < sizeof(str0)) snprintf(str0 + used, sizeof(str0) - used, "%s", "SAVE.DAT"); }
 
     strmfe(str1, str0, "BAK");
 
@@ -3319,8 +3399,9 @@ static int SaveBackup()
 
     snprintf(gmpath, sizeof(gmpath), "%s\\%s\\%s%.2d\\", patches, "SAVEGAME", "SLOT", slot_cursor + 1);
     for (int index = fileListLength - 1; index >= 0; index--) {
-        strcpy(str0, gmpath);
-        strcat(str0, fileList[index]);
+        if (!loadsave_valid_basename(fileList[index])) continue;
+        snprintf(str0, sizeof(str0), "%s", gmpath);
+        { size_t used = strlen(str0); if (used < sizeof(str0)) snprintf(str0 + used, sizeof(str0) - used, "%s", fileList[index]); }
 
         strmfe(str1, str0, "BAK");
         if (compat_rename(str0, str1) != 0) {
@@ -3360,13 +3441,14 @@ static int SaveBackup()
 // 0x47200C
 static int RestoreSave()
 {
+    if (slot_cursor < 0 || slot_cursor >= LOADSAVE_SLOT_COUNT) return -1;
     debug_printf("\nLOADSAVE: Restoring save file backup...\n");
 
     EraseSave();
 
     snprintf(gmpath, sizeof(gmpath), "%s\\%s\\%s%.2d\\", patches, "SAVEGAME", "SLOT", slot_cursor + 1);
-    strcpy(str0, gmpath);
-    strcat(str0, "SAVE.DAT");
+    snprintf(str0, sizeof(str0), "%s", gmpath);
+    { size_t used = strlen(str0); if (used < sizeof(str0)) snprintf(str0 + used, sizeof(str0) - used, "%s", "SAVE.DAT"); }
     strmfe(str1, str0, "BAK");
     compat_remove(str0);
 
@@ -3393,8 +3475,9 @@ static int RestoreSave()
     snprintf(gmpath, sizeof(gmpath), "%s\\%s\\%s%.2d\\", patches, "SAVEGAME", "SLOT", slot_cursor + 1);
 
     for (int index = fileListLength - 1; index >= 0; index--) {
-        strcpy(str0, gmpath);
-        strcat(str0, fileList[index]);
+        if (!loadsave_valid_basename(fileList[index])) continue;
+        snprintf(str0, sizeof(str0), "%s", gmpath);
+        { size_t used = strlen(str0); if (used < sizeof(str0)) snprintf(str0 + used, sizeof(str0) - used, "%s", fileList[index]); }
         strmfe(str1, str0, "SAV");
         compat_remove(str1);
         if (compat_rename(str0, str1) != 0) {
@@ -3412,12 +3495,12 @@ static int RestoreSave()
 
     snprintf(gmpath, sizeof(gmpath), "%s\\%s\\%s%.2d\\", patches, "SAVEGAME", "SLOT", slot_cursor + 1);
     char* v1 = strmfe(str2, "AUTOMAP.DB", "BAK");
-    strcpy(str0, gmpath);
-    strcat(str0, v1);
+    snprintf(str0, sizeof(str0), "%s", gmpath);
+    { size_t used = strlen(str0); if (used < sizeof(str0)) snprintf(str0 + used, sizeof(str0) - used, "%s", v1); }
 
     char* v2 = strmfe(str2, "AUTOMAP.DB", "SAV");
-    strcpy(str1, gmpath);
-    strcat(str1, v2);
+    snprintf(str1, sizeof(str1), "%s", gmpath);
+    { size_t used = strlen(str1); if (used < sizeof(str1)) snprintf(str1 + used, sizeof(str1) - used, "%s", v2); }
 
     if (compat_rename(str0, str1) != 0) {
         EraseSave();
@@ -3450,11 +3533,12 @@ static int SaveObjDudeCid(DB_FILE* stream)
 // 0x472388
 static int EraseSave()
 {
+    if (slot_cursor < 0 || slot_cursor >= LOADSAVE_SLOT_COUNT) return -1;
     debug_printf("\nLOADSAVE: Erasing save(bad) slot...\n");
 
     snprintf(gmpath, sizeof(gmpath), "%s\\%s\\%s%.2d\\", patches, "SAVEGAME", "SLOT", slot_cursor + 1);
-    strcpy(str0, gmpath);
-    strcat(str0, "SAVE.DAT");
+    snprintf(str0, sizeof(str0), "%s", gmpath);
+    { size_t used = strlen(str0); if (used < sizeof(str0)) snprintf(str0 + used, sizeof(str0) - used, "%s", "SAVE.DAT"); }
     compat_remove(str0);
 
     snprintf(gmpath, sizeof(gmpath), "%s\\%s%.2d\\", "SAVEGAME", "SLOT", slot_cursor + 1);
@@ -3468,8 +3552,9 @@ static int EraseSave()
 
     snprintf(gmpath, sizeof(gmpath), "%s\\%s\\%s%.2d\\", patches, "SAVEGAME", "SLOT", slot_cursor + 1);
     for (int index = fileListLength - 1; index >= 0; index--) {
-        strcpy(str0, gmpath);
-        strcat(str0, fileList[index]);
+        if (!loadsave_valid_basename(fileList[index])) continue;
+        snprintf(str0, sizeof(str0), "%s", gmpath);
+        { size_t used = strlen(str0); if (used < sizeof(str0)) snprintf(str0 + used, sizeof(str0) - used, "%s", fileList[index]); }
         compat_remove(str0);
     }
 
@@ -3478,8 +3563,8 @@ static int EraseSave()
     snprintf(gmpath, sizeof(gmpath), "%s\\%s\\%s%.2d\\", patches, "SAVEGAME", "SLOT", slot_cursor + 1);
 
     char* v1 = strmfe(str1, "AUTOMAP.DB", "SAV");
-    strcpy(str0, gmpath);
-    strcat(str0, v1);
+    snprintf(str0, sizeof(str0), "%s", gmpath);
+    { size_t used = strlen(str0); if (used < sizeof(str0)) snprintf(str0 + used, sizeof(str0) - used, "%s", v1); }
 
     compat_remove(str0);
 

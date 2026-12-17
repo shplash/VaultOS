@@ -1,4 +1,5 @@
 #include "game/bmpdlog.h"
+#include "game/safe_text.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -699,7 +700,7 @@ int file_dialog(char* title, char** fileList, char* dest, int fileListLength, in
 
         if (keyCode == 500) {
             if (fileListLength != 0) {
-                strncpy(dest, fileList[selectedFileIndex + pageOffset], 16);
+                bounded_copy(dest, 17, (selectedFileIndex + pageOffset >= 0 && selectedFileIndex + pageOffset < fileListLength ? fileList[selectedFileIndex + pageOffset] : ""));
                 rc = 0;
             } else {
                 rc = 1;
@@ -711,7 +712,7 @@ int file_dialog(char* title, char** fileList, char* dest, int fileListLength, in
             int mouseY;
             mouse_get_position(&mouseX, &mouseY);
 
-            int selectedLine = (mouseY - y - FILE_DIALOG_FILE_LIST_Y) / text_height();
+            int selectedLine = (mouseY - y - FILE_DIALOG_FILE_LIST_Y) / (text_height() > 0 ? text_height() : 1);
             if (selectedLine - 1 < 0) {
                 selectedLine = 0;
             }
@@ -727,7 +728,7 @@ int file_dialog(char* title, char** fileList, char* dest, int fileListLength, in
             selectedFileIndex = selectedLine;
             if (selectedFileIndex == doubleClickSelectedFileIndex) {
                 gsound_play_sfx_file("ib1p1xx1");
-                strncpy(dest, fileList[selectedFileIndex + pageOffset], 16);
+                bounded_copy(dest, 17, (selectedFileIndex + pageOffset >= 0 && selectedFileIndex + pageOffset < fileListLength ? fileList[selectedFileIndex + pageOffset] : ""));
                 rc = 0;
             }
 
@@ -1076,6 +1077,7 @@ int save_file_dialog(char* title, char** fileList, char* dest, int fileListLengt
     char* pch = dest;
     while (*pch != '\0' && *pch != '.') {
         fileNameLength++;
+        pch++;
         if (fileNameLength >= 12) {
             break;
         }
@@ -1083,9 +1085,12 @@ int save_file_dialog(char* title, char** fileList, char* dest, int fileListLengt
     dest[fileNameLength] = '\0';
 
     char fileNameCopy[32];
-    strncpy(fileNameCopy, dest, 32);
+    bounded_copy(fileNameCopy, sizeof(fileNameCopy), dest);
 
-    int fileNameCopyLength = strlen(fileNameCopy);
+    int fileNameCopyLength = (int)strlen(fileNameCopy);
+    if (fileNameCopyLength > 30) {
+        fileNameCopyLength = 30;
+    }
     fileNameCopy[fileNameCopyLength + 1] = '\0';
     fileNameCopy[fileNameCopyLength] = ' ';
 
@@ -1136,7 +1141,7 @@ int save_file_dialog(char* title, char** fileList, char* dest, int fileListLengt
                 int mouseY;
                 mouse_get_position(&mouseX, &mouseY);
 
-                int selectedLine = (mouseY - y - FILE_DIALOG_FILE_LIST_Y) / text_height();
+                int selectedLine = (mouseY - y - FILE_DIALOG_FILE_LIST_Y) / (text_height() > 0 ? text_height() : 1);
                 if (selectedLine - 1 < 0) {
                     selectedLine = 0;
                 }
@@ -1152,7 +1157,7 @@ int save_file_dialog(char* title, char** fileList, char* dest, int fileListLengt
                 selectedFileIndex = selectedLine;
                 if (selectedFileIndex == doubleClickSelectedFileIndex) {
                     gsound_play_sfx_file("ib1p1xx1");
-                    strncpy(dest, fileList[selectedFileIndex + pageOffset], 16);
+                    bounded_copy(dest, 17, (selectedFileIndex + pageOffset >= 0 && selectedFileIndex + pageOffset < fileListLength ? fileList[selectedFileIndex + pageOffset] : ""));
 
                     int index;
                     for (index = 0; index < 12; index++) {
@@ -1166,7 +1171,7 @@ int save_file_dialog(char* title, char** fileList, char* dest, int fileListLengt
                 } else {
                     doubleClickSelectedFileIndex = selectedFileIndex;
                     buf_fill(fileNameBufferPtr, text_width(fileNameCopy), cursorHeight, backgroundWidth, 100);
-                    strncpy(fileNameCopy, fileList[selectedFileIndex + pageOffset], 16);
+                    bounded_copy(fileNameCopy, 17, (selectedFileIndex + pageOffset >= 0 && selectedFileIndex + pageOffset < fileListLength ? fileList[selectedFileIndex + pageOffset] : ""));
 
                     int index;
                     for (index = 0; index < 12; index++) {
@@ -1367,7 +1372,7 @@ int save_file_dialog(char* title, char** fileList, char* dest, int fileListLengt
     if (rc == 0) {
         if (fileNameCopyLength != 0) {
             fileNameCopy[fileNameCopyLength] = '\0';
-            strcpy(dest, fileNameCopy);
+            bounded_copy(dest, 512, fileNameCopy); // callers pass 512-byte buffers
         } else {
             rc = 1;
         }

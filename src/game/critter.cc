@@ -214,8 +214,9 @@ char* critter_name(Object* critter)
 // 0x427A48
 int critter_pc_set_name(const char* name)
 {
-    if (strlen(name) <= DUDE_NAME_MAX_LENGTH) {
+    if (name != NULL && strlen(name) < DUDE_NAME_MAX_LENGTH) {
         strncpy(pc_name, name, DUDE_NAME_MAX_LENGTH);
+        pc_name[DUDE_NAME_MAX_LENGTH - 1] = '\0';
         return 0;
     }
 
@@ -921,7 +922,11 @@ int pc_load_data(const char* path)
         return -1;
     }
 
-    db_fread(pc_name, DUDE_NAME_MAX_LENGTH, 1, stream);
+    if (db_fread(pc_name, DUDE_NAME_MAX_LENGTH, 1, stream) != 1) {
+        db_fclose(stream);
+        return -1;
+    }
+    pc_name[DUDE_NAME_MAX_LENGTH - 1] = '\0';
 
     if (skill_load(stream) == -1) {
         db_fclose(stream);

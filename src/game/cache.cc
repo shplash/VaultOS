@@ -31,6 +31,9 @@ static int lock_sound_ticker = 0;
 // 0x41E9C0
 bool cache_init(Cache* cache, CacheSizeProc* sizeProc, CacheReadProc* readProc, CacheFreeProc* freeProc, int maxSize)
 {
+    if (cache == NULL || sizeProc == NULL || readProc == NULL || freeProc == NULL || maxSize <= 0) {
+        return false;
+    }
     if (!heap_init(&(cache->heap), maxSize)) {
         return false;
     }
@@ -274,9 +277,11 @@ int cache_create_list(Cache* cache, unsigned int a2, int** tagsPtr, int* tagsLen
     }
 
     *tagsLengthPtr = 0;
+    *tagsPtr = NULL;
 
     switch (a2) {
     case CACHE_LIST_REQUEST_TYPE_ALL_ITEMS:
+        if (cache->entriesLength == 0) return 1;
         *tagsPtr = (int*)mem_malloc(sizeof(*tagsPtr) * cache->entriesLength);
         if (*tagsPtr == NULL) {
             return 0;
@@ -296,6 +301,7 @@ int cache_create_list(Cache* cache, unsigned int a2, int** tagsPtr, int* tagsLen
             }
         }
 
+        if (*tagsLengthPtr == 0) return 1;
         *tagsPtr = (int*)mem_malloc(sizeof(*tagsPtr) * (*tagsLengthPtr));
         if (*tagsPtr == NULL) {
             return 0;
@@ -318,6 +324,7 @@ int cache_create_list(Cache* cache, unsigned int a2, int** tagsPtr, int* tagsLen
             }
         }
 
+        if (*tagsLengthPtr == 0) return 1;
         *tagsPtr = (int*)mem_malloc(sizeof(*tagsPtr) * (*tagsLengthPtr));
         if (*tagsPtr == NULL) {
             return 0;
@@ -367,9 +374,10 @@ static bool cache_add(Cache* cache, int key, int* indexPtr)
         return 0;
     }
 
+    bool heapLocked = false;
     do {
-        int size;
-        if (cache->sizeProc(key, &size) != 0) {
+        int size = 0;
+        if (cache->sizeProc(key, &size) != 0 || size <= 0 || size > cache->maxSize) {
             break;
         }
 
@@ -414,12 +422,14 @@ static bool cache_add(Cache* cache, int key, int* indexPtr)
             if (!heap_lock(&(cache->heap), cacheEntry->heapHandleIndex, &(cacheEntry->data))) {
                 break;
             }
+            heapLocked = true;
 
-            if (cache->readProc(key, &size, cacheEntry->data) != 0) {
+            if (cache->readProc(key, &size, cacheEntry->data) != 0 || size <= 0) {
                 break;
             }
 
             heap_unlock(&(cache->heap), cacheEntry->heapHandleIndex);
+            heapLocked = false;
 
             cacheEntry->size = size;
             cacheEntry->key = key;
@@ -446,7 +456,10 @@ static bool cache_add(Cache* cache, int key, int* indexPtr)
             return true;
         } while (0);
 
-        heap_unlock(&(cache->heap), cacheEntry->heapHandleIndex);
+        if (heapLocked) {
+            heap_unlock(&(cache->heap), cacheEntry->heapHandleIndex);
+            heapLocked = false;
+        }
     } while (0);
 
     // NOTE: Uninline.
@@ -458,6 +471,9 @@ static bool cache_add(Cache* cache, int key, int* indexPtr)
 // 0x41F2E8
 static bool cache_insert(Cache* cache, CacheEntry* cacheEntry, int index)
 {
+    if (cache == NULL || cacheEntry == NULL || index < 0 || index > cache->entriesLength) {
+        return false;
+    }
     // Ensure cache have enough space for new entry.
     if (cache->entriesLength == cache->entriesCapacity - 1) {
         if (!cache_resize_array(cache, cache->entriesCapacity + CACHE_ENTRIES_GROW_CAPACITY)) {
@@ -489,43 +505,31 @@ static int cache_find(Cache* cache, int key, int* indexPtr)
         return 3;
     }
 
-    int r = length - 1;
-    int l = 0;
-    int mid;
-    int cmp;
-
-    do {
-        mid = (l + r) / 2;
-
-        cmp = key - cache->entries[mid]->key;
-        if (cmp == 0) {
-            *indexPtr = mid;
-            return 2;
-        }
-
-        if (cmp > 0) {
-            l = l + 1;
+    // Standard lower_bound; relational compare avoids signed overflow (C14).
+    int lo = 0;
+    int hi = length;
+    while (lo < hi) {
+        int mid = lo + (hi - lo) / 2;
+        if (cache->entries[mid]->key < key) {
+            lo = mid + 1;
         } else {
-            r = r - 1;
+            hi = mid;
         }
-    } while (r >= l);
-
-    if (cmp < 0) {
-        *indexPtr = mid;
-    } else {
-        *indexPtr = mid + 1;
     }
-
+    *indexPtr = lo;
+    if (lo < length && cache->entries[lo]->key == key) {
+        return 2;
+    }
     return 3;
 }
 
 // 0x41F3C0
 static int cache_create_item(CacheEntry** cacheEntryPtr)
 {
+    if (cacheEntryPtr == NULL) return 0;
     *cacheEntryPtr = (CacheEntry*)mem_malloc(sizeof(**cacheEntryPtr));
 
-    // FIXME: Wrong check, should be *cacheEntryPtr != NULL.
-    if (cacheEntryPtr != NULL) {
+    if (*cacheEntryPtr != NULL) {
         // NOTE: Uninline.
         return cache_init_item(*cacheEntryPtr);
     }
@@ -536,6 +540,7 @@ static int cache_create_item(CacheEntry** cacheEntryPtr)
 // 0x41F408
 static bool cache_init_item(CacheEntry* cacheEntry)
 {
+    if (cacheEntry == NULL) return false;
     cacheEntry->key = 0;
     cacheEntry->size = 0;
     cacheEntry->data = NULL;
@@ -549,7 +554,8 @@ static bool cache_init_item(CacheEntry* cacheEntry)
 // 0x41F440
 static bool cache_destroy_item(Cache* cache, CacheEntry* cacheEntry)
 {
-    if (cacheEntry->data != NULL) {
+    if (cacheEntry == NULL) return false;
+    if (cache != NULL && cacheEntry->data != NULL) {
         heap_deallocate(&(cache->heap), &(cacheEntry->heapHandleIndex));
     }
 
@@ -717,7 +723,7 @@ static bool cache_purge(Cache* cache)
 // 0x41F740
 static bool cache_resize_array(Cache* cache, int newCapacity)
 {
-    if (newCapacity < cache->entriesLength) {
+    if (cache == NULL || newCapacity < 0 || newCapacity > 10000000 || newCapacity < cache->entriesLength) {
         return false;
     }
 

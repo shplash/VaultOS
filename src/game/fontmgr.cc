@@ -164,7 +164,28 @@ static int FMLoadFont(int font_index)
         swapInt32(&(glyph->offset));
     }
 
+    if (fileSize < 2060) {
+        db_fclose(stream);
+        return -1;
+    }
+
     int glyphDataSize = fileSize - 2060;
+
+    // Crafted .aaf glyphs must stay inside the glyph data block and the
+    // line height must be positive (it is a divisor/offset elsewhere).
+    if (fontDescriptor->maxHeight <= 0 || fontDescriptor->maxHeight > 256) {
+        db_fclose(stream);
+        return -1;
+    }
+    for (int index = 0; index < 256; index++) {
+        InterfaceFontGlyph* glyph = &(fontDescriptor->glyphs[index]);
+        long long glyphEnd = (long long)glyph->offset + (long long)glyph->width * glyph->height;
+        if (glyph->width < 0 || glyph->width > 256 || glyph->height < 0 || glyph->height > fontDescriptor->maxHeight
+            || glyph->offset < 0 || glyphEnd > glyphDataSize) {
+            db_fclose(stream);
+            return -1;
+        }
+    }
 
     fontDescriptor->data = (unsigned char*)mymalloc(glyphDataSize, __FILE__, __LINE__); // FONTMGR.C, 259
     if (fontDescriptor->data == NULL) {
@@ -191,6 +212,10 @@ void FMtext_font(int font)
     }
 
     font -= 100;
+
+    if (font < 0 || font >= INTERFACE_FONT_MAX) {
+        return;
+    }
 
     if (gFontCache[font].data != NULL) {
         gCurrentFontNum = font;
@@ -245,7 +270,7 @@ int FMtext_char_width(char c)
     if (c == ' ') {
         width = gCurrentFont->wordSpacing;
     } else {
-        width = gCurrentFont->glyphs[c].width;
+        width = gCurrentFont->glyphs[(unsigned char)c].width;
     }
 
     return width;

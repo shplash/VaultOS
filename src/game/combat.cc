@@ -1,4 +1,5 @@
 #include "game/combat.h"
+#include "game/safe_text.h"
 
 #include <limits.h>
 #include <stdio.h>
@@ -74,7 +75,7 @@ static void check_for_death(Object* a1, int a2, int* a3);
 static void set_new_results(Object* a1, int a2);
 static void damage_object(Object* obj, int damage, bool animated, bool a4);
 static void combat_display_hit(char* dest, size_t size, Object* critter_obj, int damage);
-static void combat_display_flags(char* a1, int flags, Object* a3);
+static void combat_display_flags(char* dest, size_t destSize, int flags, Object* critter);
 static void combat_standup(Object* a1);
 static void print_tohit(unsigned char* dest, int dest_pitch, int a3);
 static char* combat_get_loc_name(Object* critter, int hitLocation);
@@ -1657,6 +1658,10 @@ int combat_load(DB_FILE* stream)
     if (db_freadInt32(stream, &list_noncom) == -1) return -1;
     if (db_freadInt32(stream, &list_total) == -1) return -1;
 
+    if (list_com < 0 || list_noncom < 0 || list_total < 0 || list_com > list_total || list_noncom != list_total - list_com) {
+        return -1;
+    }
+
     if (obj_create_list(-1, map_elevation, OBJ_TYPE_CRITTER, &combat_list) != list_total) {
         obj_delete_list(combat_list);
         return -1;
@@ -1941,7 +1946,7 @@ void combat_give_exps(int exp_points)
         return;
     }
 
-    snprintf(text, sizeof(text), format.text, prefix.text, exp_points);
+    format_message(text, sizeof(text), format.text, { MessageArg(prefix.text), MessageArg(exp_points) });
     display_print(text);
 }
 
@@ -3816,7 +3821,7 @@ void combat_display(Attack* attack)
     // You (player)
     messageListItem.num = 506;
     if (message_search(&combat_message_file, &messageListItem)) {
-        strcpy(you, messageListItem.text);
+        bounded_copy(you, sizeof(you), messageListItem.text);
     }
 
     int baseMessageId;
@@ -3843,14 +3848,14 @@ void combat_display(Attack* attack)
                 // 708 (female) - Oops! %s was hit instead of you!
                 messageListItem.num = baseMessageId + 8;
                 if (message_search(&combat_message_file, &messageListItem)) {
-                    snprintf(text, sizeof(text), messageListItem.text, mainCritterName);
+                    format_message(text, sizeof(text), messageListItem.text, { MessageArg(mainCritterName) });
                 }
             } else {
                 // 509 (player) - Oops! %s were hit instead of %s!
                 const char* name = object_name(attack->oops);
                 messageListItem.num = baseMessageId + 9;
                 if (message_search(&combat_message_file, &messageListItem)) {
-                    snprintf(text, sizeof(text), messageListItem.text, mainCritterName, name);
+                    format_message(text, sizeof(text), messageListItem.text, { MessageArg(mainCritterName), MessageArg(name) });
                 }
             }
         } else {
@@ -3859,7 +3864,7 @@ void combat_display(Attack* attack)
                 messageListItem.num = 515;
 
                 if (message_search(&combat_message_file, &messageListItem)) {
-                    snprintf(text, sizeof(text), messageListItem.text, you);
+                    format_message(text, sizeof(text), messageListItem.text, { MessageArg(you) });
                 }
             } else {
                 const char* name = object_name(attack->attacker);
@@ -3872,12 +3877,12 @@ void combat_display(Attack* attack)
                 }
 
                 if (message_search(&combat_message_file, &messageListItem)) {
-                    snprintf(text, sizeof(text), messageListItem.text, name);
+                    format_message(text, sizeof(text), messageListItem.text, { MessageArg(name) });
                 }
             }
         }
 
-        strcat(text, ".");
+        bounded_append(text, sizeof(text), ".");
 
         display_print(text);
     }
@@ -3906,9 +3911,9 @@ void combat_display(Attack* attack)
 
                         if (message_search(&combat_message_file, &messageListItem)) {
                             if (attack->defenderDamage <= 1) {
-                                snprintf(text, sizeof(text), messageListItem.text, mainCritterName);
+                                format_message(text, sizeof(text), messageListItem.text, { MessageArg(mainCritterName) });
                             } else {
-                                snprintf(text, sizeof(text), messageListItem.text, mainCritterName, attack->defenderDamage);
+                                format_message(text, sizeof(text), messageListItem.text, { MessageArg(mainCritterName), MessageArg(attack->defenderDamage) });
                             }
                         }
                     } else {
@@ -3951,9 +3956,9 @@ void combat_display(Attack* attack)
 
                         if (message_search(&combat_message_file, &messageListItem)) {
                             if (attack->defenderDamage <= 1) {
-                                snprintf(text, sizeof(text), messageListItem.text, mainCritterName, hitLocationName);
+                                format_message(text, sizeof(text), messageListItem.text, { MessageArg(mainCritterName), MessageArg(hitLocationName) });
                             } else {
-                                snprintf(text, sizeof(text), messageListItem.text, mainCritterName, hitLocationName, attack->defenderDamage);
+                                format_message(text, sizeof(text), messageListItem.text, { MessageArg(mainCritterName), MessageArg(hitLocationName), MessageArg(attack->defenderDamage) });
                             }
                         }
                     }
@@ -3965,11 +3970,11 @@ void combat_display(Attack* attack)
                 if (combatMessages == 1 && (attack->attackerFlags & DAM_CRITICAL) != 0 && attack->criticalMessageId != -1) {
                     messageListItem.num = attack->criticalMessageId;
                     if (message_search(&combat_message_file, &messageListItem)) {
-                        strcat(text, messageListItem.text);
+                        bounded_append(text, sizeof(text), messageListItem.text);
                     }
 
                     if ((attack->defenderFlags & DAM_DEAD) != 0) {
-                        strcat(text, ".");
+                        bounded_append(text, sizeof(text), ".");
                         display_print(text);
 
                         if (attack->defender == obj_dude) {
@@ -3995,10 +4000,10 @@ void combat_display(Attack* attack)
                         }
                     }
                 } else {
-                    combat_display_flags(text, attack->defenderFlags, attack->defender);
+                    combat_display_flags(text, sizeof(text), attack->defenderFlags, attack->defender);
                 }
 
-                strcat(text, ".");
+                bounded_append(text, sizeof(text), ".");
 
                 display_print(text);
             }
@@ -4029,15 +4034,15 @@ void combat_display(Attack* attack)
 
             if (message_search(&combat_message_file, &messageListItem)) {
                 if (attack->attackerDamage <= 1) {
-                    snprintf(text, sizeof(text), messageListItem.text, mainCritterName);
+                    format_message(text, sizeof(text), messageListItem.text, { MessageArg(mainCritterName) });
                 } else {
-                    snprintf(text, sizeof(text), messageListItem.text, mainCritterName, attack->attackerDamage);
+                    format_message(text, sizeof(text), messageListItem.text, { MessageArg(mainCritterName), MessageArg(attack->attackerDamage) });
                 }
             }
 
-            combat_display_flags(text, attack->attackerFlags, attack->attacker);
+            combat_display_flags(text, sizeof(text), attack->attackerFlags, attack->attacker);
 
-            strcat(text, ".");
+            bounded_append(text, sizeof(text), ".");
 
             display_print(text);
         }
@@ -4045,8 +4050,8 @@ void combat_display(Attack* attack)
         if ((attack->attackerFlags & DAM_HIT) != 0 || (attack->attackerFlags & DAM_CRITICAL) == 0) {
             if (attack->attackerDamage > 0) {
                 combat_display_hit(text, sizeof(text), attack->attacker, attack->attackerDamage);
-                combat_display_flags(text, attack->attackerFlags, attack->attacker);
-                strcat(text, ".");
+                combat_display_flags(text, sizeof(text), attack->attackerFlags, attack->attacker);
+                bounded_append(text, sizeof(text), ".");
                 display_print(text);
             }
         }
@@ -4056,8 +4061,8 @@ void combat_display(Attack* attack)
         Object* critter = attack->extras[index];
         if ((critter->data.critter.combat.results & DAM_DEAD) == 0) {
             combat_display_hit(text, sizeof(text), critter, attack->extrasDamage[index]);
-            combat_display_flags(text, attack->extrasFlags[index], critter);
-            strcat(text, ".");
+            combat_display_flags(text, sizeof(text), attack->extrasFlags[index], critter);
+            bounded_append(text, sizeof(text), ".");
 
             display_print(text);
         }
@@ -4080,7 +4085,7 @@ static void combat_display_hit(char* dest, size_t size, Object* critter, int dam
         // 506 - You
         messageListItem.num = messageId + 6;
         if (message_search(&combat_message_file, &messageListItem)) {
-            strcpy(text, messageListItem.text);
+            bounded_copy(text, sizeof(text), messageListItem.text);
         }
 
         name = text;
@@ -4112,15 +4117,15 @@ static void combat_display_hit(char* dest, size_t size, Object* critter, int dam
     messageListItem.num = messageId;
     if (message_search(&combat_message_file, &messageListItem)) {
         if (damage <= 1) {
-            snprintf(dest, size, messageListItem.text, name);
+            format_message(dest, size, messageListItem.text, { MessageArg(name) });
         } else {
-            snprintf(dest, size, messageListItem.text, name, damage);
+            format_message(dest, size, messageListItem.text, { MessageArg(name), MessageArg(damage) });
         }
     }
 }
 
 // 0x4231D0
-static void combat_display_flags(char* dest, int flags, Object* critter)
+static void combat_display_flags(char* dest, size_t destSize, int flags, Object* critter)
 {
     MessageListItem messageListItem;
 
@@ -4143,13 +4148,13 @@ static void combat_display_flags(char* dest, int flags, Object* critter)
         // " and "
         messageListItem.num = 108;
         if (message_search(&combat_message_file, &messageListItem)) {
-            strcat(dest, messageListItem.text);
+            bounded_append(dest, destSize, messageListItem.text);
         }
 
         // were killed
         messageListItem.num = num + 7;
         if (message_search(&combat_message_file, &messageListItem)) {
-            strcat(dest, messageListItem.text);
+            bounded_append(dest, destSize, messageListItem.text);
         }
 
         return;
@@ -4167,23 +4172,23 @@ static void combat_display_flags(char* dest, int flags, Object* critter)
 
     if (flagsListLength != 0) {
         for (int index = 0; index < flagsListLength - 1; index++) {
-            strcat(dest, ", ");
+            bounded_append(dest, destSize, ", ");
 
             messageListItem.num = num + flagsList[index];
             if (message_search(&combat_message_file, &messageListItem)) {
-                strcat(dest, messageListItem.text);
+                bounded_append(dest, destSize, messageListItem.text);
             }
         }
 
         // " and "
         messageListItem.num = 108;
         if (message_search(&combat_message_file, &messageListItem)) {
-            strcat(dest, messageListItem.text);
+            bounded_append(dest, destSize, messageListItem.text);
         }
 
         messageListItem.num = num + flagsList[flagsListLength - 1];
         if (message_search(&combat_message_file, &messageListItem)) {
-            strcat(dest, messageListItem.text);
+            bounded_append(dest, destSize, messageListItem.text);
         }
     }
 }
@@ -4716,7 +4721,7 @@ void combat_attack_this(Object* a1)
         messageListItem.num = 100; // You need %d action points.
         if (message_search(&combat_message_file, &messageListItem)) {
             int actionPointsRequired = item_w_mp_cost(obj_dude, hitMode, aiming);
-            snprintf(formattedText, sizeof(formattedText), messageListItem.text, actionPointsRequired);
+            format_message(formattedText, sizeof(formattedText), messageListItem.text, { MessageArg(actionPointsRequired) });
             display_print(formattedText);
         }
         return;

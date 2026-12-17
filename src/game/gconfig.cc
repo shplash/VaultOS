@@ -120,13 +120,19 @@ bool gconfig_init(bool isMapper, int argc, char** argv)
     }
 
     // Make `fallout.cfg` file path.
+    if (argc <= 0 || argv == NULL || argv[0] == NULL) {
+        snprintf(gconfig_file_name, sizeof(gconfig_file_name), "%s", GAME_CONFIG_FILE_NAME);
+        config_load(&game_config, gconfig_file_name, false);
+        gconfig_initialized = true;
+        return true;
+    }
     sep = strrchr(argv[0], '\\');
     if (sep != NULL) {
         *sep = '\0';
         snprintf(gconfig_file_name, sizeof(gconfig_file_name), "%s\\%s", argv[0], GAME_CONFIG_FILE_NAME);
         *sep = '\\';
     } else {
-        strcpy(gconfig_file_name, GAME_CONFIG_FILE_NAME);
+        snprintf(gconfig_file_name, sizeof(gconfig_file_name), "%s", GAME_CONFIG_FILE_NAME);
     }
 
     // Read contents of `fallout.cfg` into config. The values from the file
