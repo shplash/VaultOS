@@ -101,15 +101,15 @@ static int numTextRegions;
 // 0x4A10E0
 static void deleteChar(char* string, int pos, int length)
 {
-    if (length > pos) {
-        memcpy(string + pos, string + pos + 1, length - pos);
+    if (string != NULL && pos >= 0 && length > pos) {
+        memmove(string + pos, string + pos + 1, length - pos);
     }
 }
 
 // 0x4A1108
 static void insertChar(char* string, char ch, int pos, int length)
 {
-    if (length >= pos) {
+    if (string != NULL && pos >= 0 && length >= pos) {
         if (length > pos) {
             memmove(string + pos + 1, string + pos, length - pos);
         }
@@ -130,7 +130,8 @@ int win_add_text_input_region(int textRegionId, char* text, int a3, int a4)
     int oldFont;
     int btn;
 
-    if (textRegionId <= 0 || textRegionId > numTextRegions) {
+    if (text == NULL || textRegions == NULL
+        || textRegionId <= 0 || textRegionId > numTextRegions) {
         return 0;
     }
 
@@ -152,6 +153,7 @@ int win_add_text_input_region(int textRegionId, char* text, int a3, int a4)
         }
         numTextInputRegions++;
     }
+    memset(&(textInputRegions[textInputRegionIndex]), 0, sizeof(TextInputRegion));
 
     textInputRegions[textInputRegionIndex].field_28 = a4;
     textInputRegions[textInputRegionIndex].textRegionId = textRegionId;
@@ -179,7 +181,9 @@ int win_add_text_input_region(int textRegionId, char* text, int a3, int a4)
         NULL,
         NULL,
         0);
-    win_register_button_func(btn, NULL, NULL, NULL, textInputRegionDispatch);
+    if (btn != -1) {
+        win_register_button_func(btn, NULL, NULL, NULL, textInputRegionDispatch);
+    }
 
     // NOTE: Uninline.
     win_print_text_region(textRegionId, text);
@@ -194,6 +198,11 @@ int win_add_text_input_region(int textRegionId, char* text, int a3, int a4)
 // 0x4A1EE8
 void windowSelectTextInputRegion(int textInputRegionId)
 {
+    if (textInputRegions == NULL || textInputRegionId < 1
+        || textInputRegionId > numTextInputRegions
+        || textInputRegions[textInputRegionId - 1].isUsed == 0) {
+        return;
+    }
     textInputRegionDispatch(textInputRegions[textInputRegionId - 1].btn, textInputRegionId | 0x400);
 }
 
@@ -202,8 +211,14 @@ int win_delete_all_text_input_regions(int win)
 {
     int index;
 
+    if (textInputRegions == NULL || textRegions == NULL) {
+        return 1;
+    }
     for (index = 0; index < numTextInputRegions; index++) {
-        if (textRegions[textInputRegions[index].textRegionId - 1].win == win) {
+        int textRegionId = textInputRegions[index].textRegionId;
+        if (textInputRegions[index].isUsed != 0
+            && textRegionId >= 1 && textRegionId <= numTextRegions
+            && textRegions[textRegionId - 1].win == win) {
             win_delete_text_input_region(index + 1);
         }
     }
@@ -223,8 +238,10 @@ int win_delete_text_input_region(int textInputRegionId)
                 textInputRegions[textInputRegionIndex].deleteFunc(textInputRegions[textInputRegionIndex].text, textInputRegions[textInputRegionIndex].deleteFuncUserData);
             }
 
-            // NOTE: Uninline.
-            win_delete_text_region(textInputRegions[textInputRegionIndex].textRegionId);
+            int textRegionId = textInputRegions[textInputRegionIndex].textRegionId;
+            textInputRegions[textInputRegionIndex].isUsed = 0;
+            textInputRegions[textInputRegionIndex].deleteFunc = NULL;
+            win_delete_text_region(textRegionId);
 
             return 1;
         }
@@ -253,6 +270,12 @@ int win_set_text_input_delete_func(int textInputRegionId, TextInputRegionDeleteF
 // 0x4A2048
 int win_add_text_region(int win, int x, int y, int width, int font, int textAlignment, int textFlags, int backgroundColor)
 {
+    if (width < 0) {
+        width = 0;
+    }
+    if (numTextRegions >= 10000) {
+        return 0;
+    }
     int textRegionIndex;
     int oldFont;
     int height;
@@ -271,6 +294,7 @@ int win_add_text_region(int win, int x, int y, int width, int font, int textAlig
         }
         numTextRegions++;
     }
+    memset(&(textRegions[textRegionIndex]), 0, sizeof(TextRegion));
 
     oldFont = text_curr();
     text_font(font);
@@ -301,11 +325,14 @@ int win_add_text_region(int win, int x, int y, int width, int font, int textAlig
 // 0x4A2174
 int win_print_text_region(int textRegionId, char* string)
 {
+    if (string == NULL || textRegions == NULL) {
+        return 0;
+    }
     int textRegionIndex;
     int oldFont;
 
     textRegionIndex = textRegionId - 1;
-    if (textRegionIndex >= 0 && textRegionIndex <= numTextRegions) {
+    if (textRegionIndex >= 0 && textRegionIndex < numTextRegions) {
         if (textRegions[textRegionIndex].isUsed != 0) {
             oldFont = text_curr();
             text_font(textRegions[textRegionIndex].font);
@@ -339,11 +366,17 @@ int win_print_text_region(int textRegionId, char* string)
 // 0x4A2254
 int win_print_substr_region(int textRegionId, char* string, int stringLength)
 {
+    if (string == NULL || textRegions == NULL || stringLength < 0) {
+        return 0;
+    }
+    if (stringLength > (int)strlen(string)) {
+        stringLength = strlen(string);
+    }
     int textRegionIndex;
     int oldFont;
 
     textRegionIndex = textRegionId - 1;
-    if (textRegionIndex >= 0 && textRegionIndex <= numTextRegions) {
+    if (textRegionIndex >= 0 && textRegionIndex < numTextRegions) {
         if (textRegions[textRegionIndex].isUsed != 0) {
             oldFont = text_curr();
             text_font(textRegions[textRegionIndex].font);
@@ -377,11 +410,14 @@ int win_print_substr_region(int textRegionId, char* string, int stringLength)
 // 0x4A2324
 int win_update_text_region(int textRegionId)
 {
+    if (textRegions == NULL) {
+        return 0;
+    }
     int textRegionIndex;
     Rect rect;
 
     textRegionIndex = textRegionId - 1;
-    if (textRegionIndex >= 0 && textRegionIndex <= numTextRegions) {
+    if (textRegionIndex >= 0 && textRegionIndex < numTextRegions) {
         if (textRegions[textRegionIndex].isUsed != 0) {
             rect.ulx = textRegions[textRegionIndex].x;
             rect.uly = textRegions[textRegionIndex].y;
@@ -398,10 +434,13 @@ int win_update_text_region(int textRegionId)
 // 0x4A23A4
 int win_delete_text_region(int textRegionId)
 {
+    if (textRegions == NULL) {
+        return 0;
+    }
     int textRegionIndex;
 
     textRegionIndex = textRegionId - 1;
-    if (textRegionIndex >= 0 && textRegionIndex <= numTextRegions) {
+    if (textRegionIndex >= 0 && textRegionIndex < numTextRegions) {
         if (textRegions[textRegionIndex].isUsed != 0) {
             textRegions[textRegionIndex].isUsed = 0;
             return 1;
@@ -431,12 +470,15 @@ int win_delete_all_update_regions(int win)
 // 0x4A2428
 int win_text_region_style(int textRegionId, int font, int textAlignment, int textFlags, int backgroundColor)
 {
+    if (textRegions == NULL) {
+        return 0;
+    }
     int textRegionIndex;
     int oldFont;
     int height;
 
     textRegionIndex = textRegionId - 1;
-    if (textRegionIndex >= 0 && textRegionIndex <= numTextRegions) {
+    if (textRegionIndex >= 0 && textRegionIndex < numTextRegions) {
         if (textRegions[textRegionIndex].isUsed != 0) {
             textRegions[textRegionIndex].font = font;
             textRegions[textRegionIndex].textAlignment = textAlignment;
@@ -472,8 +514,8 @@ void win_delete_widgets(int win)
 
     win_delete_all_text_input_regions(win);
 
-    for (index = 0; index < numTextRegions; index++) {
-        if (textRegions[index].win == win) {
+    for (index = 0; textRegions != NULL && index < numTextRegions; index++) {
+        if (textRegions[index].isUsed != 0 && textRegions[index].win == win) {
             // NOTE: Uninline.
             win_delete_text_region(index + 1);
         }
@@ -502,9 +544,13 @@ int win_center_str(int win, char* string, int y, int a4)
     int windowWidth;
     int stringWidth;
 
+    if (string == NULL) {
+        return 0;
+    }
     windowWidth = win_width(win);
     stringWidth = text_width(string);
-    win_print(win, string, 0, (windowWidth - stringWidth) / 2, y, a4);
+    int x = (windowWidth - stringWidth) / 2;
+    win_print(win, string, 0, x < 0 ? 0 : x, y, a4);
 
     return 1;
 }
@@ -512,7 +558,14 @@ int win_center_str(int win, char* string, int y, int a4)
 // 0x4A25A4
 static void showRegion(UpdateRegion* updateRegion)
 {
-    float value;
+    if (updateRegion == NULL) {
+        return;
+    }
+    if (updateRegion->value == NULL
+        && (updateRegion->type & 0xFF) != 0x10) {
+        return;
+    }
+    float value = 0.0f;
     char stringBuffer[80];
 
     switch (updateRegion->type & 0xFF) {
@@ -575,7 +628,8 @@ int draw_widgets()
 
     for (index = 0; index < WIDGET_UPDATE_REGIONS_CAPACITY; index++) {
         if (updateRegions[index] != NULL) {
-            if ((updateRegions[index]->type & 0xFF00) == 0x800) {
+            if ((updateRegions[index]->type & 0xFF00) == 0x800
+                && updateRegions[index]->drawFunc != NULL) {
                 updateRegions[index]->drawFunc(updateRegions[index]->value);
             }
         }
@@ -611,7 +665,8 @@ int win_register_update(int win, int x, int y, UpdateRegionShowFunc* showFunc, U
         return -1;
     }
 
-    updateRegions[updateRegionIndex] = (UpdateRegion*)mymalloc(sizeof(*updateRegions), __FILE__, __LINE__); // "..\int\WIDGET.C", 859
+    updateRegions[updateRegionIndex] = (UpdateRegion*)mymalloc(sizeof(UpdateRegion), __FILE__, __LINE__); // "..\int\WIDGET.C", 859
+    memset(updateRegions[updateRegionIndex], 0, sizeof(UpdateRegion));
     updateRegions[updateRegionIndex]->win = win;
     updateRegions[updateRegionIndex]->x = x;
     updateRegions[updateRegionIndex]->y = y;
@@ -628,8 +683,8 @@ int win_register_update(int win, int x, int y, UpdateRegionShowFunc* showFunc, U
 int win_delete_update_region(int updateRegionIndex)
 {
     if (updateRegionIndex >= 0 && updateRegionIndex < WIDGET_UPDATE_REGIONS_CAPACITY) {
-        if (updateRegions[updateRegionIndex] == NULL) {
-            myfree(updateRegions[updateRegionIndex], __FILE__, __LINE__); // "..\int\WIDGET.C", 875
+        if (updateRegions[updateRegionIndex] != NULL) {
+            myfree(updateRegions[updateRegionIndex], __FILE__, __LINE__);
             updateRegions[updateRegionIndex] = NULL;
             return 1;
         }
@@ -669,24 +724,18 @@ static void freeStatusBar()
 // 0x4A2920
 void initWidgets()
 {
-    int updateRegionIndex;
-
-    for (updateRegionIndex = 0; updateRegionIndex < WIDGET_UPDATE_REGIONS_CAPACITY; updateRegionIndex++) {
-        updateRegions[updateRegionIndex] = NULL;
-    }
-
-    textRegions = NULL;
-    numTextRegions = 0;
-
-    textInputRegions = NULL;
-    numTextInputRegions = 0;
-
-    freeStatusBar();
+    widgetsClose();
 }
 
 // 0x4A2958
 void widgetsClose()
 {
+    for (int index = 0; index < WIDGET_UPDATE_REGIONS_CAPACITY; index++) {
+        if (updateRegions[index] != NULL) {
+            myfree(updateRegions[index], __FILE__, __LINE__);
+            updateRegions[index] = NULL;
+        }
+    }
     if (textRegions != NULL) {
         myfree(textRegions, __FILE__, __LINE__); // "..\int\WIDGET.C", 908
     }
@@ -708,7 +757,14 @@ static void drawStatusBar()
     Rect rect;
     unsigned char* dest;
 
-    if (statusBarActive) {
+    if (statusBarActive && statusBar.field_0 != NULL && statusBar.field_4 != NULL
+        && statusBar.width > 0 && statusBar.height > 0
+        && statusBar.x >= 0 && statusBar.y >= 0
+        && win_get_buf(statusBar.win) != NULL
+        && statusBar.x + statusBar.width <= win_width(statusBar.win)
+        && statusBar.y + statusBar.height <= win_height(statusBar.win)) {
+        if (statusBar.field_1C < 0) statusBar.field_1C = 0;
+        if (statusBar.field_1C > statusBar.width) statusBar.field_1C = statusBar.width;
         dest = win_get_buf(statusBar.win) + statusBar.y * win_width(statusBar.win) + statusBar.x;
 
         buf_to_buf(statusBar.field_0,
@@ -737,6 +793,10 @@ static void drawStatusBar()
 void real_win_set_status_bar(int a1, int a2, int a3)
 {
     if (statusBarActive) {
+        if (a2 < 0) a2 = 0;
+        if (a2 > statusBar.width) a2 = statusBar.width;
+        if (a3 < 0) a3 = 0;
+        if (a3 > statusBar.width) a3 = statusBar.width;
         statusBar.field_1C = a2;
         statusBar.field_20 = a2;
         statusBar.field_24 = a3;
@@ -748,6 +808,10 @@ void real_win_set_status_bar(int a1, int a2, int a3)
 void real_win_update_status_bar(float a1, float a2)
 {
     if (statusBarActive) {
+        if (!(a1 >= 0.0f)) a1 = 0.0f;
+        if (a1 > 1.0f) a1 = 1.0f;
+        if (!(a2 >= 0.0f)) a2 = 0.0f;
+        if (a2 > 1.0f) a2 = 1.0f;
         statusBar.field_1C = (int)(a1 * statusBar.width);
         statusBar.field_20 = (int)(a1 * statusBar.width);
         statusBar.field_24 = (int)(a2 * statusBar.width);
@@ -760,7 +824,11 @@ void real_win_update_status_bar(float a1, float a2)
 void real_win_increment_status_bar(float a1)
 {
     if (statusBarActive) {
+        if (!(a1 >= 0.0f)) a1 = 0.0f;
+        if (a1 > 1.0f) a1 = 1.0f;
         statusBar.field_1C = statusBar.field_20 + (int)(a1 * (statusBar.field_24 - statusBar.field_20));
+        if (statusBar.field_1C < 0) statusBar.field_1C = 0;
+        if (statusBar.field_1C > statusBar.width) statusBar.field_1C = statusBar.width;
         drawStatusBar();
         soundUpdate();
     }
@@ -775,11 +843,17 @@ void real_win_add_status_bar(int win, int a2, char* a3, char* a4, int x, int y)
     int imageHeight2;
 
     freeStatusBar();
-
+    if (a3 == NULL || a4 == NULL || x < 0 || y < 0) {
+        return;
+    }
+    imageWidth1 = imageHeight1 = imageWidth2 = imageHeight2 = 0;
     statusBar.field_0 = loadRawDataFile(a4, &imageWidth1, &imageHeight1);
     statusBar.field_4 = loadRawDataFile(a3, &imageWidth2, &imageHeight2);
 
-    if (imageWidth2 == imageWidth1 && imageHeight2 == imageHeight1) {
+    if (statusBar.field_0 != NULL && statusBar.field_4 != NULL
+        && imageWidth1 > 0 && imageHeight1 > 0
+        && imageWidth1 <= 4096 && imageHeight1 <= 4096
+        && imageWidth2 == imageWidth1 && imageHeight2 == imageHeight1) {
         statusBar.x = x;
         statusBar.y = y;
         statusBar.width = imageWidth1;
@@ -796,6 +870,9 @@ void real_win_add_status_bar(int win, int a2, char* a3, char* a4, int x, int y)
 // 0x4A2C04
 void real_win_get_status_info(int a1, int* a2, int* a3, int* a4)
 {
+    if (a2 == NULL || a3 == NULL || a4 == NULL) {
+        return;
+    }
     if (statusBarActive) {
         *a2 = statusBar.field_1C;
         *a3 = statusBar.field_20;
@@ -811,9 +888,9 @@ void real_win_get_status_info(int a1, int* a2, int* a3, int* a4)
 void real_win_modify_status_info(int a1, int a2, int a3, int a4)
 {
     if (statusBarActive) {
-        statusBar.field_1C = a2;
-        statusBar.field_20 = a3;
-        statusBar.field_24 = a4;
+        statusBar.field_1C = a2 < 0 ? 0 : (a2 > statusBar.width ? statusBar.width : a2);
+        statusBar.field_20 = a3 < 0 ? 0 : (a3 > statusBar.width ? statusBar.width : a3);
+        statusBar.field_24 = a4 < 0 ? 0 : (a4 > statusBar.width ? statusBar.width : a4);
     }
 }
 

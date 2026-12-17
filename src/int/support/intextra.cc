@@ -1,6 +1,7 @@
 #include "int/support/intextra.h"
 
 #include <limits.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -137,14 +138,18 @@ void dbg_error(Program* program, const char* name, int error)
 
     char string[260];
 
-    snprintf(string, sizeof(string), "Script Error: %s: op_%s: %s", program->name, name, dbg_error_strs[error]);
+    if (program == NULL || name == NULL) return;
+    if (error < 0 || error >= SCRIPT_ERROR_COUNT) error = SCRIPT_ERROR_FOLLOWS;
+    snprintf(string, sizeof(string), "Script Error: %s: op_%s: %s",
+        program->name != NULL ? program->name : "?", name, dbg_error_strs[error]);
 
-    debug_printf(string);
+    debug_printf("%s", string);
 }
 
 // 0x44B5E4
 static void int_debug(const char* format, ...)
 {
+    if (format == NULL) return;
     char string[260];
 
     va_list argptr;
@@ -152,7 +157,7 @@ static void int_debug(const char* format, ...)
     vsnprintf(string, sizeof(string), format, argptr);
     va_end(argptr);
 
-    debug_printf(string);
+    debug_printf("%s", string);
 }
 
 // 0x44B624
@@ -172,6 +177,7 @@ static int scripts_tile_is_visible(int tile)
 // 0x44B674
 static int correctFidForRemovedItem(Object* critter, Object* item, int flags)
 {
+    if (critter == NULL) return -1;
     if (critter == obj_dude) {
         intface_update_items(true);
     }
@@ -222,7 +228,7 @@ static void op_give_exp_points(Program* program)
     int xp = programStackPopInteger(program);
 
     if (stat_pc_add_experience(xp) != 0) {
-        int_debug("\nScript Error: %s: op_give_exp_points: stat_pc_set failed");
+        int_debug("\nScript Error: %s: op_give_exp_points: stat_pc_set failed", program->name);
     }
 }
 
@@ -254,7 +260,12 @@ static void op_set_map_start(Program* program)
     int elevation = programStackPopInteger(program);
     int y = programStackPopInteger(program);
     int x = programStackPopInteger(program);
-
+    if (x < 0 || x >= 200 || y < 0 || y >= 200
+        || elevation < 0 || elevation >= ELEVATION_COUNT
+        || rotation < 0 || rotation >= ROTATION_COUNT) {
+        int_debug("\nScript Error: %s: op_set_map_start: argument out of range", program->name);
+        return;
+    }
     if (map_set_elevation(elevation) != 0) {
         int_debug("\nScript Error: %s: op_set_map_start: map_set_elevation failed", program->name);
         return;
@@ -281,8 +292,14 @@ static void op_override_map_start(Program* program)
 
     char text[60];
     snprintf(text, sizeof(text), "OVERRIDE_MAP_START: x: %d, y: %d", x, y);
-    debug_printf(text);
+    debug_printf("%s", text);
 
+    if (x < 0 || x >= 200 || y < 0 || y >= 200
+        || elevation < 0 || elevation >= ELEVATION_COUNT
+        || rotation < 0 || rotation >= ROTATION_COUNT || obj_dude == NULL) {
+        program->flags &= ~PROGRAM_FLAG_0x20;
+        return;
+    }
     int tile = 200 * y + x;
     int previousTile = tile_center_tile;
     if (tile != -1) {
@@ -294,7 +311,7 @@ static void op_override_map_start(Program* program)
             int_debug("\nError: %s: obj_move_to_tile failed in override_map_start!", program->name);
 
             if (obj_move_to_tile(obj_dude, previousTile, elevation, NULL) != 0) {
-                int_debug("\nError: %s: obj_move_to_tile RECOVERY Also failed!");
+                int_debug("\nError: %s: obj_move_to_tile RECOVERY Also failed!", program->name);
                 exit(1);
             }
         }
@@ -313,7 +330,7 @@ static void op_has_skill(Program* program)
     Object* object = static_cast<Object*>(programStackPopPointer(program));
 
     int result = 0;
-    if (object != NULL) {
+    if (object != NULL && skill >= 0 && skill < SKILL_COUNT) {
         if (PID_TYPE(object->pid) == OBJ_TYPE_CRITTER) {
             result = skill_level(object, skill);
         }
@@ -350,7 +367,7 @@ static void op_roll_vs_skill(Program* program)
     Object* object = static_cast<Object*>(programStackPopPointer(program));
 
     int roll = ROLL_CRITICAL_FAILURE;
-    if (object != NULL) {
+    if (object != NULL && skill >= 0 && skill < SKILL_COUNT) {
         if (PID_TYPE(object->pid) == OBJ_TYPE_CRITTER) {
             int sid = scr_find_sid_from_program(program);
 
@@ -512,7 +529,7 @@ static void op_random(Program* program)
     if (vcr_status() == VCR_STATE_TURNED_OFF) {
         result = roll_random(data[1], data[0]);
     } else {
-        result = (data[0] - data[1]) / 2;
+        result = (int)(((long long)data[0] - data[1]) / 2);
     }
 
     programStackPushInteger(program, result);
@@ -540,7 +557,11 @@ static void op_move_to(Program* program)
     Object* object = static_cast<Object*>(programStackPopPointer(program));
 
     int newTile;
-
+    if (tile < -1 || tile >= HEX_GRID_SIZE
+        || elevation < 0 || elevation >= ELEVATION_COUNT) {
+        programStackPushInteger(program, -1);
+        return;
+    }
     if (object != NULL) {
         if (object == obj_dude) {
             bool tileLimitingEnabled = tile_get_scroll_limiting();
@@ -611,8 +632,11 @@ static void op_create_object_sid(Program* program)
         goto out;
     }
 
+    if (elevation < 0 || elevation >= ELEVATION_COUNT || tile < -1 || tile >= HEX_GRID_SIZE) {
+        goto out;
+    }
     Proto* proto;
-    if (proto_ptr(pid, &proto) != -1) {
+    if (proto_ptr(pid, &proto) != -1 && proto != NULL) {
         if (obj_new(&object, proto->fid, pid) != -1) {
             if (tile == -1) {
                 tile = 0;
@@ -625,7 +649,7 @@ static void op_create_object_sid(Program* program)
         }
     }
 
-    if (sid != -1) {
+    if (object != NULL && sid != -1 && sid > 0) {
         int scriptType = 0;
         switch (PID_TYPE(object->pid)) {
         case OBJ_TYPE_CRITTER:
@@ -735,7 +759,7 @@ static void op_display_msg(Program* program)
 
     if (showScriptMessages) {
         debug_printf("\n");
-        debug_printf(string);
+        debug_printf("%s", string);
     }
 }
 
@@ -777,7 +801,8 @@ static void op_tile_contains_obj_pid(Program* program)
 
     int result = 0;
 
-    Object* object = obj_find_first_at(elevation);
+    Object* object = (elevation >= 0 && elevation < ELEVATION_COUNT)
+        ? obj_find_first_at(elevation) : NULL;
     while (object) {
         if (object->tile == tile && object->pid == pid) {
             result = 1;
@@ -909,7 +934,7 @@ static void op_global_var(Program* program)
     int data = programStackPopInteger(program);
 
     int value = -1;
-    if (num_game_global_vars != 0) {
+    if (num_game_global_vars != 0 && data >= 0 && data < num_game_global_vars) {
         value = game_get_global_var(data);
     } else {
         int_debug("\nScript Error: %s: op_global_var: no global vars found!", program->name);
@@ -924,7 +949,7 @@ static void op_set_global_var(Program* program)
     int value = programStackPopInteger(program);
     int variable = programStackPopInteger(program);
 
-    if (num_game_global_vars != 0) {
+    if (num_game_global_vars != 0 && variable >= 0 && variable < num_game_global_vars) {
         game_set_global_var(variable, value);
     } else {
         int_debug("\nScript Error: %s: op_set_global_var: no global vars found!", program->name);
@@ -986,7 +1011,7 @@ static void op_get_critter_stat(Program* program)
     Object* object = static_cast<Object*>(programStackPopPointer(program));
 
     int value = -1;
-    if (object != NULL) {
+    if (object != NULL && stat >= 0 && stat < STAT_COUNT) {
         value = stat_level(object, stat);
     } else {
         dbg_error(program, "get_critter_stat", SCRIPT_ERROR_OBJECT_IS_NULL);
@@ -1006,7 +1031,7 @@ static void op_set_critter_stat(Program* program)
     Object* object = static_cast<Object*>(programStackPopPointer(program));
 
     int result = 0;
-    if (object != NULL) {
+    if (object != NULL && stat >= 0 && stat < STAT_COUNT) {
         if (object == obj_dude) {
             int currentValue = stat_get_base(object, stat);
             stat_set_base(object, stat, currentValue + value);
@@ -1038,7 +1063,7 @@ static void op_animate_stand_obj(Program* program)
 
         object = scr_find_obj_from_program(program);
     }
-
+    if (object == NULL) return;
     if (!isInCombat()) {
         register_begin(ANIMATION_REQUEST_UNRESERVED);
         register_object_animate(object, ANIM_STAND, 0);
@@ -1061,7 +1086,7 @@ static void op_animate_stand_reverse_obj(Program* program)
 
         object = scr_find_obj_from_program(program);
     }
-
+    if (object == NULL) return;
     if (!isInCombat()) {
         register_begin(ANIMATION_REQUEST_UNRESERVED);
         register_object_animate_reverse(object, ANIM_STAND, 0);
@@ -1131,7 +1156,7 @@ static void op_animate_move_obj_to_tile(Program* program)
 // 0x44D17
 static void op_animate_jump(Program* program)
 {
-    int_debug("\nScript Error: %s: op_animate_jump: INVALID ACTION!");
+    int_debug("\nScript Error: %s: op_animate_jump: INVALID ACTION!", program->name);
 }
 
 // 0x44D18C
@@ -1203,9 +1228,9 @@ static void op_tile_num_in_direction(Program* program)
 
     int tile = -1;
 
-    if (origin != -1) {
-        if (rotation < ROTATION_COUNT) {
-            if (distance != 0) {
+    if (origin >= 0 && origin < HEX_GRID_SIZE) {
+        if (rotation >= 0 && rotation < ROTATION_COUNT) {
+            if (distance > 0 && distance <= HEX_GRID_SIZE) {
                 tile = tile_num_in_direction(origin, rotation, distance);
                 if (tile < -1) {
                     debug_printf("\nError: %s: op_tile_num_in_direction got #: %d", program->name, tile);
@@ -1236,7 +1261,7 @@ static void op_pickup_obj(Program* program)
     int sid = scr_find_sid_from_program(program);
 
     Script* script;
-    if (scr_ptr(sid, &script) == 1) {
+    if (scr_ptr(sid, &script) == -1) {
         dbg_error(program, "pickup_obj", SCRIPT_ERROR_CANT_MATCH_PROGRAM_TO_SID);
         return;
     }
@@ -1411,6 +1436,10 @@ static void op_use_obj(Program* program)
     }
 
     Object* self = scr_find_obj_from_program(program);
+    if (self == NULL) {
+        dbg_error(program, "use_obj", SCRIPT_ERROR_OBJECT_IS_NULL);
+        return;
+    }
     if (PID_TYPE(self->pid) == OBJ_TYPE_CRITTER) {
         action_use_an_object(script->target, object);
     } else {
@@ -1454,10 +1483,18 @@ static void op_obj_can_see_obj(Program* program)
 // 0x44DA5
 static int dbg_print_com_data(Object* attacker, Object* defender)
 {
+    if (attacker == NULL || defender == NULL
+        || PID_TYPE(attacker->pid) != OBJ_TYPE_CRITTER
+        || PID_TYPE(defender->pid) != OBJ_TYPE_CRITTER) {
+        debug_printf("\nScripts [Combat]: attack request with invalid attacker/defender");
+        return 0;
+    }
+    const char* attackerName = object_name(attacker);
+    const char* defenderName = object_name(defender);
     debug_printf("\nScripts [Combat]: %s(Team %d) requests attack on %s(Team %d)",
-        object_name(attacker),
+        attackerName != NULL ? attackerName : "?",
         attacker->data.critter.combat.team,
-        object_name(defender),
+        defenderName != NULL ? defenderName : "?",
         defender->data.critter.combat.team);
     return 0;
 }
@@ -1472,7 +1509,7 @@ static void op_attack(Program* program)
     }
 
     Object* target = static_cast<Object*>(programStackPopPointer(program));
-    if (target == NULL) {
+    if (target == NULL || PID_TYPE(target->pid) != OBJ_TYPE_CRITTER) {
         dbg_error(program, "attack", SCRIPT_ERROR_OBJECT_IS_NULL);
         return;
     }
@@ -1578,7 +1615,7 @@ static void op_start_gdialog(Program* program)
     gdialog_set_background(backgroundId);
     dialogue_mood = reactionLevel;
 
-    if (dialogue_head != -1) {
+    if (dialogue_head != -1 && dialog_target != NULL) {
         int npcReactionValue = reaction_get(dialog_target);
         int npcReactionType = reaction_to_level(npcReactionValue);
         switch (npcReactionType) {
@@ -1636,9 +1673,11 @@ static void objs_area_turn_on_off(int a1, int a2, int a3, int a4, int enabled)
     if (a3 > a4) {
         temp = a3;
         a3 = a4;
-        a4 = a3;
+        a4 = temp;
     }
-
+    if (a1 < 0) a1 = 0;
+    if (a2 >= ELEVATION_COUNT) a2 = ELEVATION_COUNT - 1;
+    rect.ulx = rect.uly = rect.lrx = rect.lry = 0;
     while (a1 <= a2) {
         object = obj_find_first_at(a1);
         while (object != NULL) {
@@ -1656,6 +1695,7 @@ static void objs_area_turn_on_off(int a1, int a2, int a3, int a4, int enabled)
             object = obj_find_next_at();
         }
         tile_refresh_rect(&rect, a1);
+        a1++;
     }
 }
 
@@ -1809,7 +1849,10 @@ static void op_critter_heal(Program* program)
 {
     int amount = programStackPopInteger(program);
     Object* critter = static_cast<Object*>(programStackPopPointer(program));
-
+    if (critter == NULL || PID_TYPE(critter->pid) != OBJ_TYPE_CRITTER) {
+        programStackPushInteger(program, -1);
+        return;
+    }
     int rc = critter_adjust_hits(critter, amount);
 
     if (critter == obj_dude) {
@@ -1836,7 +1879,8 @@ static void op_set_light_level(Program* program)
     };
 
     int data = programStackPopInteger(program);
-
+    if (data < 0) data = 0;
+    if (data > 100) data = 100;
     int lightLevel = data;
 
     if (data == 50) {
@@ -1903,6 +1947,7 @@ static void op_kill_critter(Program* program)
     Object* self = scr_find_obj_from_program(program);
     bool isSelf = self == object;
 
+    if (deathFrame < 0 || deathFrame >= ANIM_COUNT) deathFrame = ANIM_FALL_BACK;
     register_clear(object);
     combat_delete_critter(object);
     critter_kill(object, deathFrame, 1);
@@ -2044,14 +2089,17 @@ static void op_critter_damage(Program* program)
 
     if (object == NULL) {
         dbg_error(program, "critter_damage", SCRIPT_ERROR_OBJECT_IS_NULL);
+        program->flags &= ~PROGRAM_FLAG_0x20;
         return;
     }
-
     if (PID_TYPE(object->pid) != OBJ_TYPE_CRITTER) {
         dbg_error(program, "critter_damage", SCRIPT_ERROR_FOLLOWS);
         debug_printf(" Can't call on non-critters!");
+        program->flags &= ~PROGRAM_FLAG_0x20;
         return;
     }
+    if (amount < 0) amount = 0;
+    if (amount > 100000) amount = 100000;
 
     Object* self = scr_find_obj_from_program(program);
     if (object->data.critter.combat.whoHitMeCid == -1) {
@@ -2082,6 +2130,7 @@ static void op_add_timer_event(Program* program)
         return;
     }
 
+    if (delay < 0) delay = 0;
     script_q_add(object->sid, delay, param);
 }
 
@@ -2092,7 +2141,7 @@ static void op_rm_timer_event(Program* program)
 
     if (object == NULL) {
         // FIXME: Should be op_rm_timer_event.
-        int_debug("\nScript Error: %s: op_add_timer_event: pobj is NULL!");
+        int_debug("\nScript Error: %s: op_add_timer_event: pobj is NULL!", program->name);
         return;
     }
 
@@ -2106,10 +2155,8 @@ static void op_game_ticks(Program* program)
 {
     int ticks = programStackPopInteger(program);
 
-    if (ticks < 0) {
-        ticks = 0;
-    }
-
+    if (ticks < 0) ticks = 0;
+    if (ticks > INT_MAX / 10) ticks = INT_MAX / 10;
     programStackPushInteger(program, ticks * 10);
 }
 
@@ -2130,7 +2177,7 @@ static void op_has_trait(Program* program)
     if (object != NULL) {
         switch (type) {
         case CRITTER_TRAIT_PERK:
-            if (param < PERK_COUNT) {
+            if (param >= 0 && param < PERK_COUNT) {
                 result = perk_level(param);
             } else {
                 int_debug("\nScript Error: %s: op_has_trait: Perk out of range", program->name);
@@ -2160,7 +2207,7 @@ static void op_has_trait(Program* program)
             }
             break;
         case CRITTER_TRAIT_TRAIT:
-            if (param < TRAIT_COUNT) {
+            if (param >= 0 && param < TRAIT_COUNT) {
                 result = trait_level(param);
             } else {
                 int_debug("\nScript Error: %s: op_has_trait: Trait out of range", program->name);
@@ -2185,9 +2232,7 @@ static void op_obj_can_hear_obj(Program* program)
 
     bool canHear = false;
 
-    // FIXME: This is clearly an error. If any of the object is NULL
-    // dereferencing will crash the game.
-    if (object2 == NULL || object1 == NULL) {
+    if (object2 != NULL && object1 != NULL) {
         if (object2->elevation == object1->elevation) {
             if (object2->tile != -1 && object1->tile != -1) {
                 if (is_within_perception(object1, object2)) {
@@ -2248,6 +2293,9 @@ static void op_dialogue_system_enter(Program* program)
     }
 
     Object* self = scr_find_obj_from_program(program);
+    if (self == NULL) {
+        return;
+    }
     if (PID_TYPE(self->pid) == OBJ_TYPE_CRITTER) {
         if (!critter_is_active(self)) {
             return;
@@ -2310,7 +2358,8 @@ static void op_critter_state(Program* program)
 static void op_game_time_advance(Program* program)
 {
     int data = programStackPopInteger(program);
-
+    if (data < 0) data = 0;
+    if (data > GAME_TIME_TICKS_PER_DAY * 365) data = GAME_TIME_TICKS_PER_DAY * 365;
     int days = data / GAME_TIME_TICKS_PER_DAY;
     int remainder = data % GAME_TIME_TICKS_PER_DAY;
 
@@ -2361,8 +2410,10 @@ static void op_critter_attempt_placement(Program* program)
     int tile = programStackPopInteger(program);
     Object* critter = static_cast<Object*>(programStackPopPointer(program));
 
-    if (critter == NULL) {
+    if (critter == NULL || tile < 0 || tile >= HEX_GRID_SIZE
+        || elevation < 0 || elevation >= ELEVATION_COUNT) {
         dbg_error(program, "critter_attempt_placement", SCRIPT_ERROR_OBJECT_IS_NULL);
+        programStackPushInteger(program, -1);
         return;
     }
 
@@ -2410,8 +2461,8 @@ static void op_critter_add_trait(Program* program)
         if (PID_TYPE(object->pid) == OBJ_TYPE_CRITTER) {
             switch (kind) {
             case CRITTER_TRAIT_PERK:
-                if (perk_add(param) != 0) {
-                    int_debug("\nScript Error: %s: op_critter_add_trait: perk_add failed");
+                if (param < 0 || param >= PERK_COUNT || perk_add(param) != 0) {
+                    int_debug("\nScript Error: %s: op_critter_add_trait: perk_add failed", program->name);
                 }
                 break;
             case CRITTER_TRAIT_OBJECT:
@@ -2508,7 +2559,7 @@ static void op_message_str(Program* program)
     int messageListIndex = programStackPopInteger(program);
 
     char* string;
-    if (messageIndex >= 1) {
+    if (messageIndex >= 1 && messageListIndex >= 0) {
         string = scr_get_msg_str_speech(messageListIndex, messageIndex, 1);
         if (string == NULL) {
             debug_printf("\nError: No message file EXISTS!: index %d, line %d", messageListIndex, messageIndex);
@@ -2527,7 +2578,7 @@ static void op_critter_inven_obj(Program* program)
     int type = programStackPopInteger(program);
     Object* critter = static_cast<Object*>(programStackPopPointer(program));
 
-    if (PID_TYPE(critter->pid) == OBJ_TYPE_CRITTER) {
+    if (critter != NULL && PID_TYPE(critter->pid) == OBJ_TYPE_CRITTER) {
         switch (type) {
         case INVEN_TYPE_WORN:
             programStackPushPointer(program, inven_worn(critter));
@@ -2581,6 +2632,10 @@ static void op_obj_set_light_level(Program* program)
         return;
     }
 
+    if (lightDistance < 0) lightDistance = 0;
+    if (lightDistance > 100) lightDistance = 100;
+    if (lightIntensity < 0) lightIntensity = 0;
+    if (lightIntensity > 100) lightIntensity = 100;
     Rect rect;
     if (lightIntensity != 0) {
         if (obj_set_light(object, lightDistance, (lightIntensity * 65636) / 100, &rect) == -1) {
@@ -2630,7 +2685,7 @@ static void op_float_msg(Program* program)
     }
 
     if (string == NULL || *string == '\0') {
-        int_debug("\nScript Error: %s: op_float_msg: empty or blank string!");
+        int_debug("\nScript Error: %s: op_float_msg: empty or blank string!", program->name);
         return;
     }
 
@@ -2651,7 +2706,7 @@ static void op_float_msg(Program* program)
         color = colorTable[31744];
         a5 = colorTable[0];
         font = 103;
-        tile_set_center(obj_dude->tile, TILE_SET_CENTER_REFRESH_WINDOW);
+        if (obj_dude != NULL) tile_set_center(obj_dude->tile, TILE_SET_CENTER_REFRESH_WINDOW);
         break;
     case FLOATING_MESSAGE_TYPE_NORMAL:
     case FLOATING_MESSAGE_TYPE_YELLOW:
@@ -2709,7 +2764,7 @@ static void op_metarule(Program* program)
         programStackPushInteger(program, (map_data.flags & MAP_SAVED) == 0);
         break;
     case METARULE_ELEVATOR:
-        scripts_request_elevator(param.integerValue);
+        scripts_request_elevator(param.integerValue < 0 ? 0 : param.integerValue);
         programStackPushInteger(program, 0);
         break;
     case METARULE_PARTY_COUNT:
@@ -2736,7 +2791,7 @@ static void op_anim(Program* program)
         return;
     }
 
-    if (anim < ANIM_COUNT) {
+    if (anim >= 0 && anim < ANIM_COUNT) {
         CritterCombatData* combatData = NULL;
         if (PID_TYPE(obj->pid) == OBJ_TYPE_CRITTER) {
             combatData = &(obj->data.critter.combat);
@@ -2776,12 +2831,13 @@ static void op_anim(Program* program)
 
         register_end();
     } else if (anim == 1000) {
-        if (frame < ROTATION_COUNT) {
+        if (frame >= 0 && frame < ROTATION_COUNT) {
             Rect rect;
             obj_set_rotation(obj, frame, &rect);
             tile_refresh_rect(&rect, map_elevation);
         }
     } else if (anim == 1010) {
+        if (frame < 0 || frame > 10000) return;
         Rect rect;
         obj_set_frame(obj, frame, &rect);
         tile_refresh_rect(&rect, map_elevation);
@@ -2815,10 +2871,15 @@ static void op_reg_anim_func(Program* program)
     if (!isInCombat()) {
         switch (cmd) {
         case OP_REG_ANIM_FUNC_BEGIN:
-            register_begin(param.integerValue);
+            if ((param.opcode & VALUE_TYPE_MASK) == VALUE_TYPE_INT) {
+                register_begin(param.integerValue);
+            }
             break;
         case OP_REG_ANIM_FUNC_CLEAR:
-            register_clear(static_cast<Object*>(param.pointerValue));
+            if ((param.opcode & VALUE_TYPE_MASK) == VALUE_TYPE_PTR
+                && param.pointerValue != NULL) {
+                register_clear(static_cast<Object*>(param.pointerValue));
+            }
             break;
         case OP_REG_ANIM_FUNC_END:
             register_end();
@@ -2837,8 +2898,8 @@ static void op_reg_anim_animate(Program* program)
     if (!isInCombat()) {
         int violenceLevel = VIOLENCE_LEVEL_NONE;
         if (anim != 20 || object == NULL || object->pid != 0x100002F || (config_get_value(&game_config, GAME_CONFIG_PREFERENCES_KEY, GAME_CONFIG_VIOLENCE_LEVEL_KEY, &violenceLevel) && violenceLevel >= 2)) {
-            if (object != NULL) {
-                register_object_animate(object, anim, delay);
+            if (object != NULL && anim >= 0 && anim < ANIM_COUNT) {
+                register_object_animate(object, anim, delay < 0 ? 0 : delay);
             } else {
                 dbg_error(program, "reg_anim_animate", SCRIPT_ERROR_OBJECT_IS_NULL);
             }
@@ -2854,8 +2915,8 @@ static void op_reg_anim_animate_reverse(Program* program)
     Object* object = static_cast<Object*>(programStackPopPointer(program));
 
     if (!isInCombat()) {
-        if (object != NULL) {
-            register_object_animate_reverse(object, anim, delay);
+        if (object != NULL && anim >= 0 && anim < ANIM_COUNT) {
+            register_object_animate_reverse(object, anim, delay < 0 ? 0 : delay);
         } else {
             dbg_error(program, "reg_anim_animate_reverse", SCRIPT_ERROR_OBJECT_IS_NULL);
         }
@@ -2870,8 +2931,8 @@ static void op_reg_anim_obj_move_to_obj(Program* program)
     Object* object = static_cast<Object*>(programStackPopPointer(program));
 
     if (!isInCombat()) {
-        if (object != NULL) {
-            register_object_move_to_object(object, dest, -1, delay);
+        if (object != NULL && dest != NULL) {
+            register_object_move_to_object(object, dest, -1, delay < 0 ? 0 : delay);
         } else {
             dbg_error(program, "reg_anim_obj_move_to_obj", SCRIPT_ERROR_OBJECT_IS_NULL);
         }
@@ -2886,8 +2947,8 @@ static void op_reg_anim_obj_run_to_obj(Program* program)
     Object* object = static_cast<Object*>(programStackPopPointer(program));
 
     if (!isInCombat()) {
-        if (object != NULL) {
-            register_object_run_to_object(object, dest, -1, delay);
+        if (object != NULL && dest != NULL) {
+            register_object_run_to_object(object, dest, -1, delay < 0 ? 0 : delay);
         } else {
             dbg_error(program, "reg_anim_obj_run_to_obj", SCRIPT_ERROR_OBJECT_IS_NULL);
         }
@@ -2903,7 +2964,7 @@ static void op_reg_anim_obj_move_to_tile(Program* program)
 
     if (!isInCombat()) {
         if (object != NULL) {
-            register_object_move_to_tile(object, tile, object->elevation, -1, delay);
+            if (tile >= 0 && tile < HEX_GRID_SIZE) register_object_move_to_tile(object, tile, object->elevation, -1, delay < 0 ? 0 : delay);
         } else {
             dbg_error(program, "reg_anim_obj_move_to_tile", SCRIPT_ERROR_OBJECT_IS_NULL);
         }
@@ -2919,7 +2980,7 @@ static void op_reg_anim_obj_run_to_tile(Program* program)
 
     if (!isInCombat()) {
         if (object != NULL) {
-            register_object_run_to_tile(object, tile, object->elevation, -1, delay);
+            if (tile >= 0 && tile < HEX_GRID_SIZE) register_object_run_to_tile(object, tile, object->elevation, -1, delay < 0 ? 0 : delay);
         } else {
             dbg_error(program, "reg_anim_obj_run_to_tile", SCRIPT_ERROR_OBJECT_IS_NULL);
         }
@@ -2948,8 +3009,11 @@ static void op_play_gmovie(Program* program)
     };
 
     program->flags |= PROGRAM_FLAG_0x20;
-
     int movie = programStackPopInteger(program);
+    if (movie < 0 || movie >= MOVIE_COUNT) {
+        program->flags &= ~PROGRAM_FLAG_0x20;
+        return;
+    }
 
     // CE: Disable map updates. Needed to stop animation of objects (dude in
     // particular) when playing movies (the problem can be seen as visual
@@ -2985,10 +3049,10 @@ static void op_add_mult_objs_to_inven(Program* program)
     Object* item = static_cast<Object*>(programStackPopPointer(program));
     Object* object = static_cast<Object*>(programStackPopPointer(program));
 
-    if (object == NULL || item == NULL) {
+    if (object == NULL || item == NULL || quantity <= 0) {
         return;
     }
-
+    if (quantity > 1000000) quantity = 1000000;
     if (item_add_force(object, item, quantity) == 0) {
         Rect rect;
         obj_disconnect(item, &rect);
@@ -3010,6 +3074,7 @@ static void op_rm_mult_objs_from_inven(Program* program)
 
     bool itemWasEquipped = (item->flags & OBJECT_EQUIPPED) != 0;
 
+    if (quantityToRemove < 0) quantityToRemove = 0;
     int quantity = item_count(owner, item);
     if (quantity > quantityToRemove) {
         quantity = quantityToRemove;
@@ -3056,10 +3121,13 @@ static void op_explosion(Program* program)
     int elevation = programStackPopInteger(program);
     int tile = programStackPopInteger(program);
 
-    if (tile == -1) {
+    if (tile < 0 || tile >= HEX_GRID_SIZE
+        || elevation < 0 || elevation >= ELEVATION_COUNT) {
         debug_printf("\nError: explosion: bad tile_num!");
         return;
     }
+    if (maxDamage < 0) maxDamage = 0;
+    if (maxDamage > 100000) maxDamage = 100000;
 
     int minDamage = 1;
     if (maxDamage == 0) {
@@ -3195,7 +3263,7 @@ static void op_giq_option(Program* program)
     int messageListId = programStackPopInteger(program);
     int iq = programStackPopInteger(program);
 
-    int intelligence = stat_level(obj_dude, STAT_INTELLIGENCE);
+    int intelligence = obj_dude != NULL ? stat_level(obj_dude, STAT_INTELLIGENCE) : 0;
     intelligence += perk_level(PERK_SMOOTH_TALKER);
 
     if (iq < 0) {
@@ -3302,7 +3370,7 @@ static void op_reg_anim_animate_forever(Program* program)
     Object* obj = static_cast<Object*>(programStackPopPointer(program));
 
     if (!isInCombat()) {
-        if (obj != NULL) {
+        if (obj != NULL && anim >= 0 && anim < ANIM_COUNT) {
             register_object_animate_forever(obj, anim, -1);
         } else {
             dbg_error(program, "reg_anim_animate_forever", SCRIPT_ERROR_OBJECT_IS_NULL);
@@ -3316,7 +3384,7 @@ static void op_critter_injure(Program* program)
     int flags = programStackPopInteger(program);
     Object* critter = static_cast<Object*>(programStackPopPointer(program));
 
-    if (critter == NULL) {
+    if (critter == NULL || PID_TYPE(critter->pid) != OBJ_TYPE_CRITTER) {
         dbg_error(program, "critter_injure", SCRIPT_ERROR_OBJECT_IS_NULL);
         return;
     }
@@ -3376,6 +3444,7 @@ static void op_inven_unwield(Program* program)
     int v1;
 
     obj = scr_find_obj_from_program(program);
+    if (obj == NULL) return;
     v1 = 1;
 
     if (obj == obj_dude && !intface_is_item_right_hand()) {
@@ -3545,7 +3614,7 @@ static void op_anim_action_frame(Program* program)
 
     int actionFrame = 0;
 
-    if (object != NULL) {
+    if (object != NULL && anim >= 0 && anim < ANIM_COUNT) {
         int fid = art_id(FID_TYPE(object->fid), object->fid & 0xFFF, anim, 0, object->rotation);
         CacheEntry* frmHandle;
         Art* frm = art_ptr_lock(fid, &frmHandle);
@@ -3586,6 +3655,11 @@ static void op_critter_mod_skill(Program* program)
     int skill = programStackPopInteger(program);
     Object* critter = static_cast<Object*>(programStackPopPointer(program));
 
+    if (skill < 0 || skill >= SKILL_COUNT) {
+        programStackPushInteger(program, 0);
+        return;
+    }
+    if (points > 1000) points = 1000;
     if (critter != NULL && points != 0) {
         if (PID_TYPE(critter->pid) == OBJ_TYPE_CRITTER) {
             if (critter == obj_dude) {
@@ -3615,11 +3689,12 @@ static void op_sfx_build_char_name(Program* program)
 
     if (obj != NULL) {
         char soundEffectName[16];
-        strcpy(soundEffectName, gsnd_build_character_sfx_name(obj, anim, extra));
+        const char* builtName = gsnd_build_character_sfx_name(obj, anim, extra);
+        snprintf(soundEffectName, sizeof(soundEffectName), "%s", builtName != NULL ? builtName : "");
         programStackPushString(program, soundEffectName);
     } else {
         dbg_error(program, "sfx_build_char_name", SCRIPT_ERROR_OBJECT_IS_NULL);
-        programStackPushString(program, NULL);
+        programStackPushString(program, "");
     }
 }
 
@@ -3629,7 +3704,8 @@ static void op_sfx_build_ambient_name(Program* program)
     char* baseName = programStackPopString(program);
 
     char soundEffectName[16];
-    strcpy(soundEffectName, gsnd_build_ambient_sfx_name(baseName));
+    const char* builtName = gsnd_build_ambient_sfx_name(baseName);
+        snprintf(soundEffectName, sizeof(soundEffectName), "%s", builtName != NULL ? builtName : "");
     programStackPushString(program, soundEffectName);
 }
 
@@ -3639,7 +3715,8 @@ static void op_sfx_build_interface_name(Program* program)
     const char* baseName = programStackPopString(program);
 
     char soundEffectName[16];
-    strcpy(soundEffectName, gsnd_build_interface_sfx_name(baseName));
+    const char* builtName = gsnd_build_interface_sfx_name(baseName);
+        snprintf(soundEffectName, sizeof(soundEffectName), "%s", builtName != NULL ? builtName : "");
     programStackPushString(program, soundEffectName);
 }
 
@@ -3649,7 +3726,8 @@ static void op_sfx_build_item_name(Program* program)
     const char* baseName = programStackPopString(program);
 
     char soundEffectName[16];
-    strcpy(soundEffectName, gsnd_build_interface_sfx_name(baseName));
+    const char* builtName = gsnd_build_interface_sfx_name(baseName);
+        snprintf(soundEffectName, sizeof(soundEffectName), "%s", builtName != NULL ? builtName : "");
     programStackPushString(program, soundEffectName);
 }
 
@@ -3662,7 +3740,8 @@ static void op_sfx_build_weapon_name(Program* program)
     int weaponSfxType = programStackPopInteger(program);
 
     char soundEffectName[16];
-    strcpy(soundEffectName, gsnd_build_weapon_sfx_name(weaponSfxType, weapon, hitMode, target));
+    const char* builtName = gsnd_build_weapon_sfx_name(weaponSfxType, weapon, hitMode, target);
+        snprintf(soundEffectName, sizeof(soundEffectName), "%s", builtName != NULL ? builtName : "");
     programStackPushString(program, soundEffectName);
 }
 
@@ -3674,7 +3753,8 @@ static void op_sfx_build_scenery_name(Program* program)
     char* baseName = programStackPopString(program);
 
     char soundEffectName[16];
-    strcpy(soundEffectName, gsnd_build_scenery_sfx_name(actionType, action, baseName));
+    const char* builtName = gsnd_build_scenery_sfx_name(actionType, action, baseName);
+        snprintf(soundEffectName, sizeof(soundEffectName), "%s", builtName != NULL ? builtName : "");
     programStackPushString(program, soundEffectName);
 }
 
@@ -3686,11 +3766,12 @@ static void op_sfx_build_open_name(Program* program)
 
     if (object != NULL) {
         char soundEffectName[16];
-        strcpy(soundEffectName, gsnd_build_open_sfx_name(object, action));
+        const char* builtName = gsnd_build_open_sfx_name(object, action);
+        snprintf(soundEffectName, sizeof(soundEffectName), "%s", builtName != NULL ? builtName : "");
         programStackPushString(program, soundEffectName);
     } else {
         dbg_error(program, "sfx_build_open_name", SCRIPT_ERROR_OBJECT_IS_NULL);
-        programStackPushString(program, NULL);
+        programStackPushString(program, "");
     }
 }
 
@@ -3701,8 +3782,9 @@ static void op_attack_setup(Program* program)
     Object* attacker = static_cast<Object*>(programStackPopPointer(program));
 
     program->flags |= PROGRAM_FLAG_0x20;
-
-    if (attacker != NULL) {
+    if (attacker != NULL && defender != NULL
+        && PID_TYPE(attacker->pid) == OBJ_TYPE_CRITTER
+        && PID_TYPE(defender->pid) == OBJ_TYPE_CRITTER) {
         if (!critter_is_active(attacker)) {
             dbg_print_com_data(attacker, defender);
             debug_printf("\n   But is already dead");
@@ -3758,8 +3840,12 @@ static void op_destroy_mult_objs(Program* program)
 
     Object* self = scr_find_obj_from_program(program);
     bool isSelf = self == object;
-
     int result = 0;
+    if (object == NULL || quantity <= 0) {
+        programStackPushInteger(program, 0);
+        program->flags &= ~PROGRAM_FLAG_0x20;
+        return;
+    }
 
     if (PID_TYPE(object->pid) == OBJ_TYPE_CRITTER) {
         combat_delete_critter(object);
@@ -3831,6 +3917,10 @@ static void op_use_obj_on_obj(Program* program)
     }
 
     Object* self = scr_find_obj_from_program(program);
+    if (self == NULL) {
+        dbg_error(program, "use_obj_on_obj", SCRIPT_ERROR_OBJECT_IS_NULL);
+        return;
+    }
     if (PID_TYPE(self->pid) == OBJ_TYPE_CRITTER) {
         action_use_an_item_on_object(self, target, item);
     } else {
@@ -3941,7 +4031,8 @@ static void op_rotation_to_tile(Program* program)
     int tile2 = programStackPopInteger(program);
     int tile1 = programStackPopInteger(program);
 
-    int rotation = tile_dir(tile1, tile2);
+    int rotation = (tile1 >= 0 && tile1 < HEX_GRID_SIZE
+        && tile2 >= 0 && tile2 < HEX_GRID_SIZE) ? tile_dir(tile1, tile2) : -1;
     programStackPushInteger(program, rotation);
 }
 
@@ -3949,8 +4040,9 @@ static void op_rotation_to_tile(Program* program)
 static void op_jam_lock(Program* program)
 {
     Object* object = static_cast<Object*>(programStackPopPointer(program));
-
-    obj_jam_lock(object);
+    if (object != NULL) {
+        obj_jam_lock(object);
+    }
 }
 
 // 0x452274
@@ -4004,7 +4096,7 @@ static void op_critter_is_fleeing(Program* program)
     Object* obj = static_cast<Object*>(programStackPopPointer(program));
 
     bool fleeing = false;
-    if (obj != NULL) {
+    if (obj != NULL && PID_TYPE(obj->pid) == OBJ_TYPE_CRITTER) {
         fleeing = (obj->data.critter.combat.maneuver & CRITTER_MANUEVER_FLEEING) != 0;
     } else {
         dbg_error(program, "critter_is_fleeing", SCRIPT_ERROR_OBJECT_IS_NULL);
@@ -4019,7 +4111,7 @@ static void op_critter_set_flee_state(Program* program)
     int fleeing = programStackPopInteger(program);
     Object* object = static_cast<Object*>(programStackPopPointer(program));
 
-    if (object != NULL) {
+    if (object != NULL && PID_TYPE(object->pid) == OBJ_TYPE_CRITTER) {
         if (fleeing != 0) {
             object->data.critter.combat.maneuver |= CRITTER_MANUEVER_FLEEING;
         } else {
@@ -4048,7 +4140,7 @@ static void op_debug_msg(Program* program)
         configGetBool(&game_config, GAME_CONFIG_DEBUG_KEY, GAME_CONFIG_SHOW_SCRIPT_MESSAGES_KEY, &showScriptMessages);
         if (showScriptMessages) {
             debug_printf("\n");
-            debug_printf(string);
+            debug_printf("%s", string);
         }
     }
 }
@@ -4057,7 +4149,7 @@ static void op_debug_msg(Program* program)
 static void op_critter_stop_attacking(Program* program)
 {
     Object* critter = static_cast<Object*>(programStackPopPointer(program));
-    if (critter == NULL) {
+    if (critter == NULL || PID_TYPE(critter->pid) != OBJ_TYPE_CRITTER) {
         dbg_error(program, "critter_stop_attacking", SCRIPT_ERROR_OBJECT_IS_NULL);
         return;
     }
@@ -4074,7 +4166,8 @@ static void op_tile_contains_pid_obj(Program* program)
     int tile = programStackPopInteger(program);
     Object* found = NULL;
 
-    if (tile != -1) {
+    if (tile >= 0 && tile < HEX_GRID_SIZE
+        && elevation >= 0 && elevation < ELEVATION_COUNT) {
         Object* object = obj_find_first_at(elevation);
         while (object != NULL) {
             if (object->tile == tile && object->pid == pid) {
@@ -4095,12 +4188,13 @@ static void op_obj_name(Program* program)
     static char* strName = _aCritter;
 
     Object* obj = static_cast<Object*>(programStackPopPointer(program));
+    strName = _aCritter;
     if (obj != NULL) {
-        strName = object_name(obj);
+        char* name = object_name(obj);
+        if (name != NULL) strName = name;
     } else {
         dbg_error(program, "obj_name", SCRIPT_ERROR_OBJECT_IS_NULL);
     }
-
     programStackPushString(program, strName);
 }
 
@@ -4108,7 +4202,8 @@ static void op_obj_name(Program* program)
 static void op_get_pc_stat(Program* program)
 {
     int data = programStackPopInteger(program);
-    programStackPushInteger(program, stat_pc_get(data));
+    programStackPushInteger(program,
+        (data >= 0 && data < PC_STAT_COUNT) ? stat_pc_get(data) : -1);
 }
 
 // 0x45273C

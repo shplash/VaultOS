@@ -20,6 +20,28 @@ namespace fallout {
 
 #define MAX_WINDOW_COUNT 50
 
+// Encoded window colors are 257..262, selecting GNW_wcolor[0..5]. Anything
+// else with the 0xFF00 bits set (script-controlled values included) falls
+// back to its low byte instead of indexing GNW_wcolor/colorTable OOB.
+static int gnw_resolve_color(int color)
+{
+    if ((color & 0xFF00) == 0) {
+        return color;
+    }
+    int colorIndex = (color & 0xFF) - 1;
+    if (colorIndex < 0 || colorIndex >= 6) {
+        return (color & ~0xFFFF) | (color & 0xFF);
+    }
+    return (color & ~0xFFFF) | colorTable[GNW_wcolor[colorIndex] & 0x7FFF];
+}
+
+static int gnw_clamp_int(long long value, int low, int high)
+{
+    if (value < low) return low;
+    if (value > high) return high;
+    return (int)value;
+}
+
 static void win_free(int win);
 static void win_clip(Window* window, RectPtr* rectListNodePtr, unsigned char* a3);
 static void refresh_all(Rect* rect, unsigned char* a2);
@@ -118,7 +140,13 @@ int win_init(VideoOptions* video_options, int flags)
     }
 
     if ((flags & 1) != 0) {
-        screen_buffer = (unsigned char*)mem_malloc((scr_size.lry - scr_size.uly + 1) * (scr_size.lrx - scr_size.ulx + 1));
+        long long screenWidth = (long long)scr_size.lrx - scr_size.ulx + 1;
+        long long screenHeight = (long long)scr_size.lry - scr_size.uly + 1;
+        if (screenWidth <= 0 || screenHeight <= 0 || screenWidth > 8192 || screenHeight > 8192) {
+            svga_exit();
+            return WINDOW_MANAGER_ERR_INITIALIZING_VIDEO_MODE;
+        }
+        screen_buffer = (unsigned char*)mem_malloc((size_t)screenWidth * (size_t)screenHeight);
         if (screen_buffer == NULL) {
             svga_exit();
 
@@ -139,6 +167,7 @@ int win_init(VideoOptions* video_options, int flags)
 
             if (screen_buffer != NULL) {
                 mem_free(screen_buffer);
+                screen_buffer = NULL;
             }
 
             return WINDOW_MANAGER_ERR_NO_MEMORY;
@@ -196,7 +225,11 @@ int win_init(VideoOptions* video_options, int flags)
     // NOTE: Uninline.
     win_no_texture();
 
-    atexit(win_exit);
+    static bool winExitRegistered = false;
+    if (!winExitRegistered) {
+        winExitRegistered = true;
+        atexit(win_exit);
+    }
 
     return WINDOW_MANAGER_OK;
 }
@@ -207,37 +240,48 @@ int win_active()
     return GNW_win_init_flag;
 }
 
+
 // 0x4C222C
 void win_exit(void)
 {
-    // 0x53A254
     static bool insideWinExit = false;
 
     if (!insideWinExit) {
         insideWinExit = true;
         if (GNW_win_init_flag) {
+            GNW_win_init_flag = false;
             GNW_intr_exit();
 
-            for (int index = num_windows - 1; index >= 0; index--) {
-                win_free(window[index]->id);
+            int count = num_windows;
+            if (count < 0) count = 0;
+            if (count > MAX_WINDOW_COUNT) count = MAX_WINDOW_COUNT;
+            for (int index = count - 1; index >= 0; index--) {
+                if (window[index] != NULL) {
+                    win_free(window[index]->id);
+                    window[index] = NULL;
+                }
+            }
+            num_windows = 0;
+            for (int index = 0; index < MAX_WINDOW_COUNT; index++) {
+                window_index[index] = -1;
+                window[index] = NULL;
             }
 
             if (GNW_texture != NULL) {
                 mem_free(GNW_texture);
+                GNW_texture = NULL;
             }
-
             if (screen_buffer != NULL) {
                 mem_free(screen_buffer);
+                screen_buffer = NULL;
             }
+            buffering = false;
 
             svga_exit();
-
             GNW_input_exit();
             GNW_rect_exit();
             GNW_text_exit();
             colorsClose();
-
-            GNW_win_init_flag = false;
 
 #ifdef _WIN32
             CloseHandle(GNW95_title_mutex);
@@ -248,7 +292,6 @@ void win_exit(void)
     }
 }
 
-// 0x4C22F8
 int win_add(int x, int y, int width, int height, int color, int flags)
 {
     int v23;
@@ -259,15 +302,12 @@ int win_add(int x, int y, int width, int height, int color, int flags)
         return -1;
     }
 
-    if (num_windows == MAX_WINDOW_COUNT) {
+    if (num_windows < 0 || num_windows >= MAX_WINDOW_COUNT) {
         return -1;
     }
-
-    if (width > rectGetWidth(&scr_size)) {
-        return -1;
-    }
-
-    if (height > rectGetHeight(&scr_size)) {
+    if (width <= 0 || height <= 0
+        || width > rectGetWidth(&scr_size)
+        || height > rectGetHeight(&scr_size)) {
         return -1;
     }
 
@@ -276,15 +316,20 @@ int win_add(int x, int y, int width, int height, int color, int flags)
         return -1;
     }
 
-    w->buffer = (unsigned char*)mem_malloc(width * height);
+    w->buffer = (unsigned char*)mem_malloc((size_t)width * (size_t)height);
     if (w->buffer == NULL) {
         mem_free(w);
         return -1;
     }
 
     int index = 1;
-    while (GNW_find(index) != NULL) {
+    while (index < MAX_WINDOW_COUNT && GNW_find(index) != NULL) {
         index++;
+    }
+    if (index >= MAX_WINDOW_COUNT) {
+        mem_free(w->buffer);
+        mem_free(w);
+        return -1;
     }
 
     w->id = index;
@@ -301,13 +346,16 @@ int win_add(int x, int y, int width, int height, int color, int flags)
 
     if (color == 256) {
         if (GNW_texture == NULL) {
-            color = colorTable[GNW_wcolor[0]];
+            color = colorTable[GNW_wcolor[0] & 0x7FFF];
         }
-    } else if ((color & 0xFF00) != 0) {
-        int colorIndex = (color & 0xFF) - 1;
-        color = (color & ~0xFFFF) | colorTable[GNW_wcolor[colorIndex]];
+    } else {
+        color = gnw_resolve_color(color);
     }
 
+    w->rect.ulx = x;
+    w->rect.uly = y;
+    w->rect.lrx = x + width - 1;
+    w->rect.lry = y + height - 1;
     w->buttonListHead = 0;
     w->hoveredButton = 0;
     w->clickedButton = 0;
@@ -350,39 +398,39 @@ int win_add(int x, int y, int width, int height, int color, int flags)
     return index;
 }
 
+
 // 0x4C2524
 void win_delete(int win)
 {
-    Window* w = GNW_find(win);
-
     if (!GNW_win_init_flag) {
         return;
     }
-
+    Window* w = GNW_find(win);
     if (w == NULL) {
         return;
     }
-
     Rect rect;
     rectCopy(&rect, &(w->rect));
-
     int v1 = window_index[w->id];
+    if (v1 < 0 || v1 >= num_windows || num_windows <= 0) {
+        return;
+    }
     win_free(win);
-
     window_index[win] = -1;
-
     for (int index = v1; index < num_windows - 1; index++) {
         window[index] = window[index + 1];
-        window_index[window[index]->id] = index;
+        if (window[index] != NULL
+            && window[index]->id >= 0 && window[index]->id < MAX_WINDOW_COUNT) {
+            window_index[window[index]->id] = index;
+        }
     }
-
     num_windows--;
-
-    // NOTE: Uninline.
+    if (num_windows >= 0 && num_windows < MAX_WINDOW_COUNT) {
+        window[num_windows] = NULL;
+    }
     win_refresh_all(&rect);
 }
 
-// 0x4C25C8
 static void win_free(int win)
 {
     Window* w = GNW_find(win);
@@ -424,7 +472,7 @@ void win_border(int win)
     }
 
     Window* w = GNW_find(win);
-    if (w == NULL) {
+    if (w == NULL || w->buffer == NULL || w->width < 12 || w->height < 12) {
         return;
     }
 
@@ -435,8 +483,8 @@ void win_border(int win)
 
     draw_box(w->buffer, w->width, 0, 0, w->width - 1, w->height - 1, colorTable[0]);
 
-    draw_shaded_box(w->buffer, w->width, 1, 1, w->width - 2, w->height - 2, colorTable[GNW_wcolor[1]], colorTable[GNW_wcolor[2]]);
-    draw_shaded_box(w->buffer, w->width, 5, 5, w->width - 6, w->height - 6, colorTable[GNW_wcolor[2]], colorTable[GNW_wcolor[1]]);
+    draw_shaded_box(w->buffer, w->width, 1, 1, w->width - 2, w->height - 2, colorTable[GNW_wcolor[1] & 0x7FFF], colorTable[GNW_wcolor[2] & 0x7FFF]);
+    draw_shaded_box(w->buffer, w->width, 5, 5, w->width - 6, w->height - 6, colorTable[GNW_wcolor[2] & 0x7FFF], colorTable[GNW_wcolor[1] & 0x7FFF]);
 }
 
 // 0x4C2754
@@ -466,232 +514,198 @@ void win_set_bk_color(int color)
     }
 }
 
+
 // 0x4C2908
 void win_print(int win, const char* str, int width, int x, int y, int color)
 {
-    unsigned char* buf;
-    int textColor;
-
+    if (!GNW_win_init_flag || str == NULL) {
+        return;
+    }
     Window* w = GNW_find(win);
-
-    if (!GNW_win_init_flag) {
+    if (w == NULL || w->buffer == NULL || w->width <= 0 || w->height <= 0) {
         return;
     }
-
-    if (w == NULL) {
+    if (x < 0 || y < 0 || x >= w->width || y >= w->height || width < 0) {
         return;
     }
-
     if (width == 0) {
-        if (color & 0x040000) {
-            width = text_mono_width(str);
-        } else {
-            width = text_width(str);
-        }
+        width = (color & 0x040000) ? text_mono_width(str) : text_width(str);
     }
-
-    if (width + x > w->width) {
+    if (width <= 0) {
+        return;
+    }
+    if ((long long)width + x > w->width) {
         if (!(color & 0x04000000)) {
             return;
         }
-
         width = w->width - x;
     }
-
-    buf = w->buffer + x + y * w->width;
-
-    if (text_height() + y > w->height) {
+    int height = text_height();
+    if (height <= 0) {
         return;
     }
-
+    // Shadow text writes one row below the glyph box.
+    int neededHeight = height + ((color & FONT_SHADOW) ? 1 : 0);
+    if ((long long)y + neededHeight > w->height) {
+        return;
+    }
+    unsigned char* buf = w->buffer + (size_t)y * (size_t)w->width + x;
     if (!(color & 0x02000000)) {
         if (w->color == 256 && GNW_texture != NULL) {
-            buf_texture(buf, width, text_height(), w->width, GNW_texture, w->tx + x, w->ty + y);
+            buf_texture(buf, width, height, w->width, GNW_texture, w->tx + x, w->ty + y);
         } else {
-            buf_fill(buf, width, text_height(), w->width, w->color);
+            buf_fill(buf, width, height, w->width, w->color & 0xFF);
         }
     }
-
-    if ((color & 0xFF00) != 0) {
-        int colorIndex = (color & 0xFF) - 1;
-        textColor = (color & ~0xFFFF) | colorTable[GNW_wcolor[colorIndex]];
-    } else {
-        textColor = color;
-    }
-
+    int textColor = gnw_resolve_color(color);
     text_to_buf(buf, str, width, w->width, textColor);
-
     if (color & 0x01000000) {
-        // TODO: Check.
         Rect rect;
         rect.ulx = w->rect.ulx + x;
         rect.uly = w->rect.uly + y;
-        rect.lrx = rect.ulx + width;
-        rect.lry = rect.uly + text_height();
+        rect.lrx = rect.ulx + width - 1;
+        rect.lry = rect.uly + neededHeight - 1;
         GNW_win_refresh(w, &rect, NULL);
     }
 }
 
+
 // 0x4C2A98
 void win_text(int win, char** fileNameList, int fileNameListLength, int maxWidth, int x, int y, int color)
 {
+    if (!GNW_win_init_flag || fileNameList == NULL || fileNameListLength <= 0) {
+        return;
+    }
     Window* w = GNW_find(win);
-
-    if (!GNW_win_init_flag) {
+    if (w == NULL || w->buffer == NULL) {
         return;
     }
-
-    if (w == NULL) {
-        return;
-    }
-
-    int width = w->width;
-    unsigned char* ptr = w->buffer + y * width + x;
+    if (fileNameListLength > 10000) fileNameListLength = 10000;
     int lineHeight = text_height();
-
-    int step = width * lineHeight;
-    int v1 = lineHeight / 2;
-    int v2 = v1 + 1;
-    int v3 = maxWidth - 1;
-
+    if (lineHeight <= 0 || x < 0 || y < 0 || maxWidth < 0) {
+        return;
+    }
     for (int index = 0; index < fileNameListLength; index++) {
+        long long lineY = (long long)y + (long long)index * lineHeight;
+        if (lineY + lineHeight > w->height) {
+            break;
+        }
         char* fileName = fileNameList[index];
+        if (fileName == NULL) {
+            continue;
+        }
         if (*fileName != '\0') {
-            win_print(win, fileName, maxWidth, x, y, color);
-        } else {
-            if (maxWidth != 0) {
-                draw_line(ptr, width, 0, v1, v3, v1, colorTable[GNW_wcolor[2]]);
-                draw_line(ptr, width, 0, v2, v3, v2, colorTable[GNW_wcolor[1]]);
+            win_print(win, fileName, maxWidth, x, (int)lineY, color);
+        } else if (maxWidth > 0 && (long long)x + maxWidth <= w->width) {
+            unsigned char* ptr = w->buffer + (size_t)lineY * (size_t)w->width + x;
+            int v1 = lineHeight / 2;
+            int v2 = v1 + 1;
+            if (v2 < lineHeight) {
+                draw_line(ptr, w->width, 0, v1, maxWidth - 1, v1, colorTable[GNW_wcolor[2] & 0x7FFF]);
+                draw_line(ptr, w->width, 0, v2, maxWidth - 1, v2, colorTable[GNW_wcolor[1] & 0x7FFF]);
             }
         }
-
-        ptr += step;
-        y += lineHeight;
     }
 }
+
 
 // 0x4C2BE0
 void win_line(int win, int left, int top, int right, int bottom, int color)
 {
+    if (!GNW_win_init_flag) return;
     Window* w = GNW_find(win);
-
-    if (!GNW_win_init_flag) {
+    if (w == NULL || w->buffer == NULL || w->width <= 0 || w->height <= 0) return;
+    color = gnw_resolve_color(color);
+    // Reject lines entirely outside, clamp endpoints into the window.
+    if ((left < 0 && right < 0) || (left >= w->width && right >= w->width)
+        || (top < 0 && bottom < 0) || (top >= w->height && bottom >= w->height)) {
         return;
     }
-
-    if (w == NULL) {
-        return;
-    }
-
-    if ((color & 0xFF00) != 0) {
-        int colorIndex = (color & 0xFF) - 1;
-        color = (color & ~0xFFFF) | colorTable[GNW_wcolor[colorIndex]];
-    }
-
+    left = gnw_clamp_int(left, 0, w->width - 1);
+    right = gnw_clamp_int(right, 0, w->width - 1);
+    top = gnw_clamp_int(top, 0, w->height - 1);
+    bottom = gnw_clamp_int(bottom, 0, w->height - 1);
     draw_line(w->buffer, w->width, left, top, right, bottom, color);
 }
+
 
 // 0x4C2C44
 void win_box(int win, int left, int top, int right, int bottom, int color)
 {
+    if (!GNW_win_init_flag) return;
     Window* w = GNW_find(win);
-
-    if (!GNW_win_init_flag) {
-        return;
-    }
-
-    if (w == NULL) {
-        return;
-    }
-
-    if ((color & 0xFF00) != 0) {
-        int colorIndex = (color & 0xFF) - 1;
-        color = (color & ~0xFFFF) | colorTable[GNW_wcolor[colorIndex]];
-    }
-
-    if (right < left) {
-        int tmp = left;
-        left = right;
-        right = tmp;
-    }
-
-    if (bottom < top) {
-        int tmp = top;
-        top = bottom;
-        bottom = tmp;
-    }
-
+    if (w == NULL || w->buffer == NULL || w->width <= 0 || w->height <= 0) return;
+    color = gnw_resolve_color(color);
+    if (right < left) { int tmp = left; left = right; right = tmp; }
+    if (bottom < top) { int tmp = top; top = bottom; bottom = tmp; }
+    if (right < 0 || bottom < 0 || left >= w->width || top >= w->height) return;
+    left = gnw_clamp_int(left, 0, w->width - 1);
+    right = gnw_clamp_int(right, 0, w->width - 1);
+    top = gnw_clamp_int(top, 0, w->height - 1);
+    bottom = gnw_clamp_int(bottom, 0, w->height - 1);
     draw_box(w->buffer, w->width, left, top, right, bottom, color);
 }
+
 
 // 0x4C2CD4
 void win_shaded_box(int id, int ulx, int uly, int lrx, int lry, int color1, int color2)
 {
+    if (!GNW_win_init_flag) return;
     Window* w = GNW_find(id);
-
-    if (!GNW_win_init_flag) {
-        return;
-    }
-
-    if (w == NULL) {
-        return;
-    }
-
-    if ((color1 & 0xFF00) != 0) {
-        color1 = (color1 & 0xFFFF0000) | colorTable[GNW_wcolor[(color1 & 0xFFFF) - 257]];
-    }
-
-    if ((color2 & 0xFF00) != 0) {
-        color2 = (color2 & 0xFFFF0000) | colorTable[GNW_wcolor[(color2 & 0xFFFF) - 257]];
-    }
-
+    if (w == NULL || w->buffer == NULL || w->width <= 0 || w->height <= 0) return;
+    color1 = gnw_resolve_color(color1);
+    color2 = gnw_resolve_color(color2);
+    if (lrx < ulx) { int tmp = ulx; ulx = lrx; lrx = tmp; }
+    if (lry < uly) { int tmp = uly; uly = lry; lry = tmp; }
+    if (lrx < 0 || lry < 0 || ulx >= w->width || uly >= w->height) return;
+    ulx = gnw_clamp_int(ulx, 0, w->width - 1);
+    lrx = gnw_clamp_int(lrx, 0, w->width - 1);
+    uly = gnw_clamp_int(uly, 0, w->height - 1);
+    lry = gnw_clamp_int(lry, 0, w->height - 1);
     draw_shaded_box(w->buffer, w->width, ulx, uly, lrx, lry, color1, color2);
 }
+
 
 // 0x4C2D84
 void win_fill(int win, int x, int y, int width, int height, int color)
 {
+    if (!GNW_win_init_flag) return;
     Window* w = GNW_find(win);
-
-    if (!GNW_win_init_flag) {
-        return;
-    }
-
-    if (w == NULL) {
-        return;
-    }
-
+    if (w == NULL || w->buffer == NULL || w->width <= 0 || w->height <= 0) return;
+    if (width <= 0 || height <= 0) return;
+    // Clip the rectangle to the window.
+    long long x1 = x, y1 = y;
+    long long x2 = (long long)x + width, y2 = (long long)y + height;
+    if (x2 <= 0 || y2 <= 0 || x1 >= w->width || y1 >= w->height) return;
+    if (x1 < 0) x1 = 0;
+    if (y1 < 0) y1 = 0;
+    if (x2 > w->width) x2 = w->width;
+    if (y2 > w->height) y2 = w->height;
+    int clipWidth = (int)(x2 - x1);
+    int clipHeight = (int)(y2 - y1);
+    unsigned char* buf = w->buffer + (size_t)y1 * (size_t)w->width + (size_t)x1;
     if (color == 256) {
         if (GNW_texture != NULL) {
-            buf_texture(w->buffer + w->width * y + x, width, height, w->width, GNW_texture, x + w->tx, y + w->ty);
-        } else {
-            color = colorTable[GNW_wcolor[0]] & 0xFF;
+            buf_texture(buf, clipWidth, clipHeight, w->width, GNW_texture,
+                (int)(x1 + w->tx), (int)(y1 + w->ty));
+            return;
         }
-    } else if ((color & 0xFF00) != 0) {
-        int colorIndex = (color & 0xFF) - 1;
-        color = (color & ~0xFFFF) | colorTable[GNW_wcolor[colorIndex]];
+        color = colorTable[GNW_wcolor[0] & 0x7FFF] & 0xFF;
+    } else {
+        color = gnw_resolve_color(color) & 0xFF;
     }
-
-    if (color < 256) {
-        buf_fill(w->buffer + w->width * y + x, width, height, w->width, color);
-    }
+    buf_fill(buf, clipWidth, clipHeight, w->width, color);
 }
+
 
 // 0x4C2E68
 void win_show(int win)
 {
-    Window* w;
-    int v3;
-    int v5;
-    int v7;
-    Window* v6;
-
-    w = GNW_find(win);
-    v3 = window_index[w->id];
-
-    if (!GNW_win_init_flag) {
-        return;
-    }
+    if (!GNW_win_init_flag) return;
+    Window* w = GNW_find(win);
+    if (w == NULL) return;
+    int v3 = window_index[w->id];
+    if (v3 < 0 || v3 >= num_windows) return;
 
     if (w->flags & WINDOW_HIDDEN) {
         w->flags &= ~WINDOW_HIDDEN;
@@ -700,23 +714,25 @@ void win_show(int win)
         }
     }
 
-    v5 = num_windows - 1;
+    int v5 = num_windows - 1;
     if (v3 < v5 && !(w->flags & WINDOW_DONT_MOVE_TOP)) {
-        v7 = v3;
-        while (v3 < v5 && ((w->flags & WINDOW_MOVE_ON_TOP) || !(window[v7 + 1]->flags & WINDOW_MOVE_ON_TOP))) {
-            v6 = window[v7 + 1];
+        int v7 = v3;
+        while (v3 < v5 && v7 + 1 < num_windows && window[v7 + 1] != NULL
+            && ((w->flags & WINDOW_MOVE_ON_TOP) || !(window[v7 + 1]->flags & WINDOW_MOVE_ON_TOP))) {
+            Window* v6 = window[v7 + 1];
             window[v7] = v6;
             v7++;
-            window_index[v6->id] = v3++;
+            if (v6->id >= 0 && v6->id < MAX_WINDOW_COUNT) {
+                window_index[v6->id] = v3;
+            }
+            v3++;
         }
-
         window[v3] = w;
         window_index[w->id] = v3;
         GNW_win_refresh(w, &(w->rect), NULL);
     }
 }
 
-// 0x4C2F20
 void win_hide(int win)
 {
     if (!GNW_win_init_flag) {
@@ -750,25 +766,21 @@ void win_move(int win, int x, int y)
     Rect rect;
     rectCopy(&rect, &(w->rect));
 
-    if (x < 0) {
-        x = 0;
-    }
-
-    if (y < 0) {
-        y = 0;
-    }
-
+    long long lx = x;
+    long long ly = y;
+    if (lx < 0) lx = 0;
+    if (ly < 0) ly = 0;
     if ((w->flags & WINDOW_MANAGED) != 0) {
-        x += 2;
+        lx += 2;
     }
-
-    if (x + w->width - 1 > scr_size.lrx) {
-        x = scr_size.lrx - w->width + 1;
-    }
-
-    if (y + w->height - 1 > scr_size.lry) {
-        y = scr_size.lry - w->height + 1;
-    }
+    long long maxX = (long long)scr_size.lrx - w->width + 1;
+    long long maxY = (long long)scr_size.lry - w->height + 1;
+    if (maxX < 0) maxX = 0;
+    if (maxY < 0) maxY = 0;
+    if (lx > maxX) lx = maxX;
+    if (ly > maxY) ly = maxY;
+    x = (int)lx;
+    y = (int)ly;
 
     if ((w->flags & WINDOW_MANAGED) != 0) {
         // TODO: Not sure what this means.
@@ -814,7 +826,7 @@ void win_draw_rect(int win, const Rect* rect)
         return;
     }
 
-    if (w == NULL) {
+    if (w == NULL || rect == NULL) {
         return;
     }
 
@@ -831,9 +843,11 @@ void GNW_win_refresh(Window* w, Rect* rect, unsigned char* a3)
     RectPtr v26, v20, v23, v24;
     int dest_pitch;
 
-    // TODO: Get rid of this.
     dest_pitch = 0;
 
+    if (w == NULL || rect == NULL) {
+        return;
+    }
     if ((w->flags & WINDOW_HIDDEN) != 0) {
         return;
     }
@@ -848,14 +862,21 @@ void GNW_win_refresh(Window* w, Rect* rect, unsigned char* a3)
 
         v26->next = NULL;
 
-        v26->rect.ulx = std::max(w->rect.ulx, rect->ulx);
-        v26->rect.uly = std::max(w->rect.uly, rect->uly);
-        v26->rect.lrx = std::min(w->rect.lrx, rect->lrx);
-        v26->rect.lry = std::min(w->rect.lry, rect->lry);
+        // Intersect with the window and the screen: screen-buffer and
+        // scr_blit indexing below assumes on-screen coordinates.
+        v26->rect.ulx = std::max(std::max(w->rect.ulx, rect->ulx), scr_size.ulx);
+        v26->rect.uly = std::max(std::max(w->rect.uly, rect->uly), scr_size.uly);
+        v26->rect.lrx = std::min(std::min(w->rect.lrx, rect->lrx), scr_size.lrx);
+        v26->rect.lry = std::min(std::min(w->rect.lry, rect->lry), scr_size.lry);
 
         if (v26->rect.lrx >= v26->rect.ulx && v26->rect.lry >= v26->rect.uly) {
             if (a3) {
-                dest_pitch = rect->lrx - rect->ulx + 1;
+                long long pitch = (long long)rect->lrx - rect->ulx + 1;
+                if (pitch <= 0 || pitch > 8192) {
+                    rect_free(v26);
+                    return;
+                }
+                dest_pitch = (int)pitch;
             }
 
             win_clip(w, &v26, a3);
@@ -866,7 +887,7 @@ void GNW_win_refresh(Window* w, Rect* rect, unsigned char* a3)
                     GNW_button_refresh(w, &(v20->rect));
 
                     if (a3) {
-                        if (buffering && (w->flags & WINDOW_TRANSPARENT)) {
+                        if (buffering && (w->flags & WINDOW_TRANSPARENT) && w->blitProc != NULL) {
                             w->blitProc(w->buffer + v20->rect.ulx - w->rect.ulx + (v20->rect.uly - w->rect.uly) * w->width,
                                 v20->rect.lrx - v20->rect.ulx + 1,
                                 v20->rect.lry - v20->rect.uly + 1,
@@ -884,7 +905,7 @@ void GNW_win_refresh(Window* w, Rect* rect, unsigned char* a3)
                         }
                     } else {
                         if (buffering) {
-                            if (w->flags & WINDOW_TRANSPARENT) {
+                            if ((w->flags & WINDOW_TRANSPARENT) && w->blitProc != NULL && screen_buffer != NULL) {
                                 w->blitProc(
                                     w->buffer + v20->rect.ulx - w->rect.ulx + (v20->rect.uly - w->rect.uly) * w->width,
                                     v20->rect.lrx - v20->rect.ulx + 1,
@@ -892,7 +913,7 @@ void GNW_win_refresh(Window* w, Rect* rect, unsigned char* a3)
                                     w->width,
                                     screen_buffer + v20->rect.uly * (scr_size.lrx - scr_size.ulx + 1) + v20->rect.ulx,
                                     scr_size.lrx - scr_size.ulx + 1);
-                            } else {
+                            } else if (screen_buffer != NULL) {
                                 buf_to_buf(
                                     w->buffer + v20->rect.ulx - w->rect.ulx + (v20->rect.uly - w->rect.uly) * w->width,
                                     v20->rect.lrx - v20->rect.ulx + 1,
@@ -901,11 +922,11 @@ void GNW_win_refresh(Window* w, Rect* rect, unsigned char* a3)
                                     screen_buffer + v20->rect.uly * (scr_size.lrx - scr_size.ulx + 1) + v20->rect.ulx,
                                     scr_size.lrx - scr_size.ulx + 1);
                             }
-                        } else {
+                        } else if (scr_blit != NULL && w->buffer != NULL) {
                             scr_blit(
                                 w->buffer + v20->rect.ulx - w->rect.ulx + (v20->rect.uly - w->rect.uly) * w->width,
                                 w->width,
-                                v20->rect.lry - v20->rect.lry + 1,
+                                v20->rect.lry - v20->rect.uly + 1,
                                 0,
                                 0,
                                 v20->rect.lrx - v20->rect.ulx + 1,
@@ -922,9 +943,10 @@ void GNW_win_refresh(Window* w, Rect* rect, unsigned char* a3)
                 while (v16 != NULL) {
                     int width = v16->rect.lrx - v16->rect.ulx + 1;
                     int height = v16->rect.lry - v16->rect.uly + 1;
-                    unsigned char* buf = (unsigned char*)mem_malloc(width * height);
+                    unsigned char* buf = (width > 0 && height > 0)
+                        ? (unsigned char*)mem_malloc((size_t)width * (size_t)height) : NULL;
                     if (buf != NULL) {
-                        buf_fill(buf, width, height, width, bk_color);
+                        buf_fill(buf, width, height, width, bk_color & 0xFF);
                         if (dest_pitch != 0) {
                             buf_to_buf(
                                 buf,
@@ -934,14 +956,14 @@ void GNW_win_refresh(Window* w, Rect* rect, unsigned char* a3)
                                 a3 + dest_pitch * (v16->rect.uly - rect->uly) + v16->rect.ulx - rect->ulx,
                                 dest_pitch);
                         } else {
-                            if (buffering) {
+                            if (buffering && screen_buffer != NULL) {
                                 buf_to_buf(buf,
                                     width,
                                     height,
                                     width,
                                     screen_buffer + v16->rect.uly * (scr_size.lrx - scr_size.ulx + 1) + v16->rect.ulx,
                                     scr_size.lrx - scr_size.ulx + 1);
-                            } else {
+                            } else if (scr_blit != NULL) {
                                 scr_blit(buf, width, height, 0, 0, width, height, v16->rect.ulx, v16->rect.uly);
                             }
                         }
@@ -956,7 +978,7 @@ void GNW_win_refresh(Window* w, Rect* rect, unsigned char* a3)
             while (v23) {
                 v24 = v23->next;
 
-                if (buffering && !a3) {
+                if (buffering && !a3 && screen_buffer != NULL && scr_blit != NULL) {
                     scr_blit(
                         screen_buffer + v23->rect.ulx + (scr_size.lrx - scr_size.ulx + 1) * v23->rect.uly,
                         scr_size.lrx - scr_size.ulx + 1,
@@ -998,14 +1020,20 @@ static void win_clip(Window* w, RectPtr* rectListNodePtr, unsigned char* a3)
 {
     int win;
 
-    for (win = window_index[w->id] + 1; win < num_windows; win++) {
+    if (w == NULL || rectListNodePtr == NULL
+        || w->id < 0 || w->id >= MAX_WINDOW_COUNT) {
+        return;
+    }
+    int startIndex = window_index[w->id];
+    if (startIndex < 0) startIndex = 0;
+    for (win = startIndex + 1; win < num_windows && win < MAX_WINDOW_COUNT; win++) {
         if (*rectListNodePtr == NULL) {
             break;
         }
 
         // TODO: Review.
         Window* w = window[win];
-        if (!(w->flags & WINDOW_HIDDEN)) {
+        if (w != NULL && !(w->flags & WINDOW_HIDDEN)) {
             if (!buffering || !(w->flags & WINDOW_TRANSPARENT)) {
                 rect_clip_list(rectListNodePtr, &(w->rect));
             } else {
@@ -1050,7 +1078,9 @@ void win_drag(int win)
         mouse_info();
     }
 
-    if ((w->flags & WINDOW_MANAGED) && (w->rect.ulx & 3)) {
+    // Input processing above may have deleted this window.
+    w = GNW_find(win);
+    if (w != NULL && (w->flags & WINDOW_MANAGED) && (w->rect.ulx & 3)) {
         win_move(w->id, w->rect.ulx, w->rect.uly);
     }
 }
@@ -1058,49 +1088,53 @@ void win_drag(int win)
 // 0x4C38B0
 void win_get_mouse_buf(unsigned char* a1)
 {
+    if (a1 == NULL) return;
     Rect rect;
     mouse_get_rect(&rect);
     refresh_all(&rect, a1);
 }
 
+
 // 0x4C38CC
 static void refresh_all(Rect* rect, unsigned char* a2)
 {
+    if (rect == NULL) return;
+    int previous = doing_refresh_all;
     doing_refresh_all = 1;
-
-    for (int index = 0; index < num_windows; index++) {
-        GNW_win_refresh(window[index], rect, a2);
+    int count = num_windows;
+    if (count < 0) count = 0;
+    if (count > MAX_WINDOW_COUNT) count = MAX_WINDOW_COUNT;
+    for (int index = 0; index < count; index++) {
+        if (window[index] != NULL) {
+            GNW_win_refresh(window[index], rect, a2);
+        }
     }
-
-    doing_refresh_all = 0;
-
-    if (a2 == NULL) {
-        if (!mouse_hidden()) {
-            if (mouse_in(rect->ulx, rect->uly, rect->lrx, rect->lry)) {
-                mouse_show();
-            }
+    doing_refresh_all = previous;
+    if (a2 == NULL && !mouse_hidden()) {
+        if (mouse_in(rect->ulx, rect->uly, rect->lrx, rect->lry)) {
+            mouse_show();
         }
     }
 }
 
+
 // 0x4C3940
 Window* GNW_find(int win)
 {
-    int v0;
-
-    if (win == -1) {
+    if (win < 0 || win >= MAX_WINDOW_COUNT) {
         return NULL;
     }
-
-    v0 = window_index[win];
-    if (v0 == -1) {
+    int v0 = window_index[win];
+    if (v0 < 0 || v0 >= num_windows || v0 >= MAX_WINDOW_COUNT) {
         return NULL;
     }
-
-    return window[v0];
+    Window* w = window[v0];
+    if (w == NULL || w->id != win) {
+        return NULL;
+    }
+    return w;
 }
 
-// 0x4C3968
 unsigned char* win_get_buf(int win)
 {
     Window* w = GNW_find(win);
@@ -1119,9 +1153,11 @@ unsigned char* win_get_buf(int win)
 // 0x4C3984
 int win_get_top_win(int x, int y)
 {
-    for (int index = num_windows - 1; index >= 0; index--) {
+    int count = num_windows;
+    if (count > MAX_WINDOW_COUNT) count = MAX_WINDOW_COUNT;
+    for (int index = count - 1; index >= 0; index--) {
         Window* w = window[index];
-        if (x >= w->rect.ulx && x <= w->rect.lrx
+        if (w != NULL && x >= w->rect.ulx && x <= w->rect.lrx
             && y >= w->rect.uly && y <= w->rect.lry) {
             return w->id;
         }
@@ -1175,6 +1211,7 @@ int win_get_rect(int win, Rect* rect)
         return -1;
     }
 
+    if (rect == NULL) return -1;
     rectCopy(rect, &(w->rect));
 
     return 0;
@@ -1201,32 +1238,37 @@ int win_top_menu_rect(int ignoreWin, Rect* rect)
     return 0;
 }
 
+
 // 0x4C3A34
 int win_check_all_buttons()
 {
     if (!GNW_win_init_flag) {
         return -1;
     }
-
     int v1 = -1;
     for (int index = num_windows - 1; index >= 1; index--) {
-        if (GNW_check_buttons(window[index], &v1) == 0) {
-            break;
-        }
-
-        if ((window[index]->flags & WINDOW_MODAL) != 0) {
+        if (index >= num_windows || index >= MAX_WINDOW_COUNT) continue;
+        Window* w = window[index];
+        if (w == NULL) continue;
+        int id = w->id;
+        bool modal = (w->flags & WINDOW_MODAL) != 0;
+        int rc = GNW_check_buttons(w, &v1);
+        // A button callback may have deleted the window.
+        if (rc == 0 || modal || GNW_find(id) == NULL) {
             break;
         }
     }
-
     return v1;
 }
 
-// 0x4C3A94
 Button* GNW_find_button(int btn, Window** windowPtr)
 {
-    for (int index = 0; index < num_windows; index++) {
+    int count = num_windows;
+    if (count < 0) count = 0;
+    if (count > MAX_WINDOW_COUNT) count = MAX_WINDOW_COUNT;
+    for (int index = 0; index < count; index++) {
         Window* w = window[index];
+        if (w == NULL) continue;
         Button* button = w->buttonListHead;
         while (button != NULL) {
             if (button->id == btn) {
@@ -1252,9 +1294,13 @@ int GNW_check_menu_bars(int a1)
 
     int v1 = a1;
     for (int index = num_windows - 1; index >= 1; index--) {
+        if (index >= num_windows || index >= MAX_WINDOW_COUNT) continue;
         Window* w = window[index];
-        if (w->menuBar != NULL) {
-            for (int pulldownIndex = 0; pulldownIndex < w->menuBar->pulldownsLength; pulldownIndex++) {
+        if (w != NULL && w->menuBar != NULL) {
+            int pulldownsLength = w->menuBar->pulldownsLength;
+            if (pulldownsLength < 0) pulldownsLength = 0;
+            if (pulldownsLength > 64) pulldownsLength = 64;
+            for (int pulldownIndex = 0; pulldownIndex < pulldownsLength; pulldownIndex++) {
                 if (v1 == w->menuBar->pulldowns[pulldownIndex].keyCode) {
                     v1 = GNW_process_menu(w->menuBar, pulldownIndex);
                     break;
@@ -1262,7 +1308,7 @@ int GNW_check_menu_bars(int a1)
             }
         }
 
-        if ((w->flags & 0x10) != 0) {
+        if (w == NULL || (w->flags & 0x10) != 0) {
             break;
         }
     }
@@ -1322,24 +1368,28 @@ void win_set_trans_b2b(int id, WindowBlitProc* trans_b2b)
 // 0x4C422C
 static void* colorOpen(const char* path)
 {
+    if (path == NULL) return NULL;
     return db_fopen(path, "rb");
 }
 
 // 0x4C4298
 static int colorRead(void* handle, void* buf, size_t count)
 {
+    if (handle == NULL || buf == NULL) return -1;
     return db_fread(buf, 1, count, reinterpret_cast<DB_FILE*>(handle));
 }
 
 // 0x4C42A0
 static int colorClose(void* handle)
 {
+    if (handle == NULL) return -1;
     return db_fclose(reinterpret_cast<DB_FILE*>(handle));
 }
 
 // 0x4C42B8
 bool GNWSystemError(const char* text)
 {
+    if (text == NULL) text = "";
     SDL_Cursor* prev = SDL_GetCursor();
     SDL_Cursor* cursor = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_ARROW);
     SDL_SetCursor(cursor);

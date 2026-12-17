@@ -1,5 +1,7 @@
 #include "int/sound.h"
 
+#include <limits.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -52,7 +54,6 @@ static long soundSeekData(int fileHandle, long offset, int origin);
 static int soundCloseData(int fileHandle);
 static char* defaultMangler(char* fname);
 static void refreshSoundBuffers(Sound* sound);
-static int preloadBuffers(Sound* sound);
 static int addSoundData(Sound* sound, unsigned char* buf, int size);
 static Uint32 doTimerEvent(Uint32 interval, void* param);
 static void removeTimedEvent(SDL_TimerID* timerId);
@@ -182,14 +183,33 @@ static void defaultFree(void* ptr)
 // 0x499C98
 void soundRegisterAlloc(SoundMallocFunc* mallocProc, SoundReallocFunc* reallocProc, SoundFreeFunc* freeProc)
 {
-    mallocPtr = mallocProc;
-    reallocPtr = reallocProc;
-    freePtr = freeProc;
+    if (mallocProc != NULL) {
+        mallocPtr = mallocProc;
+    }
+    if (reallocProc != NULL) {
+        reallocPtr = reallocProc;
+    }
+    if (freeProc != NULL) {
+        freePtr = freeProc;
+    }
+}
+
+static bool isSoundAlive(Sound* sound)
+{
+    for (Sound* curr = soundMgrList; curr != NULL; curr = curr->next) {
+        if (curr == sound) {
+            return true;
+        }
+    }
+    return false;
 }
 
 // 0x499CAC
 static long soundFileSize(int fileHandle)
 {
+    if (fileHandle < 0) {
+        return -1;
+    }
     long pos;
     long size;
 
@@ -203,43 +223,52 @@ static long soundFileSize(int fileHandle)
 // 0x499CE0
 static long soundTellData(int fileHandle)
 {
-    return compat_tell(fileHandle);
+    return fileHandle < 0 ? -1 : compat_tell(fileHandle);
 }
 
 // 0x499CE8
 static int soundWriteData(int fileHandle, const void* buf, unsigned int size)
 {
+    if (fileHandle < 0 || (buf == NULL && size != 0)) {
+        return -1;
+    }
     return write(fileHandle, buf, size);
 }
 
 // 0x499CF0
 static int soundReadData(int fileHandle, void* buf, unsigned int size)
 {
+    if (fileHandle < 0 || (buf == NULL && size != 0)) {
+        return -1;
+    }
     return read(fileHandle, buf, size);
 }
 
 // 0x499CF8
 static int soundOpenData(const char* filePath, int flags)
 {
+    if (filePath == NULL) {
+        return -1;
+    }
     return open(filePath, flags);
 }
 
 // 0x499D04
 static long soundSeekData(int fileHandle, long offset, int origin)
 {
-    return lseek(fileHandle, offset, origin);
+    return fileHandle < 0 ? -1 : lseek(fileHandle, offset, origin);
 }
 
 // 0x499D0C
 static int soundCloseData(int fileHandle)
 {
-    return close(fileHandle);
+    return fileHandle < 0 ? -1 : close(fileHandle);
 }
 
 // 0x499D1C
 static char* defaultMangler(char* fname)
 {
-    return fname;
+    return fname != NULL ? fname : (char*)"";
 }
 
 // 0x499D20
@@ -259,6 +288,11 @@ const char* soundError(int err)
 // 0x499D40
 static void refreshSoundBuffers(Sound* sound)
 {
+    if (sound == NULL || sound->data == NULL || sound->dataSize <= 0
+        || sound->numBuffers <= 0 || sound->io.read == NULL
+        || sound->io.seek == NULL || sound->io.tell == NULL) {
+        return;
+    }
     if (sound->soundFlags & 0x80) {
         return;
     }
@@ -289,15 +323,24 @@ static void refreshSoundBuffers(Sound* sound)
     }
     sound->lastPosition = readPos;
 
-    if (sound->fileSize < sound->numBytesRead) {
-        int v3;
-        do {
-            v3 = sound->numBytesRead - sound->fileSize;
-            sound->numBytesRead = v3;
-        } while (v3 > sound->fileSize);
+    if (sound->fileSize <= 0) {
+        sound->numBytesRead = 0;
+    } else if (sound->numBytesRead > sound->fileSize) {
+        // Wrap into [1, fileSize] (original loop spun forever at
+        // fileSize == 0 and was O(n) otherwise; C15).
+        sound->numBytesRead = (sound->numBytesRead - 1) % sound->fileSize + 1;
+    }
+    if (sound->numBytesRead < 0) {
+        sound->numBytesRead = 0;
     }
 
-    int v6 = readPos / sound->dataSize;
+    int v6 = (int)(readPos / (unsigned int)sound->dataSize);
+    if (v6 >= sound->numBuffers) {
+        v6 = sound->numBuffers - 1;
+    }
+    if (sound->lastUpdate < 0 || sound->lastUpdate >= sound->numBuffers) {
+        sound->lastUpdate = 0;
+    }
     if (sound->lastUpdate == v6) {
         return;
     }
@@ -309,11 +352,20 @@ static void refreshSoundBuffers(Sound* sound)
         v53 = v6 - sound->lastUpdate;
     }
 
-    if (sound->dataSize * v53 >= sound->readLimit) {
+    if (v53 < 0) {
+        v53 = 0;
+    }
+    if (v53 > sound->numBuffers) {
+        v53 = sound->numBuffers;
+    }
+    if (sound->readLimit <= 0) {
+        return;
+    }
+    if ((long long)sound->dataSize * v53 >= sound->readLimit) {
         v53 = (sound->readLimit + sound->dataSize - 1) / sound->dataSize;
     }
 
-    if (v53 < sound->minReadBuffer) {
+    if (v53 < sound->minReadBuffer || v53 <= 0) {
         return;
     }
 
@@ -326,18 +378,20 @@ static void refreshSoundBuffers(Sound* sound)
         return;
     }
 
-    if (audioBytes1 + audioBytes2 != sound->dataSize * v53) {
+    if ((long long)audioBytes1 + audioBytes2 != (long long)sound->dataSize * v53) {
         debug_printf("locked memory region not big enough, wanted %d (%d * %d), got %d (%d + %d)\n", sound->dataSize * v53, v53, sound->dataSize, audioBytes1 + audioBytes2, audioBytes1, audioBytes2);
         debug_printf("Resetting readBuffers from %d to %d\n", v53, (audioBytes1 + audioBytes2) / sound->dataSize);
 
         v53 = (audioBytes1 + audioBytes2) / sound->dataSize;
-        if (v53 < sound->minReadBuffer) {
+        if (v53 < sound->minReadBuffer || v53 <= 0) {
             debug_printf("No longer above read buffer size, returning\n");
+            audioEngineSoundBufferUnlock(sound->soundBuffer, audioPtr1, audioBytes1, audioPtr2, audioBytes2);
             return;
         }
     }
     unsigned char* audioPtr = (unsigned char*)audioPtr1;
     int audioBytes = audioBytes1;
+    int lockedBuffer = sound->soundBuffer;
     while (--v53 != -1) {
         int bytesRead;
         if (sound->soundFlags & 0x0200) {
@@ -352,7 +406,19 @@ static void refreshSoundBuffers(Sound* sound)
                 }
             }
 
+            if (bytesToRead < 0) {
+                bytesToRead = 0;
+            }
+            if (bytesToRead > sound->dataSize) {
+                bytesToRead = sound->dataSize;
+            }
             bytesRead = sound->io.read(sound->io.fd, sound->data, bytesToRead);
+            if (bytesRead < 0) {
+                bytesRead = 0;
+            }
+            if (bytesRead > bytesToRead) {
+                bytesRead = bytesToRead;
+            }
             if (bytesRead < sound->dataSize) {
                 if (!(sound->soundFlags & 0x20) || (sound->soundFlags & 0x0100)) {
                     memset(sound->data + bytesRead, 0, sound->dataSize - bytesRead);
@@ -364,6 +430,10 @@ static void refreshSoundBuffers(Sound* sound)
                             sound->io.seek(sound->io.fd, sound->field_54, SEEK_SET);
                             if (sound->callback != NULL) {
                                 sound->callback(sound->callbackUserData, 0x0400);
+                                if (!isSoundAlive(sound)) {
+                                    audioEngineSoundBufferUnlock(lockedBuffer, audioPtr1, audioBytes1, audioPtr2, audioBytes2);
+                                    return;
+                                }
                             }
                         } else {
                             if (sound->loops <= 0) {
@@ -371,7 +441,11 @@ static void refreshSoundBuffers(Sound* sound)
                                 sound->field_54 = 0;
                                 sound->loops = 0;
                                 sound->soundFlags &= ~0x20;
-                                bytesRead += sound->io.read(sound->io.fd, sound->data + bytesRead, sound->dataSize - bytesRead);
+                                int extra = sound->io.read(sound->io.fd, sound->data + bytesRead, sound->dataSize - bytesRead);
+                                if (extra > 0) {
+                                    bytesRead += extra > sound->dataSize - bytesRead
+                                        ? sound->dataSize - bytesRead : extra;
+                                }
                                 break;
                             }
 
@@ -380,6 +454,10 @@ static void refreshSoundBuffers(Sound* sound)
 
                             if (sound->callback != NULL) {
                                 sound->callback(sound->callbackUserData, 0x400);
+                                if (!isSoundAlive(sound)) {
+                                    audioEngineSoundBufferUnlock(lockedBuffer, audioPtr1, audioBytes1, audioPtr2, audioBytes2);
+                                    return;
+                                }
                             }
                         }
 
@@ -394,14 +472,36 @@ static void refreshSoundBuffers(Sound* sound)
                             }
                         }
 
+                        if (bytesToRead <= 0) {
+                            break;
+                        }
+                        if (bytesToRead > sound->dataSize - bytesRead) {
+                            bytesToRead = sound->dataSize - bytesRead;
+                        }
                         int v20 = sound->io.read(sound->io.fd, sound->data + bytesRead, bytesToRead);
+                        if (v20 <= 0) {
+                            break;
+                        }
+                        if (v20 > bytesToRead) {
+                            v20 = bytesToRead;
+                        }
                         bytesRead += v20;
                         if (v20 < bytesToRead) {
                             break;
                         }
                     }
+                    if (bytesRead < sound->dataSize) {
+                        memset(sound->data + bytesRead, 0, sound->dataSize - bytesRead);
+                        bytesRead = sound->dataSize;
+                    }
                 }
             }
+        }
+        if (bytesRead < 0) {
+            bytesRead = 0;
+        }
+        if (bytesRead > sound->dataSize) {
+            bytesRead = sound->dataSize;
         }
 
         if (bytesRead > audioBytes) {
@@ -410,9 +510,18 @@ static void refreshSoundBuffers(Sound* sound)
             }
 
             if (audioPtr2 != NULL) {
-                memcpy(audioPtr2, sound->data + audioBytes, bytesRead - audioBytes);
-                audioPtr = (unsigned char*)audioPtr2 + bytesRead - audioBytes;
-                audioBytes = audioBytes2 - bytesRead;
+                int secondBytes = bytesRead - audioBytes;
+                if (secondBytes > (int)audioBytes2) {
+                    secondBytes = (int)audioBytes2;
+                }
+                if (secondBytes > 0) {
+                    memcpy(audioPtr2, sound->data + audioBytes, secondBytes);
+                }
+                audioPtr = (unsigned char*)audioPtr2 + secondBytes;
+                audioBytes = (int)audioBytes2 - secondBytes;
+                if (audioBytes < 0) {
+                    audioBytes = 0;
+                }
             } else {
                 debug_printf("Hm, no second write pointer, but buffer not big enough, this shouldn't happen\n");
             }
@@ -440,6 +549,12 @@ int soundInit(int a1, int num_buffers, int a3, int data_size, int sample_rate)
         return soundErrorno;
     }
 
+    if (num_buffers < 1 || num_buffers > 1024
+        || data_size < 1 || data_size > 1024 * 1024
+        || sample_rate < 1000 || sample_rate > 192000) {
+        soundErrorno = SOUND_UNKNOWN_ERROR;
+        return soundErrorno;
+    }
     sampleRate = sample_rate;
     dataSize = data_size;
     numBuffers = num_buffers;
@@ -456,15 +571,21 @@ int soundInit(int a1, int num_buffers, int a3, int data_size, int sample_rate)
 void soundClose()
 {
     while (soundMgrList != NULL) {
-        Sound* next = soundMgrList->next;
-        soundDelete(soundMgrList);
-        soundMgrList = next;
+        Sound* head = soundMgrList;
+        soundDelete(head);
+        if (soundMgrList == head) {
+            // Deletion failed (e.g. driver not initialized); don't spin.
+            break;
+        }
     }
 
-    if (gFadeSoundsTimerId != -1) {
-        removeTimedEvent(&gFadeSoundsTimerId);
-    }
+    removeTimedEvent(&gFadeSoundsTimerId);
 
+    while (fadeHead != NULL) {
+        FadeSound* next = fadeHead->next;
+        freePtr(fadeHead);
+        fadeHead = next;
+    }
     while (fadeFreeList != NULL) {
         FadeSound* next = fadeFreeList->next;
         freePtr(fadeFreeList);
@@ -475,6 +596,8 @@ void soundClose()
 
     soundErrorno = SOUND_NO_ERROR;
     driverInit = false;
+    deviceInit = 0;
+    numSounds = 0;
 }
 
 // 0x49A688
@@ -486,6 +609,10 @@ Sound* soundAllocate(int type, int soundFlags)
     }
 
     Sound* sound = (Sound*)mallocPtr(sizeof(*sound));
+    if (sound == NULL) {
+        soundErrorno = SOUND_NO_MEMORY_AVAILABLE;
+        return NULL;
+    }
     memset(sound, 0, sizeof(*sound));
 
     memcpy(&(sound->io), &defaultStream, sizeof(defaultStream));
@@ -528,65 +655,87 @@ Sound* soundAllocate(int type, int soundFlags)
     return sound;
 }
 
-// 0x49A88C
 static int preloadBuffers(Sound* sound)
 {
-    unsigned char* buf;
-    int bytes_read;
-    int result;
-    int v15;
-    unsigned char* v14;
-    int size;
+    if (sound == NULL || sound->io.filelength == NULL || sound->io.read == NULL
+        || sound->io.close == NULL || sound->dataSize <= 0 || sound->numBuffers <= 0) {
+        soundErrorno = SOUND_NO_SOUND;
+        return soundErrorno;
+    }
 
-    size = sound->io.filelength(sound->io.fd);
+    long fileLength = sound->io.filelength(sound->io.fd);
+    if (fileLength < 0) {
+        fileLength = 0;
+    }
+    if (fileLength > 256L * 1024 * 1024) {
+        soundErrorno = SOUND_NO_MEMORY_AVAILABLE;
+        return soundErrorno;
+    }
+    int size = (int)fileLength;
     sound->fileSize = size;
 
     if ((sound->type & SOUND_TYPE_STREAMING) != 0) {
         if ((sound->soundFlags & SOUND_LOOPING) == 0) {
             sound->soundFlags |= SOUND_FLAG_0x100 | SOUND_LOOPING;
         }
-
-        if (sound->numBuffers * sound->dataSize >= size) {
-            if (size / sound->dataSize * sound->dataSize != size) {
+        long long bufferBytes = (long long)sound->numBuffers * sound->dataSize;
+        if (bufferBytes >= size) {
+            if (size % sound->dataSize != 0) {
                 size = (size / sound->dataSize + 1) * sound->dataSize;
             }
         } else {
-            size = sound->numBuffers * sound->dataSize;
+            size = (int)bufferBytes;
         }
     } else {
         sound->type &= ~(SOUND_TYPE_MEMORY | SOUND_TYPE_STREAMING);
         sound->type |= SOUND_TYPE_MEMORY;
     }
+    if (size <= 0) {
+        size = sound->dataSize;
+    }
 
-    buf = (unsigned char*)mallocPtr(size);
-    bytes_read = sound->io.read(sound->io.fd, buf, size);
-    if (bytes_read != size) {
-        if ((sound->soundFlags & SOUND_LOOPING) == 0 || (sound->soundFlags & SOUND_FLAG_0x100) != 0) {
-            memset(buf + bytes_read, 0, size - bytes_read);
+    unsigned char* buf = (unsigned char*)mallocPtr(size);
+    if (buf == NULL) {
+        soundErrorno = SOUND_NO_MEMORY_AVAILABLE;
+        return soundErrorno;
+    }
+    memset(buf, 0, size);
+    int bytesRead = sound->io.read(sound->io.fd, buf, size);
+    if (bytesRead < 0) {
+        bytesRead = 0;
+    }
+    if (bytesRead > size) {
+        bytesRead = size;
+    }
+    if (bytesRead != size) {
+        if ((sound->soundFlags & SOUND_LOOPING) == 0
+            || (sound->soundFlags & SOUND_FLAG_0x100) != 0
+            || bytesRead == 0) {
+            // Remainder already zero-filled above.
         } else {
-            v14 = buf + bytes_read;
-            v15 = bytes_read;
-            while (size - v15 > bytes_read) {
-                memcpy(v14, buf, bytes_read);
-                v15 += bytes_read;
-                v14 += bytes_read;
-            }
-
-            if (v15 < size) {
-                memcpy(v14, buf, size - v15);
+            int filled = bytesRead;
+            while (filled < size) {
+                int chunk = size - filled > bytesRead ? bytesRead : size - filled;
+                memcpy(buf + filled, buf, chunk);
+                filled += chunk;
             }
         }
     }
 
-    result = soundSetData(sound, buf, size);
+    int result = soundSetData(sound, buf, size);
     freePtr(buf);
 
     if ((sound->type & SOUND_TYPE_MEMORY) != 0) {
-        sound->io.close(sound->io.fd);
-        sound->io.fd = -1;
+        if (sound->io.fd != -1) {
+            sound->io.close(sound->io.fd);
+            sound->io.fd = -1;
+        }
     } else {
         if (sound->data == NULL) {
             sound->data = (unsigned char*)mallocPtr(sound->dataSize);
+            if (sound->data != NULL) {
+                memset(sound->data, 0, sound->dataSize);
+            }
         }
     }
 
@@ -606,7 +755,16 @@ int soundLoad(Sound* sound, char* filePath)
         return soundErrorno;
     }
 
-    sound->io.fd = sound->io.open(nameMangler(filePath), 0x0200);
+    if (filePath == NULL || sound->io.open == NULL || nameMangler == NULL) {
+        soundErrorno = SOUND_FILE_NOT_FOUND;
+        return soundErrorno;
+    }
+    char* mangled = nameMangler(filePath);
+    if (mangled == NULL) {
+        soundErrorno = SOUND_FILE_NOT_FOUND;
+        return soundErrorno;
+    }
+    sound->io.fd = sound->io.open(mangled, 0x0200);
     if (sound->io.fd == -1) {
         soundErrorno = SOUND_FILE_NOT_FOUND;
         return soundErrorno;
@@ -618,7 +776,7 @@ int soundLoad(Sound* sound, char* filePath)
 // 0x49AA88
 int soundRewind(Sound* sound)
 {
-    bool hr;
+    bool hr = false;
 
     if (!driverInit) {
         soundErrorno = SOUND_NOT_INITIALIZED;
@@ -631,7 +789,9 @@ int soundRewind(Sound* sound)
     }
 
     if ((sound->type & SOUND_TYPE_STREAMING) != 0) {
-        sound->io.seek(sound->io.fd, 0, SEEK_SET);
+        if (sound->io.seek != NULL) {
+            sound->io.seek(sound->io.fd, 0, SEEK_SET);
+        }
         sound->lastUpdate = 0;
         sound->lastPosition = 0;
         sound->numBytesRead = 0;
@@ -656,6 +816,10 @@ int soundRewind(Sound* sound)
 // 0x49AB4C
 static int addSoundData(Sound* sound, unsigned char* buf, int size)
 {
+    if (sound == NULL || buf == NULL || size <= 0) {
+        soundErrorno = SOUND_NO_SOUND;
+        return soundErrorno;
+    }
     bool hr;
     void* audioPtr1;
     unsigned int audioBytes1;
@@ -668,10 +832,19 @@ static int addSoundData(Sound* sound, unsigned char* buf, int size)
         return soundErrorno;
     }
 
-    memcpy(audioPtr1, buf, audioBytes1);
+    unsigned int firstBytes = audioBytes1 > (unsigned int)size ? (unsigned int)size : audioBytes1;
+    if (audioPtr1 != NULL && firstBytes > 0) {
+        memcpy(audioPtr1, buf, firstBytes);
+    }
 
-    if (audioPtr2 != NULL) {
-        memcpy(audioPtr2, buf + audioBytes1, audioBytes2);
+    if (audioPtr2 != NULL && audioBytes1 < (unsigned int)size) {
+        unsigned int secondBytes = audioBytes2;
+        if (secondBytes > (unsigned int)size - audioBytes1) {
+            secondBytes = (unsigned int)size - audioBytes1;
+        }
+        if (secondBytes > 0) {
+            memcpy(audioPtr2, buf + audioBytes1, secondBytes);
+        }
     }
     hr = audioEngineSoundBufferUnlock(sound->soundBuffer, audioPtr1, audioBytes1, audioPtr2, audioBytes2);
     if (!hr) {
@@ -691,9 +864,18 @@ int soundSetData(Sound* sound, unsigned char* buf, int size)
         return soundErrorno;
     }
 
-    if (sound == NULL) {
+    if (sound == NULL || buf == NULL || size <= 0) {
         soundErrorno = SOUND_NO_SOUND;
         return soundErrorno;
+    }
+    if (sound->bitsPerSample != 8 && sound->bitsPerSample != 16) {
+        sound->bitsPerSample = 16;
+    }
+    if (sound->channels < 1 || sound->channels > 2) {
+        sound->channels = 1;
+    }
+    if (sound->rate < 1000 || sound->rate > 192000) {
+        sound->rate = sampleRate >= 1000 ? sampleRate : 22050;
     }
 
     if (sound->soundBuffer == -1) {
@@ -732,17 +914,20 @@ int soundPlay(Sound* sound)
 
     hr = audioEngineSoundBufferPlay(sound->soundBuffer, sound->soundFlags & SOUND_LOOPING ? AUDIO_ENGINE_SOUND_BUFFER_PLAY_LOOPING : 0);
 
+    readPos = 0;
+    writePos = 0;
     audioEngineSoundBufferGetCurrentPosition(sound->soundBuffer, &readPos, &writePos);
-    sound->lastUpdate = readPos / sound->dataSize;
+    sound->lastUpdate = sound->dataSize > 0 ? (int)(readPos / (unsigned int)sound->dataSize) : 0;
 
     if (!hr) {
         soundErrorno = SOUND_UNKNOWN_ERROR;
         return soundErrorno;
     }
 
+    if ((sound->statusFlags & SOUND_STATUS_IS_PLAYING) == 0) {
+        ++numSounds;
+    }
     sound->statusFlags |= SOUND_STATUS_IS_PLAYING;
-
-    ++numSounds;
 
     soundErrorno = SOUND_NO_ERROR;
     return soundErrorno;
@@ -775,7 +960,9 @@ int soundStop(Sound* sound)
     }
 
     sound->statusFlags &= ~SOUND_STATUS_IS_PLAYING;
-    numSounds--;
+    if (numSounds > 0) {
+        numSounds--;
+    }
 
     soundErrorno = SOUND_NO_ERROR;
     return soundErrorno;
@@ -794,7 +981,7 @@ int soundDelete(Sound* sample)
         return soundErrorno;
     }
 
-    if (sample->io.fd != -1) {
+    if (sample->io.fd != -1 && sample->io.close != NULL) {
         sample->io.close(sample->io.fd);
         sample->io.fd = -1;
     }
@@ -860,12 +1047,17 @@ int soundContinue(Sound* sound)
             refreshSoundBuffers(sound);
         }
     } else if ((sound->statusFlags & SOUND_STATUS_IS_PAUSED) == 0) {
+        int soundType = sound->type;
         if (sound->callback != NULL) {
             sound->callback(sound->callbackUserData, 1);
+            if (!isSoundAlive(sound)) {
+                soundErrorno = SOUND_NO_ERROR;
+                return soundErrorno;
+            }
             sound->callback = NULL;
         }
 
-        if (sound->type & 0x04) {
+        if (soundType & 0x04) {
             sound->callback = NULL;
             soundDelete(sound);
         } else {
@@ -994,7 +1186,11 @@ int soundLength(Sound* sound)
         return soundErrorno;
     }
 
-    int bytesPerSec = sound->bitsPerSample / 8 * sound->rate;
+    long long bytesPerSecLL = (long long)(sound->bitsPerSample / 8) * sound->rate * (sound->channels > 0 ? sound->channels : 1);
+    if (bytesPerSecLL <= 0 || sound->fileSize <= 0) {
+        return 0;
+    }
+    int bytesPerSec = bytesPerSecLL > INT_MAX ? INT_MAX : (int)bytesPerSecLL;
     int v3 = sound->fileSize;
     int v4 = v3 % bytesPerSec;
     int result = v3 / bytesPerSec;
@@ -1040,9 +1236,18 @@ int soundVolumeHMItoDirectSound(int volume)
     if (volume > VOLUME_MAX) {
         volume = VOLUME_MAX;
     }
+    if (volume < VOLUME_MIN) {
+        volume = VOLUME_MIN;
+    }
 
     // Normalize volume to SDL (0-128).
     normalizedVolume = (double)(volume - VOLUME_MIN) / (double)(VOLUME_MAX - VOLUME_MIN) * 128;
+    if (normalizedVolume < 0) {
+        normalizedVolume = 0;
+    }
+    if (normalizedVolume > 128) {
+        normalizedVolume = 128;
+    }
 
     return (int)normalizedVolume;
 }
@@ -1063,6 +1268,12 @@ int soundVolume(Sound* sound, int volume)
         return soundErrorno;
     }
 
+    if (volume < VOLUME_MIN) {
+        volume = VOLUME_MIN;
+    }
+    if (volume > VOLUME_MAX) {
+        volume = VOLUME_MAX;
+    }
     sound->volume = volume;
 
     if (sound->soundBuffer == -1) {
@@ -1070,7 +1281,7 @@ int soundVolume(Sound* sound, int volume)
         return soundErrorno;
     }
 
-    normalizedVolume = soundVolumeHMItoDirectSound(masterVol * volume / VOLUME_MAX);
+    normalizedVolume = soundVolumeHMItoDirectSound((int)((long long)masterVol * volume / VOLUME_MAX));
 
     hr = audioEngineSoundBufferSetVolume(sound->soundBuffer, normalizedVolume);
     if (!hr) {
@@ -1131,8 +1342,10 @@ int soundSetChannel(Sound* sound, int channels)
         return soundErrorno;
     }
 
-    if (channels == 3) {
+    if (channels == 3 || channels == 2) {
         sound->channels = 2;
+    } else if (channels == 1) {
+        sound->channels = 1;
     }
 
     soundErrorno = SOUND_NO_ERROR;
@@ -1152,7 +1365,7 @@ int soundSetReadLimit(Sound* sound, int readLimit)
         return soundErrorno;
     }
 
-    sound->readLimit = readLimit;
+    sound->readLimit = readLimit < 0 ? 0 : readLimit;
 
     soundErrorno = SOUND_NO_ERROR;
     return soundErrorno;
@@ -1287,6 +1500,9 @@ int soundSetFileIO(Sound* sound, SoundOpenProc* openProc, SoundCloseProc* closeP
 // 0x49B8F8
 void soundMgrDelete(Sound* sound)
 {
+    if (sound == NULL) {
+        return;
+    }
     Sound* next;
     Sound* prev;
 
@@ -1305,13 +1521,18 @@ void soundMgrDelete(Sound* sound)
     }
 
     if (sound->soundBuffer != -1) {
-        // NOTE: Uninline.
-        if (!soundPlaying(sound)) {
+        if (soundPlaying(sound)) {
             soundStop(sound);
         }
 
         if (sound->callback != NULL) {
-            sound->callback(sound->callbackUserData, 1);
+            SoundCallback* callback = sound->callback;
+            void* userData = sound->callbackUserData;
+            sound->callback = NULL;
+            callback(userData, 1);
+            if (!isSoundAlive(sound)) {
+                return;
+            }
         }
 
         audioEngineSoundBufferRelease(sound->soundBuffer);
@@ -1378,7 +1599,7 @@ static Uint32 doTimerEvent(Uint32 interval, void* param)
 // 0x49BB94
 static void removeTimedEvent(SDL_TimerID* timerId)
 {
-    if (*timerId != 0) {
+    if (timerId != NULL && *timerId != 0) {
         SDL_RemoveTimer(*timerId);
         *timerId = 0;
     }
@@ -1397,19 +1618,30 @@ int soundGetPosition(Sound* sound)
         return soundErrorno;
     }
 
-    unsigned int readPos;
-    unsigned int writePos;
+    if (sound->soundBuffer == -1) {
+        soundErrorno = SOUND_NO_SOUND;
+        return soundErrorno;
+    }
+    unsigned int readPos = 0;
+    unsigned int writePos = 0;
     audioEngineSoundBufferGetCurrentPosition(sound->soundBuffer, &readPos, &writePos);
 
+    long long position = readPos;
     if ((sound->type & SOUND_TYPE_STREAMING) != 0) {
         if (readPos < sound->lastPosition) {
-            readPos += sound->numBytesRead + sound->numBuffers * sound->dataSize - sound->lastPosition;
+            position += (long long)sound->numBytesRead
+                + (long long)sound->numBuffers * sound->dataSize - sound->lastPosition;
         } else {
-            readPos -= sound->lastPosition + sound->numBytesRead;
+            position = (long long)readPos - sound->lastPosition + sound->numBytesRead;
         }
     }
-
-    return readPos;
+    if (position < 0) {
+        position = 0;
+    }
+    if (position > INT_MAX) {
+        position = INT_MAX;
+    }
+    return (int)position;
 }
 
 // 0x49BC48
@@ -1430,17 +1662,49 @@ int soundSetPosition(Sound* sound, int pos)
         return soundErrorno;
     }
 
+    if (pos < 0) {
+        pos = 0;
+    }
+    if (sound->fileSize > 0 && pos > sound->fileSize) {
+        pos = sound->fileSize;
+    }
     if ((sound->type & SOUND_TYPE_STREAMING) != 0) {
+        if (sound->dataSize <= 0 || sound->numBuffers <= 0
+            || sound->io.seek == NULL || sound->io.read == NULL) {
+            soundErrorno = SOUND_NO_SOUND;
+            return soundErrorno;
+        }
+        if (sound->data == NULL) {
+            sound->data = (unsigned char*)mallocPtr(sound->dataSize);
+            if (sound->data == NULL) {
+                soundErrorno = SOUND_NO_MEMORY_AVAILABLE;
+                return soundErrorno;
+            }
+            memset(sound->data, 0, sound->dataSize);
+        }
         int section = pos / sound->dataSize % sound->numBuffers;
 
         audioEngineSoundBufferSetCurrentPosition(sound->soundBuffer, section * sound->dataSize + pos % sound->dataSize);
 
-        sound->io.seek(sound->io.fd, section * sound->dataSize, SEEK_SET);
+        sound->io.seek(sound->io.fd, (long)section * sound->dataSize, SEEK_SET);
         int bytes_read = sound->io.read(sound->io.fd, sound->data, sound->dataSize);
+        if (bytes_read < 0) {
+            bytes_read = 0;
+        }
+        if (bytes_read > sound->dataSize) {
+            bytes_read = sound->dataSize;
+        }
         if (bytes_read < sound->dataSize) {
             if (sound->type & 0x02) {
                 sound->io.seek(sound->io.fd, 0, SEEK_SET);
-                sound->io.read(sound->io.fd, sound->data + bytes_read, sound->dataSize - bytes_read);
+                int extra = sound->io.read(sound->io.fd, sound->data + bytes_read, sound->dataSize - bytes_read);
+                if (extra < 0) {
+                    extra = 0;
+                }
+                if (bytes_read + extra < sound->dataSize) {
+                    memset(sound->data + bytes_read + extra, 0,
+                        sound->dataSize - bytes_read - extra);
+                }
             } else {
                 memset(sound->data + bytes_read, 0, sound->dataSize - bytes_read);
             }
@@ -1467,78 +1731,96 @@ int soundSetPosition(Sound* sound, int pos)
 // 0x49BDAC
 static void removeFadeSound(FadeSound* fadeSound)
 {
-    FadeSound* prev;
-    FadeSound* next;
-    FadeSound* tmp;
-
     if (fadeSound == NULL) {
         return;
     }
 
-    if (fadeSound->sound == NULL) {
-        return;
-    }
-
-    if ((fadeSound->sound->statusFlags & SOUND_STATUS_IS_FADING) == 0) {
-        return;
-    }
-
-    prev = fadeSound->prev;
+    FadeSound* prev = fadeSound->prev;
+    FadeSound* next = fadeSound->next;
     if (prev != NULL) {
-        prev->next = fadeSound->next;
-    } else {
-        fadeHead = fadeSound->next;
+        prev->next = next;
+    } else if (fadeHead == fadeSound) {
+        fadeHead = next;
     }
-
-    next = fadeSound->next;
     if (next != NULL) {
-        next->prev = fadeSound->prev;
+        next->prev = prev;
     }
 
-    fadeSound->sound->statusFlags &= ~SOUND_STATUS_IS_FADING;
-    fadeSound->sound = NULL;
+    if (fadeSound->sound != NULL) {
+        fadeSound->sound->statusFlags &= ~SOUND_STATUS_IS_FADING;
+        fadeSound->sound = NULL;
+    }
 
-    tmp = fadeFreeList;
+    fadeSound->prev = NULL;
+    fadeSound->next = fadeFreeList;
     fadeFreeList = fadeSound;
-    fadeSound->next = tmp;
 }
 
 // 0x49BE2C
 static void fadeSounds()
 {
-    FadeSound* ptr;
-
-    ptr = fadeHead;
+    FadeSound* ptr = fadeHead;
     while (ptr != NULL) {
-        if ((ptr->currentVolume > ptr->targetVolume || ptr->currentVolume + ptr->deltaVolume < ptr->targetVolume) && (ptr->currentVolume < ptr->targetVolume || ptr->currentVolume + ptr->deltaVolume > ptr->targetVolume)) {
-            ptr->currentVolume += ptr->deltaVolume;
-            soundVolume(ptr->sound, ptr->currentVolume);
-        } else {
-            if (ptr->targetVolume == 0) {
-                if (ptr->field_14) {
-                    soundPause(ptr->sound);
-                    soundVolume(ptr->sound, ptr->initialVolume);
-                } else {
-                    if (ptr->sound->type & 0x04) {
-                        soundDelete(ptr->sound);
-                    } else {
-                        soundStop(ptr->sound);
-
-                        ptr->initialVolume = ptr->targetVolume;
-                        ptr->currentVolume = ptr->targetVolume;
-                        ptr->deltaVolume = 0;
-
-                        soundVolume(ptr->sound, ptr->targetVolume);
-                    }
-                }
-            }
-
+        // Save next first: processing may remove/free this entry (the
+        // original never advanced ptr at all, hanging on the first
+        // fade; C14).
+        FadeSound* next = ptr->next;
+        Sound* sound = ptr->sound;
+        if (sound == NULL || !isSoundAlive(sound)) {
             removeFadeSound(ptr);
+            ptr = next;
+            continue;
         }
+
+        bool moving = ptr->deltaVolume != 0
+            && ((ptr->deltaVolume > 0 && ptr->currentVolume < ptr->targetVolume)
+                || (ptr->deltaVolume < 0 && ptr->currentVolume > ptr->targetVolume));
+        if (moving) {
+            long long volume = (long long)ptr->currentVolume + ptr->deltaVolume;
+            if ((ptr->deltaVolume > 0 && volume > ptr->targetVolume)
+                || (ptr->deltaVolume < 0 && volume < ptr->targetVolume)) {
+                volume = ptr->targetVolume;
+            }
+            ptr->currentVolume = (int)volume;
+            soundVolume(sound, ptr->currentVolume);
+            if (ptr->currentVolume == ptr->targetVolume) {
+                // Fall through to completion handling below on the
+                // next tick would delay stop/pause; handle now by
+                // re-entering the completion branch via delta = 0.
+                ptr->deltaVolume = 0;
+                continue;
+            }
+        } else {
+            int targetVolume = ptr->targetVolume;
+            int initialVolume = ptr->initialVolume;
+            int field14 = ptr->field_14;
+            int soundType = sound->type;
+            if (targetVolume == 0) {
+                if (field14) {
+                    soundPause(sound);
+                    if (isSoundAlive(sound)) {
+                        soundVolume(sound, initialVolume);
+                    }
+                    removeFadeSound(ptr);
+                } else if (soundType & 0x04) {
+                    // soundDelete removes the fade entry itself.
+                    soundDelete(sound);
+                } else {
+                    soundStop(sound);
+                    if (isSoundAlive(sound)) {
+                        soundVolume(sound, targetVolume);
+                    }
+                    removeFadeSound(ptr);
+                }
+            } else {
+                soundVolume(sound, targetVolume);
+                removeFadeSound(ptr);
+            }
+        }
+        ptr = next;
     }
 
     if (fadeHead == NULL) {
-        // NOTE: Uninline.
         removeTimedEvent(&gFadeSoundsTimerId);
     }
 }
@@ -1595,12 +1877,29 @@ static int internalSoundFade(Sound* sound, int duration, int targetVolume, int a
         return soundErrorno;
     }
 
+    if (targetVolume < VOLUME_MIN) {
+        targetVolume = VOLUME_MIN;
+    }
+    if (targetVolume > VOLUME_MAX) {
+        targetVolume = VOLUME_MAX;
+    }
+    if (duration <= 0) {
+        duration = 40;
+    }
     ptr->targetVolume = targetVolume;
-    ptr->initialVolume = soundGetVolume(sound);
+    ptr->initialVolume = sound->soundBuffer != -1 ? soundGetVolume(sound) : sound->volume;
+    if (ptr->initialVolume < VOLUME_MIN) {
+        ptr->initialVolume = VOLUME_MIN;
+    }
+    if (ptr->initialVolume > VOLUME_MAX) {
+        ptr->initialVolume = VOLUME_MAX;
+    }
     ptr->currentVolume = ptr->initialVolume;
     ptr->field_14 = a4;
-    // TODO: Check.
-    ptr->deltaVolume = 8 * (125 * (targetVolume - ptr->initialVolume)) / (40 * duration);
+    ptr->deltaVolume = (int)(25LL * (targetVolume - ptr->initialVolume) / duration);
+    if (ptr->deltaVolume == 0 && targetVolume != ptr->initialVolume) {
+        ptr->deltaVolume = targetVolume > ptr->initialVolume ? 1 : -1;
+    }
 
     sound->statusFlags |= SOUND_STATUS_IS_FADING;
 
@@ -1646,7 +1945,11 @@ int soundFade(Sound* sound, int duration, int targetVolume)
 void soundFlushAllSounds()
 {
     while (soundMgrList != NULL) {
-        soundDelete(soundMgrList);
+        Sound* head = soundMgrList;
+        soundDelete(head);
+        if (soundMgrList == head) {
+            break;
+        }
     }
 }
 
@@ -1657,7 +1960,9 @@ void soundUpdate()
     while (curr != NULL) {
         // Sound can be deallocated in `soundContinue`.
         Sound* next = curr->next;
-        soundContinue(curr);
+        if (isSoundAlive(curr)) {
+            soundContinue(curr);
+        }
         curr = next;
     }
 }

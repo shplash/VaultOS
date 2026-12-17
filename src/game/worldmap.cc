@@ -1,4 +1,5 @@
 #include "game/worldmap.h"
+#include "game/safe_text.h"
 
 #include <assert.h>
 #include <stdio.h>
@@ -929,6 +930,27 @@ int load_world_map(DB_FILE* stream)
     if (db_freadInt32(stream, &our_section) == -1) return -1;
     if (db_freadInt32(stream, &world_xpos) == -1) return -1;
     if (db_freadInt32(stream, &world_ypos) == -1) return -1;
+
+    // Save-controlled position/town index into the terrain/encounter
+    // tables ([30][28] cells of 50px), WorldGrid, the walkmask
+    // ([1500][133]) and TownHotSpots[15][7]. Clamp to the valid world
+    // instead of rejecting the save outright.
+    if (world_xpos < 0) {
+        world_xpos = 0;
+    } else if (world_xpos >= 28 * 50) {
+        world_xpos = 28 * 50 - 1;
+    }
+    if (world_ypos < 0) {
+        world_ypos = 0;
+    } else if (world_ypos >= 30 * 50) {
+        world_ypos = 30 * 50 - 1;
+    }
+    if (our_town < 0 || our_town >= TOWN_COUNT) {
+        our_town = TOWN_VAULT_13;
+    }
+    if (our_section < 0 || our_section >= 7) {
+        our_section = 0;
+    }
 
     return 0;
 }
@@ -2531,8 +2553,8 @@ static int LoadTownMap(const char* filename, int map_idx)
     int debug;
     int index;
 
-    strcpy(childead_map_filename, "CHILDEAD.MAP");
-    strcpy(mbdead_map_filename, "MBDEAD.MAP");
+    bounded_copy(childead_map_filename, sizeof(childead_map_filename), "CHILDEAD.MAP");
+    bounded_copy(mbdead_map_filename, sizeof(mbdead_map_filename), "MBDEAD.MAP");
 
     debug = 1;
     if (game_global_vars[GVAR_MASTER_BLOWN] != 0 && strcmp(filename, TownHotSpots[TOWN_CATHEDRAL][0].name) == 0) {
@@ -2565,7 +2587,7 @@ static int LoadTownMap(const char* filename, int map_idx)
 
     // NOTE: Needed to silence compiler warnings on `const` qualifier as
     // subsequent `map_load` wants filename to be mutable.
-    strcpy(filename_copy, filename);
+    bounded_copy(filename_copy, sizeof(filename_copy), filename);
 
     if (map_load(filename_copy) == -1) {
         debug_printf("\nWORLD MAP: ** Error loading town map! **\n");
@@ -2590,6 +2612,10 @@ static int LoadTownMap(const char* filename, int map_idx)
 static void TargetTown(int city)
 {
     int offset;
+
+    if (city < 0 || city >= TOWN_COUNT) {
+        return;
+    }
 
     target_xpos = 50 * city_location[city].column + 50 / 2;
     target_ypos = 50 * city_location[city].row + 50 / 2;
@@ -3103,7 +3129,7 @@ WorldMapContext town_map(WorldMapContext ctx)
     new_ctx.state = -1;
     new_ctx.section = 0;
 
-    if (ctx.town > TOWN_COUNT) {
+    if (ctx.town < 0 || ctx.town >= TOWN_COUNT || ctx.section < 0 || ctx.section >= 7) {
         return new_ctx;
     }
 
@@ -3517,6 +3543,9 @@ static void HvrOffBtn(int btn, int input)
             break;
         }
     }
+    if (entrance >= 7) {
+        return;
+    }
 
     for (px = 0; px < 4100; px++) {
         mask[px] = hvrbtn[entrance][px] | btnmsk[px];
@@ -3535,6 +3564,10 @@ static void HvrOffBtn(int btn, int input)
 // 0x4AE5B8
 static int RegTMAPsels(int win, int city)
 {
+    if (city < 0 || city >= TOWN_COUNT) {
+        return 0;
+    }
+
     int count;
     int color = colorTable[992] | 0x10000;
     int v4 = 0;
@@ -3570,13 +3603,13 @@ static int RegTMAPsels(int win, int city)
 
             switch (v4) {
             case 0:
-                strcpy(name, getmsg(&wrldmap_mesg_file, &mesg, 10 * city + index + 200));
+                bounded_copy(name, sizeof(name), getmsg(&wrldmap_mesg_file, &mesg, 10 * city + index + 200));
                 break;
             case 1:
-                strcpy(name, getmsg(&wrldmap_mesg_file, &mesg, 290));
+                bounded_copy(name, sizeof(name), getmsg(&wrldmap_mesg_file, &mesg, 290));
                 break;
             case 2:
-                strcpy(name, getmsg(&wrldmap_mesg_file, &mesg, 501));
+                bounded_copy(name, sizeof(name), getmsg(&wrldmap_mesg_file, &mesg, 501));
                 break;
             }
 
@@ -3630,6 +3663,12 @@ static void UnregTMAPsels(int count)
 {
     int index;
 
+    if (count < 0) {
+        count = 0;
+    } else if (count > 7) {
+        count = 7;
+    }
+
     for (index = 0; index < count; index++) {
         win_delete_button(TMSelBttns[index]);
     }
@@ -3638,6 +3677,10 @@ static void UnregTMAPsels(int count)
 // 0x4AE8D0
 static void DrawTMAPsels(int win, int city)
 {
+    if (city < 0 || city >= TOWN_COUNT) {
+        return;
+    }
+
     int index;
     TownHotSpotEntry* entry;
 
@@ -3725,6 +3768,9 @@ static void CalcTimeAdder()
     float outdoorsman;
 
     outdoorsman = (float)skill_level(obj_dude, SKILL_OUTDOORSMAN);
+    if (outdoorsman < 0.0f) {
+        outdoorsman = 0.0f;
+    }
     if (outdoorsman > 100.0f) {
         outdoorsman = 100.0f;
     }
@@ -3748,7 +3794,7 @@ int PlayCityMapMusic()
     int map_idx;
 
     map_idx = map_get_index_number();
-    if (map_idx != -1) {
+    if (map_idx >= 0 && map_idx < MAP_COUNT) {
         return gsound_background_play_level_music(CityMusic[map_idx], 12);
     }
 

@@ -11,14 +11,20 @@ namespace fallout {
 // 0x490F60
 void regionSetBound(Region* region)
 {
+    if (region == NULL) {
+        return;
+    }
     int minX = INT_MAX;
     int maxX = INT_MIN;
     int minY = INT_MAX;
     int maxY = INT_MIN;
     int numPoints = 0;
-    int totalX = 0;
-    int totalY = 0;
+    long long totalX = 0;
+    long long totalY = 0;
 
+    if (region->points == NULL) {
+        region->pointsLength = 0;
+    }
     for (int index = 0; index < region->pointsLength; index++) {
         Point* point = &(region->points[index]);
         if (minX >= point->x) minX = point->x;
@@ -36,15 +42,23 @@ void regionSetBound(Region* region)
     region->minX = minX;
 
     if (numPoints != 0) {
-        region->centerX = totalX / numPoints;
-        region->centerY = totalY / numPoints;
+        region->centerX = (int)(totalX / numPoints);
+        region->centerY = (int)(totalY / numPoints);
+    } else {
+        region->minX = INT_MAX;
+        region->maxX = INT_MIN;
+        region->minY = INT_MAX;
+        region->maxY = INT_MIN;
+        region->centerX = 0;
+        region->centerY = 0;
     }
 }
 
 // 0x491024
 bool pointInRegion(Region* region, int x, int y)
 {
-    if (region == NULL) {
+    if (region == NULL || region->points == NULL || region->pointsLength < 1
+        || region->pointsLength >= region->pointsCapacity) {
         return false;
     }
 
@@ -95,7 +109,8 @@ bool pointInRegion(Region* region, int x, int y)
             break;
         case -2:
         case 2:
-            if ((double)x < ((double)point->x - (double)(prev->x - point->x) / (double)(prev->y - point->y) * (double)(point->y - y))) {
+            if (prev->y != point->y
+                && (double)x < ((double)point->x - (double)(prev->x - point->x) / (double)(prev->y - point->y) * (double)(point->y - y))) {
                 v3 = -v3;
             }
             break;
@@ -123,6 +138,12 @@ Region* allocateRegion(int initialCapacity)
     Region* region = (Region*)mymalloc(sizeof(*region), __FILE__, __LINE__); // "..\int\REGION.C", 142
     memset(region, 0, sizeof(*region));
 
+    if (initialCapacity < 0) {
+        initialCapacity = 0;
+    }
+    if (initialCapacity > 1000000) {
+        initialCapacity = 1000000;
+    }
     if (initialCapacity != 0) {
         region->points = (Point*)mymalloc(sizeof(*region->points) * (initialCapacity + 1), __FILE__, __LINE__); // "..\int\REGION.C", 147
         region->pointsCapacity = initialCapacity + 1;
@@ -165,10 +186,17 @@ void regionAddPoint(Region* region, int x, int y)
         return;
     }
 
+    if (region->pointsLength < 0) {
+        region->pointsLength = 0;
+    }
+    if (region->pointsLength >= 1000000) {
+        return;
+    }
     if (region->points != NULL) {
-        if (region->pointsCapacity - 1 == region->pointsLength) {
-            region->points = (Point*)myrealloc(region->points, sizeof(*region->points) * (region->pointsCapacity + 1), __FILE__, __LINE__); // "..\int\REGION.C", 190
-            region->pointsCapacity++;
+        if (region->pointsCapacity - 1 <= region->pointsLength) {
+            int newCapacity = region->pointsLength + 2;
+            region->points = (Point*)myrealloc(region->points, sizeof(*region->points) * newCapacity, __FILE__, __LINE__);
+            region->pointsCapacity = newCapacity;
         }
     } else {
         region->pointsCapacity = 2;
@@ -217,6 +245,7 @@ void regionAddName(Region* region, const char* name)
     }
 
     strncpy(region->name, name, REGION_NAME_LENGTH - 1);
+    region->name[REGION_NAME_LENGTH - 1] = '\0';
 }
 
 // 0x49138C
@@ -255,13 +284,15 @@ void regionSetUserData(Region* region, void* data)
 // 0x4913DC
 void regionSetFlag(Region* region, int value)
 {
-    region->flags |= value;
+    if (region != NULL) {
+        region->flags |= value;
+    }
 }
 
 // 0x4913E0
 int regionGetFlag(Region* region)
 {
-    return region->flags;
+    return region != NULL ? region->flags : 0;
 }
 
 } // namespace fallout

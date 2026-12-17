@@ -16,8 +16,6 @@ namespace fallout {
 static int debug_mono(char* string);
 static int debug_log(char* string);
 static int debug_screen(char* string);
-static void debug_putc(int ch);
-static void debug_scroll();
 static void debug_exit(void);
 
 // 0x539D5C
@@ -35,7 +33,11 @@ static DebugFunc* debug_func = NULL;
 // 0x4B2D90
 void GNW_debug_init()
 {
-    atexit(debug_exit);
+    static bool registered = false;
+    if (!registered) {
+        registered = true;
+        atexit(debug_exit);
+    }
 }
 
 // 0x4B2D9C
@@ -52,22 +54,22 @@ void debug_register_mono()
     }
 }
 
+
 // 0x4B2DD8
 void debug_register_log(const char* fileName, const char* mode)
 {
-    // Upstream's condition can never be true, so no log file was ever opened.
+    if (fileName == NULL || mode == NULL) return;
     // "wa" appends to an existing log, "wt" starts a new one.
-    if ((mode[0] == 'w' && mode[1] == 'a') || mode[1] == 't') {
-        if (fd != NULL) {
-            fclose(fd);
-        }
-
-        fd = compat_fopen(fileName, mode);
-        debug_func = debug_log;
+    bool validMode = (mode[0] == 'w' && (mode[1] == 'a' || mode[1] == 't') && mode[2] == '\0');
+    if (!validMode) return;
+    if (fd != NULL) {
+        fclose(fd);
+        fd = NULL;
     }
+    fd = compat_fopen(fileName, mode);
+    debug_func = fd != NULL ? debug_log : NULL;
 }
 
-// 0x4B2E1C
 void debug_register_screen()
 {
     if (debug_func != debug_screen) {
@@ -139,6 +141,10 @@ int debug_printf(const char* format, ...)
 
     int rc;
 
+    if (format == NULL) {
+        va_end(args);
+        return -1;
+    }
     if (debug_func != NULL) {
         char string[260];
         vsnprintf(string, sizeof(string), format, args);
@@ -159,6 +165,7 @@ int debug_printf(const char* format, ...)
 // 0x4B3054
 int debug_puts(char* string)
 {
+    if (string == NULL) return -1;
     if (debug_func != NULL) {
         return debug_func(string);
     }
@@ -169,139 +176,35 @@ int debug_puts(char* string)
 // 0x4B306C
 void debug_clear()
 {
-    char* buffer;
-    int x;
-    int y;
-
-    buffer = NULL;
-
-    if (debug_func == debug_mono) {
-        buffer = (char*)0xB0000;
-    } else if (debug_func == debug_screen) {
-        buffer = (char*)0xB8000;
-    }
-
-    if (buffer != NULL) {
-        for (y = 0; y < 25; y++) {
-            for (x = 0; x < 80; x++) {
-                *buffer++ = ' ';
-                *buffer++ = 7;
-            }
-        }
-        cury = 0;
-        curx = 0;
-    }
+    // The DOS mono/screen text buffers (0xB0000/0xB8000) do not exist on
+    // any supported platform; those backends now print to stdout.
+    curx = 0;
+    cury = 0;
 }
 
 // 0x4B30C4
 static int debug_mono(char* string)
 {
-    if (debug_func == debug_mono) {
-        while (*string != '\0') {
-            char ch = *string++;
-            debug_putc(ch);
-        }
-    }
+    if (string == NULL) return -1;
+    printf("%s", string);
     return 0;
 }
 
 // 0x4B30E8
 static int debug_log(char* string)
 {
-    if (debug_func == debug_log) {
-        if (fd == NULL) {
-            return -1;
-        }
-
-        if (fprintf(fd, "%s", string) < 0) {
-            return -1;
-        }
-
-        if (fflush(fd) == EOF) {
-            return -1;
-        }
-    }
-
+    if (string == NULL || fd == NULL) return -1;
+    if (fprintf(fd, "%s", string) < 0) return -1;
+    if (fflush(fd) == EOF) return -1;
     return 0;
 }
 
 // 0x4B3128
 static int debug_screen(char* string)
 {
-    if (debug_func == debug_screen) {
-        printf("%s", string);
-    }
-
+    if (string == NULL) return -1;
+    printf("%s", string);
     return 0;
-}
-
-// 0x4B315C
-static void debug_putc(int ch)
-{
-    char* buffer;
-
-    buffer = (char*)0xB0000;
-
-    switch (ch) {
-    case 7:
-        printf("\x07");
-        return;
-    case 8:
-        if (curx > 0) {
-            curx--;
-            buffer += 2 * curx + 2 * 80 * cury;
-            *buffer++ = ' ';
-            *buffer = 7;
-        }
-        return;
-    case 9:
-        do {
-            debug_putc(' ');
-        } while ((curx - 1) % 4 != 0);
-        return;
-    case 13:
-        curx = 0;
-        return;
-    default:
-        buffer += 2 * curx + 2 * 80 * cury;
-        *buffer++ = ch;
-        *buffer = 7;
-        curx++;
-        if (curx < 80) {
-            return;
-        }
-        // FALLTHROUGH
-    case 10:
-        curx = 0;
-        cury++;
-        if (cury > 24) {
-            cury = 24;
-            debug_scroll();
-        }
-        return;
-    }
-}
-
-// 0x4B326C
-static void debug_scroll()
-{
-    char* buffer;
-    int x;
-    int y;
-
-    buffer = (char*)0xB0000;
-
-    for (y = 0; y < 24; y++) {
-        for (x = 0; x < 80 * 2; x++) {
-            buffer[0] = buffer[80 * 2];
-            buffer++;
-        }
-    }
-
-    for (x = 0; x < 80; x++) {
-        *buffer++ = ' ';
-        *buffer++ = 7;
-    }
 }
 
 // 0x4B32A8
@@ -309,7 +212,9 @@ static void debug_exit(void)
 {
     if (fd != NULL) {
         fclose(fd);
+        fd = NULL;
     }
+    debug_func = NULL;
 }
 
 } // namespace fallout

@@ -17,17 +17,23 @@ struct LauncherArchiveEntry {
 typedef void (*LauncherArchiveProgress)(void* context, uint64_t bytes);
 
 // Lists the files an archive holds without writing anything. Folders, links and
-// anything else that is not a file are left out, and so is a name that would
-// leave the folder the archive is unpacked into. Returns false and fills
-// `error` when the archive cannot be read.
+// anything else that is not a file are left out. A name that would leave the
+// folder the archive is unpacked into, a duplicate or case-colliding name, an
+// entry with no declared size, and any reader warning are refused rather than
+// silently dropped, so the listing is exactly what extraction would write.
+// `path` and `entries` must not be null; `error` may be. Returns false and
+// fills `error` when the archive cannot be read.
 bool launcher_archive_open(const char* path, std::vector<LauncherArchiveEntry>* entries,
     std::string* error);
 
 // Unpacks every file of the archive into `destination`, one block at a time, so
 // no file is ever held in memory whole. A folder inside it is created as
-// needed; a link is never created or followed, and a name that would leave
-// `destination` is skipped. Returns false and fills `error` when the archive
-// cannot be read or written.
+// needed; a link is never created or followed, a symlinked folder below
+// `destination` is refused rather than written through, and a name that would
+// leave `destination` is refused. Each file is synced and its close checked,
+// and a partial file is removed on failure. `path` and `destination` must not
+// be null; `progress` and `error` may be. Returns false and fills `error`
+// when the archive cannot be read or written.
 bool launcher_archive_extract(const char* path, const char* destination,
     LauncherArchiveProgress progress, void* context, std::string* error);
 

@@ -163,21 +163,43 @@ static char* replyTitleDefault;
 // 0x56DBD4
 static DialogScrollButtonData upButton;
 
+static bool dialogActive()
+{
+    return tods >= 0 && tods < 4;
+}
+
+static char* dialogStrdup(const char* string)
+{
+    if (string == NULL) {
+        return NULL;
+    }
+    char* copy = (char*)mymalloc(strlen(string) + 1, __FILE__, __LINE__);
+    strcpy(copy, string);
+    return copy;
+}
+
 // 0x42F434
 static STRUCT_56DAE0_FIELD_4* getReply()
 {
-    STRUCT_56DAE0_FIELD_4* v0;
+    if (!dialogActive() || dialog[tods].field_4 == NULL
+        || dialog[tods].field_C < 0
+        || dialog[tods].field_C >= dialog[tods].field_8) {
+        return NULL;
+    }
+    STRUCT_56DAE0_FIELD_4* v0 = &(dialog[tods].field_4[dialog[tods].field_C]);
+    if (v0->field_14 < 0 || v0->field_14 >= 10000) {
+        return NULL;
+    }
     STRUCT_56DAE0_FIELD_4_FIELD_C* v1;
-
-    v0 = &(dialog[tods].field_4[dialog[tods].field_C]);
     if (v0->field_C == NULL) {
         v0->field_14 = 1;
-        v1 = (STRUCT_56DAE0_FIELD_4_FIELD_C*)mymalloc(sizeof(STRUCT_56DAE0_FIELD_4_FIELD_C), __FILE__, __LINE__); // "..\\int\\DIALOG.C", 789
+        v1 = (STRUCT_56DAE0_FIELD_4_FIELD_C*)mymalloc(sizeof(STRUCT_56DAE0_FIELD_4_FIELD_C), __FILE__, __LINE__);
     } else {
         v0->field_14++;
-        v1 = (STRUCT_56DAE0_FIELD_4_FIELD_C*)myrealloc(v0->field_C, sizeof(STRUCT_56DAE0_FIELD_4_FIELD_C) * v0->field_14, __FILE__, __LINE__); // "..\\int\\DIALOG.C", 793
+        v1 = (STRUCT_56DAE0_FIELD_4_FIELD_C*)myrealloc(v0->field_C, sizeof(STRUCT_56DAE0_FIELD_4_FIELD_C) * v0->field_14, __FILE__, __LINE__);
     }
     v0->field_C = v1;
+    memset(&(v0->field_C[v0->field_14 - 1]), 0, sizeof(STRUCT_56DAE0_FIELD_4_FIELD_C));
 
     return v0;
 }
@@ -191,6 +213,9 @@ static void replyAddOption(const char* a1, const char* a2, int a3)
     char* v15;
 
     v18 = getReply();
+    if (v18 == NULL) {
+        return;
+    }
     v17 = v18->field_14 - 1;
     v18->field_C[v17].kind = 2;
 
@@ -223,6 +248,9 @@ static void replyAddOptionProc(const char* a1, int a2, int a3)
     char* v11;
 
     v5 = getReply();
+    if (v5 == NULL) {
+        return;
+    }
     v13 = v5->field_14 - 1;
 
     v5->field_C[v13].kind = 1;
@@ -245,6 +273,9 @@ static void replyAddOptionProc(const char* a1, int a2, int a3)
 // 0x42F714
 static void optionFree(STRUCT_56DAE0_FIELD_4_FIELD_C* a1)
 {
+    if (a1 == NULL) {
+        return;
+    }
     if (a1->field_0 != NULL) {
         myfree(a1->field_0, __FILE__, __LINE__); // "..\\int\\DIALOG.C", 844
     }
@@ -264,7 +295,17 @@ static void replyFree()
     STRUCT_56DAE0* ptr;
     STRUCT_56DAE0_FIELD_4* v6;
 
+    if (!dialogActive()) {
+        return;
+    }
     ptr = &(dialog[tods]);
+    if (ptr->field_4 == NULL) {
+        ptr->field_8 = 0;
+        return;
+    }
+    if (ptr->field_8 < 0) {
+        ptr->field_8 = 0;
+    }
     for (i = 0; i < ptr->field_8; i++) {
         v6 = &(dialog[tods].field_4[i]);
 
@@ -290,14 +331,19 @@ static void replyFree()
     }
 
     if (ptr->field_4 != NULL) {
-        myfree(ptr->field_4, __FILE__, __LINE__); // "..\\int\\DIALOG.C", 867
+        myfree(ptr->field_4, __FILE__, __LINE__);
+        ptr->field_4 = NULL;
     }
+    ptr->field_8 = 0;
+    ptr->field_C = -1;
+    ptr->field_0 = NULL;
 }
 
 // 0x42FB94
 static int endDialog()
 {
-    if (tods == -1) {
+    if (!dialogActive()) {
+        tods = -1;
         return -1;
     }
 
@@ -320,7 +366,16 @@ static void printLine(int win, char** strings, int strings_num, int a4, int a5, 
     int i;
     int v11;
 
+    if (strings == NULL || strings_num <= 0) {
+        return;
+    }
+    if (strings_num > 10000) {
+        strings_num = 10000;
+    }
     for (i = 0; i < strings_num; i++) {
+        if (strings[i] == NULL) {
+            continue;
+        }
         v11 = a7 + i * text_height();
         windowPrintBuf(win, strings[i], strlen(strings[i]), a4, a5 + a7, a6, v11, a8, a9);
     }
@@ -332,7 +387,14 @@ static void printStr(int win, char* a2, int a3, int a4, int a5, int a6, int a7, 
     char** strings;
     int strings_num;
 
+    if (a2 == NULL) {
+        return;
+    }
+    strings_num = 0;
     strings = windowWordWrap(a2, a3, 0, &strings_num);
+    if (strings == NULL) {
+        return;
+    }
     printLine(win, strings, strings_num, a3, a4, a5, a6, a7, a8);
     windowFreeWordList(strings, strings_num);
 }
@@ -407,20 +469,22 @@ int dialogStart(Program* a1)
 {
     STRUCT_56DAE0* ptr;
 
-    if (tods == 3) {
+    if (tods >= 3) {
         return 1;
     }
 
+    // Increment first: tods is the index of the current dialog, -1 when
+    // none. (The original wrote dialog[tods] before incrementing, so
+    // the first dialog wrote dialog[-1]; C21.)
+    tods++;
     ptr = &(dialog[tods]);
+    memset(ptr, 0, sizeof(*ptr));
     ptr->field_0 = a1;
-    ptr->field_4 = 0;
+    ptr->field_4 = NULL;
     ptr->field_8 = 0;
     ptr->field_C = -1;
-    ptr->field_10 = -1;
     ptr->field_14 = 1;
     ptr->field_10 = 1;
-
-    tods++;
 
     return 0;
 }
@@ -428,7 +492,7 @@ int dialogStart(Program* a1)
 // 0x430DB8
 int dialogRestart()
 {
-    if (tods == -1) {
+    if (!dialogActive()) {
         return 1;
     }
 
@@ -444,12 +508,15 @@ int dialogGotoReply(const char* a1)
     STRUCT_56DAE0_FIELD_4* v5;
     int i;
 
-    if (tods == -1) {
+    if (!dialogActive()) {
         return 1;
     }
 
     if (a1 != NULL) {
         ptr = &(dialog[tods]);
+        if (ptr->field_4 == NULL) {
+            return 1;
+        }
         for (i = 0; i < ptr->field_8; i++) {
             v5 = &(ptr->field_4[i]);
             if (v5->field_4 != NULL && compat_stricmp(v5->field_4, a1) == 0) {
@@ -494,7 +561,7 @@ int dialogReply(const char* a1, const char* a2)
 // 0x430F04
 int dialogOption(const char* a1, const char* a2)
 {
-    if (dialog[tods].field_C == -1) {
+    if (!dialogActive() || dialog[tods].field_C == -1) {
         return 0;
     }
 
@@ -506,7 +573,7 @@ int dialogOption(const char* a1, const char* a2)
 // 0x430F38
 int dialogOptionProc(const char* a1, int a2)
 {
-    if (dialog[tods].field_C == -1) {
+    if (!dialogActive() || dialog[tods].field_C == -1) {
         return 1;
     }
 
@@ -552,10 +619,12 @@ int dialogSetOptionWindow(int x, int y, int width, int height, char* backgroundF
 {
     defaultOption.x = x;
     defaultOption.y = y;
-    defaultOption.width = width;
-    defaultOption.height = height;
-    defaultOption.backgroundFileName = backgroundFileName;
-
+    defaultOption.width = width < 0 ? 0 : width;
+    defaultOption.height = height < 0 ? 0 : height;
+    if (defaultOption.backgroundFileName != NULL) {
+        myfree(defaultOption.backgroundFileName, __FILE__, __LINE__);
+    }
+    defaultOption.backgroundFileName = dialogStrdup(backgroundFileName);
     return 0;
 }
 
@@ -564,18 +633,20 @@ int dialogSetReplyWindow(int x, int y, int width, int height, char* backgroundFi
 {
     defaultReply.x = x;
     defaultReply.y = y;
-    defaultReply.width = width;
-    defaultReply.height = height;
-    defaultReply.backgroundFileName = backgroundFileName;
-
+    defaultReply.width = width < 0 ? 0 : width;
+    defaultReply.height = height < 0 ? 0 : height;
+    if (defaultReply.backgroundFileName != NULL) {
+        myfree(defaultReply.backgroundFileName, __FILE__, __LINE__);
+    }
+    defaultReply.backgroundFileName = dialogStrdup(backgroundFileName);
     return 0;
 }
 
 // 0x431208
 int dialogSetBorder(int a1, int a2)
 {
-    defaultBorderX = a1;
-    defaultBorderY = a2;
+    defaultBorderX = a1 < 0 ? 0 : (a1 > 1000 ? 1000 : a1);
+    defaultBorderY = a2 < 0 ? 0 : (a2 > 1000 ? 1000 : a2);
 
     return 0;
 }
@@ -589,22 +660,22 @@ int dialogSetScrollUp(int a1, int a2, char* a3, char* a4, char* a5, char* a6, in
     if (upButton.field_C != NULL) {
         myfree(upButton.field_C, __FILE__, __LINE__); // "..\\int\\DIALOG.C", 2750
     }
-    upButton.field_C = a3;
+    upButton.field_C = dialogStrdup(a3);
 
     if (upButton.field_10 != NULL) {
         myfree(upButton.field_10, __FILE__, __LINE__); // "..\\int\\DIALOG.C", 2752
     }
-    upButton.field_10 = a4;
+    upButton.field_10 = dialogStrdup(a4);
 
     if (upButton.field_14 != NULL) {
         myfree(upButton.field_14, __FILE__, __LINE__); // "..\\int\\DIALOG.C", 2754
     }
-    upButton.field_14 = a5;
+    upButton.field_14 = dialogStrdup(a5);
 
     if (upButton.field_18 != NULL) {
         myfree(upButton.field_18, __FILE__, __LINE__); // "..\\int\\DIALOG.C", 2756
     }
-    upButton.field_18 = a6;
+    upButton.field_18 = dialogStrdup(a6);
 
     upButton.field_8 = a7;
 
@@ -620,22 +691,22 @@ int dialogSetScrollDown(int a1, int a2, char* a3, char* a4, char* a5, char* a6, 
     if (downButton.field_C != NULL) {
         myfree(downButton.field_C, __FILE__, __LINE__); // "..\\int\\DIALOG.C", 2765
     }
-    downButton.field_C = a3;
+    downButton.field_C = dialogStrdup(a3);
 
     if (downButton.field_10 != NULL) {
         myfree(downButton.field_10, __FILE__, __LINE__); // "..\\int\\DIALOG.C", 2767
     }
-    downButton.field_10 = a4;
+    downButton.field_10 = dialogStrdup(a4);
 
     if (downButton.field_14 != NULL) {
         myfree(downButton.field_14, __FILE__, __LINE__); // "..\\int\\DIALOG.C", 2769
     }
-    downButton.field_14 = a5;
+    downButton.field_14 = dialogStrdup(a5);
 
     if (downButton.field_18 != NULL) {
         myfree(downButton.field_18, __FILE__, __LINE__); // "..\\int\\DIALOG.C", 2771
     }
-    downButton.field_18 = a6;
+    downButton.field_18 = dialogStrdup(a6);
 
     downButton.field_8 = a7;
 
@@ -645,7 +716,7 @@ int dialogSetScrollDown(int a1, int a2, char* a3, char* a4, char* a5, char* a6, 
 // 0x431368
 int dialogSetSpacing(int value)
 {
-    defaultSpacing = value;
+    defaultSpacing = value < 0 ? 0 : (value > 1000 ? 1000 : value);
 
     return 0;
 }
@@ -653,9 +724,9 @@ int dialogSetSpacing(int value)
 // 0x431370
 int dialogSetOptionColor(float a1, float a2, float a3)
 {
-    optionR = (int)(a1 * 31.0);
-    optionG = (int)(a2 * 31.0);
-    optionB = (int)(a3 * 31.0);
+    optionR = !(a1 > 0.0f) ? 0 : (a1 >= 1.0f ? 31 : (int)(a1 * 31.0));
+    optionG = !(a2 > 0.0f) ? 0 : (a2 >= 1.0f ? 31 : (int)(a2 * 31.0));
+    optionB = !(a3 > 0.0f) ? 0 : (a3 >= 1.0f ? 31 : (int)(a3 * 31.0));
 
     optionRGBset = 1;
 
@@ -665,9 +736,9 @@ int dialogSetOptionColor(float a1, float a2, float a3)
 // 0x4313C8
 int dialogSetReplyColor(float a1, float a2, float a3)
 {
-    replyR = (int)(a1 * 31.0);
-    replyG = (int)(a2 * 31.0);
-    replyB = (int)(a3 * 31.0);
+    replyR = !(a1 > 0.0f) ? 0 : (a1 >= 1.0f ? 31 : (int)(a1 * 31.0));
+    replyG = !(a2 > 0.0f) ? 0 : (a2 >= 1.0f ? 31 : (int)(a2 * 31.0));
+    replyB = !(a3 > 0.0f) ? 0 : (a3 >= 1.0f ? 31 : (int)(a3 * 31.0));
 
     replyRGBset = 1;
 
@@ -685,8 +756,7 @@ int dialogSetOptionFlags(short flags)
 // 0x431420
 int dialogSetReplyFlags(short flags)
 {
-    // FIXME: Obvious error, flags should be set on |defaultReply|.
-    defaultOption.flags = flags;
+    defaultReply.flags = flags;
 
     return 1;
 }
@@ -699,37 +769,43 @@ void initDialog()
 // 0x431434
 void dialogClose()
 {
-    if (upButton.field_C) {
-        myfree(upButton.field_C, __FILE__, __LINE__); // "..\\int\\DIALOG.C", 2818
+    while (dialogActive()) {
+        if (endDialog() != 0) {
+            break;
+        }
+    }
+    tods = -1;
+
+    if (replyTitleDefault != NULL) {
+        myfree(replyTitleDefault, __FILE__, __LINE__);
+        replyTitleDefault = NULL;
+    }
+    if (defaultOption.backgroundFileName != NULL) {
+        myfree(defaultOption.backgroundFileName, __FILE__, __LINE__);
+        defaultOption.backgroundFileName = NULL;
+    }
+    if (defaultReply.backgroundFileName != NULL) {
+        myfree(defaultReply.backgroundFileName, __FILE__, __LINE__);
+        defaultReply.backgroundFileName = NULL;
     }
 
-    if (upButton.field_10) {
-        myfree(upButton.field_10, __FILE__, __LINE__); // "..\\int\\DIALOG.C", 2819
+    DialogScrollButtonData* buttons[2] = { &upButton, &downButton };
+    for (int index = 0; index < 2; index++) {
+        char** fields[4] = {
+            &buttons[index]->field_C,
+            &buttons[index]->field_10,
+            &buttons[index]->field_14,
+            &buttons[index]->field_18,
+        };
+        for (int field = 0; field < 4; field++) {
+            if (*fields[field] != NULL) {
+                myfree(*fields[field], __FILE__, __LINE__);
+                *fields[field] = NULL;
+            }
+        }
     }
-
-    if (upButton.field_14) {
-        myfree(upButton.field_14, __FILE__, __LINE__); // "..\\int\\DIALOG.C", 2820
-    }
-
-    if (upButton.field_18) {
-        myfree(upButton.field_18, __FILE__, __LINE__); // "..\\int\\DIALOG.C", 2821
-    }
-
-    if (downButton.field_C) {
-        myfree(downButton.field_C, __FILE__, __LINE__); // "..\\int\\DIALOG.C", 2823
-    }
-
-    if (downButton.field_10) {
-        myfree(downButton.field_10, __FILE__, __LINE__); // "..\\int\\DIALOG.C", 2824
-    }
-
-    if (downButton.field_14) {
-        myfree(downButton.field_14, __FILE__, __LINE__); // "..\\int\\DIALOG.C", 2825
-    }
-
-    if (downButton.field_18) {
-        myfree(downButton.field_18, __FILE__, __LINE__); // "..\\int\\DIALOG.C", 2826
-    }
+    inDialog = 0;
+    exitDialog = 0;
 }
 
 // 0x431518

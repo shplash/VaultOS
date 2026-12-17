@@ -94,12 +94,18 @@ static MouseManagerAnimatedData* curAnim;
 static unsigned char* curMouseBuf;
 
 // 0x637360
-static int lastMouseIndex;
+static int lastMouseIndex = -1;
 
 // 0x477060
 static char* defaultNameMangler(char* a1)
 {
-    return a1;
+    return a1 != NULL ? a1 : (char*)"";
+}
+
+static bool validMouseDims(int width, int height)
+{
+    return width > 0 && height > 0 && width <= 4096 && height <= 4096
+        && (long long)width * height <= 16LL * 1024 * 1024;
 }
 
 // 0x477064
@@ -117,13 +123,27 @@ static int defaultTimeCallback()
 // 0x477074
 static void setShape(unsigned char* buf, int width, int length, int full, int hotx, int hoty, char trans)
 {
+    if (buf == NULL) {
+        mouse_set_shape(NULL, 0, 0, 0, 0, 0, trans);
+        return;
+    }
+    if (!validMouseDims(width, length)) {
+        return;
+    }
+    if (full < width) {
+        full = width;
+    }
+    if (hotx < 0) hotx = 0;
+    if (hotx >= width) hotx = width - 1;
+    if (hoty < 0) hoty = 0;
+    if (hoty >= length) hoty = length - 1;
     mouse_set_shape(buf, width, length, full, hotx, hoty, trans);
 }
 
 // 0x477098
 void mousemgrSetNameMangler(MouseManagerNameMangler* func)
 {
-    mouseNameMangler = func;
+    mouseNameMangler = func != NULL ? func : defaultNameMangler;
 }
 
 // 0x4770A0
@@ -145,6 +165,18 @@ void mousemgrSetTimeCallback(MouseManagerRateProvider* rateFunc, MouseManagerTim
 // 0x4770C8
 static void freeCacheEntry(MouseManagerCacheEntry* entry)
 {
+    if (entry == NULL) {
+        return;
+    }
+    if (entry->type == MOUSE_MANAGER_MOUSE_TYPE_ANIMATED
+        && curAnim != NULL && entry->animatedData == curAnim) {
+        curAnim = NULL;
+        curPal = NULL;
+        animating = false;
+    }
+    if (curPal == entry->palette) {
+        curPal = NULL;
+    }
     switch (entry->type) {
     case MOUSE_MANAGER_MOUSE_TYPE_STATIC:
         if (entry->staticData != NULL) {
@@ -158,16 +190,21 @@ static void freeCacheEntry(MouseManagerCacheEntry* entry)
         break;
     case MOUSE_MANAGER_MOUSE_TYPE_ANIMATED:
         if (entry->animatedData != NULL) {
-            if (entry->animatedData->field_0 != NULL) {
-                for (int index = 0; index < entry->animatedData->frameCount; index++) {
-                    myfree(entry->animatedData->field_0[index], __FILE__, __LINE__); // "..\\int\\MOUSEMGR.C", 134
-                    myfree(entry->animatedData->field_4[index], __FILE__, __LINE__); // "..\\int\\MOUSEMGR.C", 135
+            int frameCount = entry->animatedData->frameCount;
+            if (frameCount < 0) frameCount = 0;
+            if (frameCount > 127) frameCount = 127;
+            for (int index = 0; index < frameCount; index++) {
+                if (entry->animatedData->field_0 != NULL) {
+                    myfree(entry->animatedData->field_0[index], __FILE__, __LINE__);
                 }
-                myfree(entry->animatedData->field_0, __FILE__, __LINE__); // "..\\int\\MOUSEMGR.C", 137
-                myfree(entry->animatedData->field_4, __FILE__, __LINE__); // "..\\int\\MOUSEMGR.C", 138
-                myfree(entry->animatedData->field_8, __FILE__, __LINE__); // "..\\int\\MOUSEMGR.C", 139
-                myfree(entry->animatedData->field_C, __FILE__, __LINE__); // "..\\int\\MOUSEMGR.C", 140
+                if (entry->animatedData->field_4 != NULL) {
+                    myfree(entry->animatedData->field_4[index], __FILE__, __LINE__);
+                }
             }
+            myfree(entry->animatedData->field_0, __FILE__, __LINE__);
+            myfree(entry->animatedData->field_4, __FILE__, __LINE__);
+            myfree(entry->animatedData->field_8, __FILE__, __LINE__);
+            myfree(entry->animatedData->field_C, __FILE__, __LINE__);
             myfree(entry->animatedData, __FILE__, __LINE__); // "..\\int\\MOUSEMGR.C", 143
             entry->animatedData = NULL;
         }
@@ -175,12 +212,20 @@ static void freeCacheEntry(MouseManagerCacheEntry* entry)
     }
 
     entry->type = 0;
+    entry->data = NULL;
+    entry->ref = 0;
     entry->fileName[0] = '\0';
+    entry->field_32C[0] = '\0';
 }
 
 // 0x477208
 static int cacheInsert(void** data, int type, unsigned char* palette, const char* fileName)
 {
+    if (data == NULL || *data == NULL || palette == NULL || fileName == NULL
+        || (type != MOUSE_MANAGER_MOUSE_TYPE_STATIC
+            && type != MOUSE_MANAGER_MOUSE_TYPE_ANIMATED)) {
+        return -1;
+    }
     int foundIndex = -1;
     int index;
     for (index = 0; index < MOUSE_MGR_CACHE_CAPACITY; index++) {
@@ -205,6 +250,11 @@ static int cacheInsert(void** data, int type, unsigned char* palette, const char
         int v1 = curref;
         for (int index = 0; index < MOUSE_MGR_CACHE_CAPACITY; index++) {
             MouseManagerCacheEntry* cacheEntry = &(Cache[index]);
+            // Never evict the currently displayed animation.
+            if (cacheEntry->type == MOUSE_MANAGER_MOUSE_TYPE_ANIMATED
+                && cacheEntry->animatedData == curAnim) {
+                continue;
+            }
             if (v1 > cacheEntry->ref) {
                 v1 = cacheEntry->ref;
                 v2 = index;
@@ -213,7 +263,7 @@ static int cacheInsert(void** data, int type, unsigned char* palette, const char
 
         if (v2 == -1) {
             debug_printf("Mouse cache overflow!!!!\n");
-            exit(1);
+            return -1;
         }
 
         index = v2;
@@ -225,6 +275,7 @@ static int cacheInsert(void** data, int type, unsigned char* palette, const char
     memcpy(cacheEntry->palette, palette, sizeof(cacheEntry->palette));
     cacheEntry->ref = curref++;
     strncpy(cacheEntry->fileName, fileName, sizeof(cacheEntry->fileName) - 1);
+    cacheEntry->fileName[sizeof(cacheEntry->fileName) - 1] = '\0';
     cacheEntry->field_32C[0] = '\0';
     cacheEntry->data = *data;
 
@@ -242,8 +293,21 @@ static void cacheFlush()
 // 0x47735C
 static MouseManagerCacheEntry* cacheFind(const char* fileName, unsigned char** palettePtr, int* a3, int* a4, int* widthPtr, int* heightPtr, int* typePtr)
 {
+    if (fileName == NULL || palettePtr == NULL || a3 == NULL || a4 == NULL
+        || widthPtr == NULL || heightPtr == NULL || typePtr == NULL) {
+        return NULL;
+    }
+    *palettePtr = NULL;
+    *a3 = 0;
+    *a4 = 0;
+    *widthPtr = 0;
+    *heightPtr = 0;
+    *typePtr = MOUSE_MANAGER_MOUSE_TYPE_NONE;
     for (int index = 0; index < MOUSE_MGR_CACHE_CAPACITY; index++) {
         MouseManagerCacheEntry* cacheEntry = &(Cache[index]);
+        if (cacheEntry->type == MOUSE_MANAGER_MOUSE_TYPE_NONE || cacheEntry->data == NULL) {
+            continue;
+        }
         if (compat_strnicmp(cacheEntry->fileName, fileName, 31) == 0 || compat_strnicmp(cacheEntry->field_32C, fileName, 31) == 0) {
             *palettePtr = cacheEntry->palette;
             *typePtr = cacheEntry->type;
@@ -257,12 +321,20 @@ static MouseManagerCacheEntry* cacheFind(const char* fileName, unsigned char** p
                 *widthPtr = cacheEntry->staticData->width;
                 *heightPtr = cacheEntry->staticData->height;
                 break;
-            case MOUSE_MANAGER_MOUSE_TYPE_ANIMATED:
-                *widthPtr = cacheEntry->animatedData->width;
-                *heightPtr = cacheEntry->animatedData->height;
-                *a3 = cacheEntry->animatedData->field_8[cacheEntry->animatedData->field_26];
-                *a4 = cacheEntry->animatedData->field_C[cacheEntry->animatedData->field_26];
+            case MOUSE_MANAGER_MOUSE_TYPE_ANIMATED: {
+                MouseManagerAnimatedData* anim = cacheEntry->animatedData;
+                if (anim->frameCount < 1 || anim->field_8 == NULL || anim->field_C == NULL) {
+                    return NULL;
+                }
+                if (anim->field_26 < 0 || anim->field_26 >= anim->frameCount) {
+                    anim->field_26 = 0;
+                }
+                *widthPtr = anim->width;
+                *heightPtr = anim->height;
+                *a3 = anim->field_8[anim->field_26];
+                *a4 = anim->field_C[anim->field_26];
                 break;
+            }
             }
 
             return cacheEntry;
@@ -292,7 +364,9 @@ void mousemgrClose()
     cacheFlush();
 
     curPal = NULL;
-    curAnim = 0;
+    curAnim = NULL;
+    animating = false;
+    lastMouseIndex = -1;
 }
 
 // 0x477514
@@ -302,8 +376,19 @@ void mousemgrUpdate()
         return;
     }
 
-    if (curAnim == NULL) {
-        debug_printf("Animating == 1 but curAnim == 0\n");
+    if (curAnim == NULL || curPal == NULL || curAnim->frameCount < 1
+        || curAnim->field_0 == NULL || curAnim->field_4 == NULL
+        || curAnim->field_8 == NULL || curAnim->field_C == NULL
+        || !validMouseDims(curAnim->width, curAnim->height)) {
+        animating = false;
+        curAnim = NULL;
+        return;
+    }
+    if (curAnim->field_26 < 0 || curAnim->field_26 >= curAnim->frameCount) {
+        curAnim->field_26 = 0;
+    }
+    if (curAnim->field_20 != -1 && curAnim->field_20 != 1) {
+        curAnim->field_20 = 1;
     }
 
     if (currentTimeCallback() >= curAnim->field_1C) {
@@ -317,9 +402,13 @@ void mousemgrUpdate()
             }
 
             curAnim->field_26 = v1;
+            if (curAnim->field_0[v1] == NULL || curAnim->field_4[v1] == NULL) {
+                animating = false;
+                return;
+            }
             memcpy(curAnim->field_0[curAnim->field_26],
                 curAnim->field_4[curAnim->field_26],
-                curAnim->width * curAnim->height);
+                (size_t)curAnim->width * curAnim->height);
 
             datafileConvertData(curAnim->field_0[curAnim->field_26],
                 curPal,
@@ -337,10 +426,15 @@ void mousemgrUpdate()
     }
 }
 
-// 0x477678
 int mouseSetFrame(char* fileName, int a2)
 {
+    if (fileName == NULL || mouseNameMangler == NULL) {
+        return false;
+    }
     char* mangledFileName = mouseNameMangler(fileName);
+    if (mangledFileName == NULL) {
+        return false;
+    }
 
     unsigned char* palette;
     int temp;
@@ -348,42 +442,41 @@ int mouseSetFrame(char* fileName, int a2)
     MouseManagerCacheEntry* cacheEntry = cacheFind(fileName, &palette, &temp, &temp, &temp, &temp, &type);
     if (cacheEntry != NULL) {
         if (type == MOUSE_MANAGER_MOUSE_TYPE_ANIMATED) {
-            cacheEntry->animatedData->field_24 = a2;
-            if (cacheEntry->animatedData->field_24 >= cacheEntry->animatedData->field_26) {
-                int v1 = cacheEntry->animatedData->field_24 - cacheEntry->animatedData->field_26;
-                int v2 = cacheEntry->animatedData->frameCount + cacheEntry->animatedData->field_26 - cacheEntry->animatedData->field_24;
-                if (v1 >= v2) {
-                    cacheEntry->animatedData->field_20 = -1;
-                } else {
-                    cacheEntry->animatedData->field_20 = 1;
-                }
+            MouseManagerAnimatedData* anim = cacheEntry->animatedData;
+            if (anim->frameCount < 1 || anim->field_0 == NULL || anim->field_4 == NULL
+                || anim->field_8 == NULL || anim->field_C == NULL
+                || !validMouseDims(anim->width, anim->height)) {
+                return false;
+            }
+            if (a2 < 0) a2 = 0;
+            if (a2 >= anim->frameCount) a2 = anim->frameCount - 1;
+            if (anim->field_26 < 0 || anim->field_26 >= anim->frameCount) {
+                anim->field_26 = 0;
+            }
+            anim->field_24 = a2;
+            if (anim->field_24 >= anim->field_26) {
+                int v1 = anim->field_24 - anim->field_26;
+                int v2 = anim->frameCount + anim->field_26 - anim->field_24;
+                anim->field_20 = v1 >= v2 ? -1 : 1;
             } else {
-                int v1 = cacheEntry->animatedData->field_26 - cacheEntry->animatedData->field_24;
-                int v2 = cacheEntry->animatedData->frameCount + cacheEntry->animatedData->field_24 - cacheEntry->animatedData->field_26;
-                if (v1 < v2) {
-                    cacheEntry->animatedData->field_20 = -1;
-                } else {
-                    cacheEntry->animatedData->field_20 = 1;
-                }
+                int v1 = anim->field_26 - anim->field_24;
+                int v2 = anim->frameCount + anim->field_24 - anim->field_26;
+                anim->field_20 = v1 < v2 ? -1 : 1;
             }
 
-            if (!animating || curAnim != cacheEntry->animatedData) {
-                memcpy(cacheEntry->animatedData->field_0[cacheEntry->animatedData->field_26],
-                    cacheEntry->animatedData->field_4[cacheEntry->animatedData->field_26],
-                    cacheEntry->animatedData->width * cacheEntry->animatedData->height);
-
-                setShape(cacheEntry->animatedData->field_0[cacheEntry->animatedData->field_26],
-                    cacheEntry->animatedData->width,
-                    cacheEntry->animatedData->height,
-                    cacheEntry->animatedData->width,
-                    cacheEntry->animatedData->field_8[cacheEntry->animatedData->field_26],
-                    cacheEntry->animatedData->field_C[cacheEntry->animatedData->field_26],
-                    0);
-
+            if (!animating || curAnim != anim) {
+                int frame = anim->field_26;
+                if (anim->field_0[frame] == NULL || anim->field_4[frame] == NULL) {
+                    return false;
+                }
+                memcpy(anim->field_0[frame], anim->field_4[frame],
+                    (size_t)anim->width * anim->height);
+                setShape(anim->field_0[frame], anim->width, anim->height,
+                    anim->width, anim->field_8[frame], anim->field_C[frame], 0);
                 animating = true;
             }
 
-            curAnim = cacheEntry->animatedData;
+            curAnim = anim;
             curPal = palette;
             curAnim->field_1C = currentTimeCallback();
             return true;
@@ -394,14 +487,12 @@ int mouseSetFrame(char* fileName, int a2)
     }
 
     if (animating) {
-        curPal = 0;
-        animating = 0;
-        curAnim = 0;
-    } else {
-        if (curMouseBuf != NULL) {
-            myfree(curMouseBuf, __FILE__, __LINE__); // "..\\int\\MOUSEMGR.C", 337
-            curMouseBuf = NULL;
-        }
+        curPal = NULL;
+        animating = false;
+        curAnim = NULL;
+    } else if (curMouseBuf != NULL) {
+        myfree(curMouseBuf, __FILE__, __LINE__);
+        curMouseBuf = NULL;
     }
 
     DB_FILE* stream = db_fopen(mangledFileName, "r");
@@ -411,6 +502,7 @@ int mouseSetFrame(char* fileName, int a2)
     }
 
     char string[80];
+    string[0] = '\0';
     db_fgets(string, sizeof(string), stream);
     if (compat_strnicmp(string, "anim", 4) != 0) {
         db_fclose(stream);
@@ -418,84 +510,124 @@ int mouseSetFrame(char* fileName, int a2)
         return true;
     }
 
-    // NOTE: Uninline.
     char* sep = strchr(string, ' ');
     if (sep == NULL) {
-        // FIXME: Leaks stream.
+        db_fclose(stream);
         return false;
     }
 
-    int v3;
-    float v4;
-    sscanf(sep + 1, "%d %f", &v3, &v4);
-
-    MouseManagerAnimatedData* animatedData = (MouseManagerAnimatedData*)mymalloc(sizeof(*animatedData), __FILE__, __LINE__); // "..\\int\\MOUSEMGR.C", 359
-    animatedData->field_0 = (unsigned char**)mymalloc(sizeof(*animatedData->field_0) * v3, __FILE__, __LINE__); // "..\\int\\MOUSEMGR.C", 360
-    animatedData->field_4 = (unsigned char**)mymalloc(sizeof(*animatedData->field_4) * v3, __FILE__, __LINE__); // "..\\int\\MOUSEMGR.C", 361
-    animatedData->field_8 = (int*)mymalloc(sizeof(*animatedData->field_8) * v3, __FILE__, __LINE__); // "..\\int\\MOUSEMGR.C", 362
-    animatedData->field_C = (int*)mymalloc(sizeof(*animatedData->field_8) * v3, __FILE__, __LINE__); // "..\\int\\MOUSEMGR.C", 363
-    animatedData->field_18 = v4;
-    animatedData->field_1C = currentTimeCallback();
-    animatedData->field_26 = 0;
-    animatedData->field_24 = a2;
-    animatedData->frameCount = v3;
-    if (animatedData->frameCount / 2 <= a2) {
-        animatedData->field_20 = -1;
-    } else {
-        animatedData->field_20 = 1;
+    int frameCount = 0;
+    float rate = 0.0f;
+    if (sscanf(sep + 1, "%d %f", &frameCount, &rate) < 1
+        || frameCount < 1 || frameCount > 127) {
+        db_fclose(stream);
+        return false;
+    }
+    if (!(rate >= 0.0f) || rate > 100000.0f) {
+        rate = 0.0f;
     }
 
-    int width;
-    int height;
-    for (int index = 0; index < v3; index++) {
+    MouseManagerAnimatedData* animatedData = (MouseManagerAnimatedData*)mymalloc(sizeof(*animatedData), __FILE__, __LINE__);
+    memset(animatedData, 0, sizeof(*animatedData));
+    animatedData->field_0 = (unsigned char**)mycalloc(frameCount, sizeof(*animatedData->field_0), __FILE__, __LINE__);
+    animatedData->field_4 = (unsigned char**)mycalloc(frameCount, sizeof(*animatedData->field_4), __FILE__, __LINE__);
+    animatedData->field_8 = (int*)mycalloc(frameCount, sizeof(*animatedData->field_8), __FILE__, __LINE__);
+    animatedData->field_C = (int*)mycalloc(frameCount, sizeof(*animatedData->field_C), __FILE__, __LINE__);
+    animatedData->field_18 = rate;
+    animatedData->field_1C = currentTimeCallback();
+    animatedData->field_26 = 0;
+    animatedData->frameCount = (signed char)frameCount;
+    if (a2 < 0) a2 = 0;
+    if (a2 >= frameCount) a2 = frameCount - 1;
+    animatedData->field_24 = (signed char)a2;
+    animatedData->field_20 = animatedData->frameCount / 2 <= a2 ? -1 : 1;
+
+    auto fail = [&]() {
+        for (int index = 0; index < frameCount; index++) {
+            myfree(animatedData->field_0[index], __FILE__, __LINE__);
+            myfree(animatedData->field_4[index], __FILE__, __LINE__);
+        }
+        myfree(animatedData->field_0, __FILE__, __LINE__);
+        myfree(animatedData->field_4, __FILE__, __LINE__);
+        myfree(animatedData->field_8, __FILE__, __LINE__);
+        myfree(animatedData->field_C, __FILE__, __LINE__);
+        myfree(animatedData, __FILE__, __LINE__);
+        db_fclose(stream);
+        return false;
+    };
+
+    int width = 0;
+    int height = 0;
+    for (int index = 0; index < frameCount; index++) {
         string[0] = '\0';
         db_fgets(string, sizeof(string), stream);
         if (string[0] == '\0') {
-            debug_printf("Not enough frames in %s, got %d, needed %d", mangledFileName, index, v3);
-            break;
+            debug_printf("Not enough frames in %s, got %d, needed %d", mangledFileName, index, frameCount);
+            return fail();
         }
-
-        // NOTE: Uninline.
-        char* sep = strchr(string, ' ');
-        if (sep == NULL) {
+        char* frameSep = strchr(string, ' ');
+        if (frameSep == NULL) {
             debug_printf("Bad line %s in %s\n", string, fileName);
-            // FIXME: Leaking stream.
-            return false;
+            return fail();
         }
+        *frameSep = '\0';
+        int hotX = 0;
+        int hotY = 0;
+        sscanf(frameSep + 1, "%d %d", &hotX, &hotY);
 
-        *sep = '\0';
-
-        int v5;
-        int v6;
-        sscanf(sep + 1, "%d %d", &v5, &v6);
-
-        animatedData->field_4[index] = loadRawDataFile(mouseNameMangler(string), &width, &height);
-        animatedData->field_0[index] = (unsigned char*)mymalloc(width * height, __FILE__, __LINE__); // "..\\int\\MOUSEMGR.C", 390
-        memcpy(animatedData->field_0[index], animatedData->field_4[index], width * height);
+        int frameWidth = 0;
+        int frameHeight = 0;
+        char* frameName = mouseNameMangler(string);
+        unsigned char* frameData = frameName != NULL
+            ? loadRawDataFile(frameName, &frameWidth, &frameHeight) : NULL;
+        if (frameData == NULL || !validMouseDims(frameWidth, frameHeight)) {
+            myfree(frameData, __FILE__, __LINE__);
+            return fail();
+        }
+        if (index == 0) {
+            width = frameWidth;
+            height = frameHeight;
+        } else if (frameWidth != width || frameHeight != height) {
+            myfree(frameData, __FILE__, __LINE__);
+            return fail();
+        }
+        animatedData->field_4[index] = frameData;
+        animatedData->field_0[index] = (unsigned char*)mymalloc((size_t)width * height, __FILE__, __LINE__);
+        memcpy(animatedData->field_0[index], frameData, (size_t)width * height);
         datafileConvertData(animatedData->field_0[index], datafileGetPalette(), width, height);
-        animatedData->field_8[index] = v5;
-        animatedData->field_C[index] = v6;
+        animatedData->field_8[index] = hotX;
+        animatedData->field_C[index] = hotY;
     }
 
     db_fclose(stream);
-
     animatedData->width = width;
     animatedData->height = height;
 
-    lastMouseIndex = cacheInsert(reinterpret_cast<void**>(&animatedData), MOUSE_MANAGER_MOUSE_TYPE_ANIMATED, datafileGetPalette(), fileName);
+    lastMouseIndex = cacheInsert(reinterpret_cast<void**>(&animatedData),
+        MOUSE_MANAGER_MOUSE_TYPE_ANIMATED, datafileGetPalette(), fileName);
+    if (lastMouseIndex < 0) {
+        // Cache full of in-use entries; keep the animation uncached
+        // would leak, so free it via a temporary entry shape.
+        for (int index = 0; index < frameCount; index++) {
+            myfree(animatedData->field_0[index], __FILE__, __LINE__);
+            myfree(animatedData->field_4[index], __FILE__, __LINE__);
+        }
+        myfree(animatedData->field_0, __FILE__, __LINE__);
+        myfree(animatedData->field_4, __FILE__, __LINE__);
+        myfree(animatedData->field_8, __FILE__, __LINE__);
+        myfree(animatedData->field_C, __FILE__, __LINE__);
+        myfree(animatedData, __FILE__, __LINE__);
+        return false;
+    }
     strncpy(Cache[lastMouseIndex].field_32C, fileName, 31);
+    Cache[lastMouseIndex].field_32C[31] = '\0';
 
     curAnim = animatedData;
     curPal = Cache[lastMouseIndex].palette;
     animating = true;
 
-    setShape(animatedData->field_0[0],
-        animatedData->width,
-        animatedData->height,
-        animatedData->width,
-        animatedData->field_8[0],
-        animatedData->field_C[0],
-        0);
+    setShape(animatedData->field_0[0], width, height, width,
+        animatedData->field_8[0], animatedData->field_C[0], 0);
 
     return true;
 }
@@ -503,6 +635,9 @@ int mouseSetFrame(char* fileName, int a2)
 // 0x477C68
 bool mouseSetMouseShape(char* fileName, int a2, int a3)
 {
+    if (fileName == NULL || mouseNameMangler == NULL) {
+        return false;
+    }
     unsigned char* palette;
     int temp;
     int width;
@@ -512,14 +647,30 @@ bool mouseSetMouseShape(char* fileName, int a2, int a3)
     char* mangledFileName = mouseNameMangler(fileName);
 
     if (cacheEntry == NULL) {
+        if (mangledFileName == NULL) {
+            return false;
+        }
         MouseManagerStaticData* staticData;
-        staticData = (MouseManagerStaticData*)mymalloc(sizeof(*staticData), __FILE__, __LINE__); // "..\\int\\MOUSEMGR.C", 430
+        staticData = (MouseManagerStaticData*)mymalloc(sizeof(*staticData), __FILE__, __LINE__);
+        memset(staticData, 0, sizeof(*staticData));
+        width = 0;
+        height = 0;
         staticData->data = loadRawDataFile(mangledFileName, &width, &height);
+        if (staticData->data == NULL || !validMouseDims(width, height)) {
+            myfree(staticData->data, __FILE__, __LINE__);
+            myfree(staticData, __FILE__, __LINE__);
+            return false;
+        }
         staticData->field_4 = a2;
         staticData->field_8 = a3;
         staticData->width = width;
         staticData->height = height;
         lastMouseIndex = cacheInsert(reinterpret_cast<void**>(&staticData), MOUSE_MANAGER_MOUSE_TYPE_STATIC, datafileGetPalette(), fileName);
+        if (lastMouseIndex < 0) {
+            myfree(staticData->data, __FILE__, __LINE__);
+            myfree(staticData, __FILE__, __LINE__);
+            return false;
+        }
 
         // NOTE: Original code is slightly different. It obtains address of
         // `staticData` and sets it's it into `cacheEntry`, which is a bit
@@ -533,12 +684,17 @@ bool mouseSetMouseShape(char* fileName, int a2, int a3)
 
     switch (type) {
     case MOUSE_MANAGER_MOUSE_TYPE_STATIC:
+        if (cacheEntry->staticData == NULL || cacheEntry->staticData->data == NULL
+            || !validMouseDims(width, height) || palette == NULL) {
+            return false;
+        }
         if (curMouseBuf != NULL) {
-            myfree(curMouseBuf, __FILE__, __LINE__); // "..\\int\\MOUSEMGR.C", 446
+            myfree(curMouseBuf, __FILE__, __LINE__);
+            curMouseBuf = NULL;
         }
 
-        curMouseBuf = (unsigned char*)mymalloc(width * height, __FILE__, __LINE__); // "..\\int\\MOUSEMGR.C", 448
-        memcpy(curMouseBuf, cacheEntry->staticData->data, width * height);
+        curMouseBuf = (unsigned char*)mymalloc((size_t)width * height, __FILE__, __LINE__);
+        memcpy(curMouseBuf, cacheEntry->staticData->data, (size_t)width * height);
         datafileConvertData(curMouseBuf, palette, width, height);
         setShape(curMouseBuf, width, height, width, a2, a3, 0);
         animating = false;
@@ -548,6 +704,8 @@ bool mouseSetMouseShape(char* fileName, int a2, int a3)
         animating = true;
         curPal = palette;
         break;
+    default:
+        return false;
     }
 
     return true;
@@ -556,6 +714,9 @@ bool mouseSetMouseShape(char* fileName, int a2, int a3)
 // 0x477E20
 bool mouseSetMousePointer(char* fileName)
 {
+    if (fileName == NULL || mouseNameMangler == NULL) {
+        return false;
+    }
     unsigned char* palette;
     int v1;
     int v2;
@@ -575,14 +736,25 @@ bool mouseSetMousePointer(char* fileName)
 
         switch (type) {
         case MOUSE_MANAGER_MOUSE_TYPE_STATIC:
-            curMouseBuf = (unsigned char*)mymalloc(width * height, __FILE__, __LINE__); // "..\\int\\MOUSEMGR.C", 492
-            memcpy(curMouseBuf, cacheEntry->staticData->data, width * height);
+            if (cacheEntry->staticData == NULL || cacheEntry->staticData->data == NULL
+                || !validMouseDims(width, height) || palette == NULL) {
+                return false;
+            }
+            curMouseBuf = (unsigned char*)mymalloc((size_t)width * height, __FILE__, __LINE__);
+            memcpy(curMouseBuf, cacheEntry->staticData->data, (size_t)width * height);
             datafileConvertData(curMouseBuf, palette, width, height);
             setShape(curMouseBuf, width, height, width, v1, v2, 0);
             animating = false;
             break;
         case MOUSE_MANAGER_MOUSE_TYPE_ANIMATED:
             curAnim = cacheEntry->animatedData;
+            if (curAnim->frameCount < 1 || curAnim->field_0 == NULL
+                || curAnim->field_0[0] == NULL || curAnim->field_8 == NULL
+                || curAnim->field_C == NULL
+                || !validMouseDims(curAnim->width, curAnim->height)) {
+                curAnim = NULL;
+                return false;
+            }
             curPal = palette;
             curAnim->field_26 = 0;
             curAnim->field_24 = 0;
@@ -615,6 +787,7 @@ bool mouseSetMousePointer(char* fileName)
     string[0] = '\0';
     db_fgets(string, sizeof(string) - 1, stream);
     if (string[0] == '\0') {
+        db_fclose(stream);
         return false;
     }
 
@@ -623,16 +796,16 @@ bool mouseSetMousePointer(char* fileName)
         db_fclose(stream);
         rc = mouseSetFrame(fileName, 0);
     } else {
-        // NOTE: Uninline.
         char* sep = strchr(string, ' ');
-        if (sep != NULL) {
-            return 0;
+        if (sep == NULL) {
+            db_fclose(stream);
+            return false;
         }
 
         *sep = '\0';
 
-        int v3;
-        int v4;
+        int v3 = 0;
+        int v4 = 0;
         sscanf(sep + 1, "%d %d", &v3, &v4);
 
         db_fclose(stream);
@@ -640,7 +813,10 @@ bool mouseSetMousePointer(char* fileName)
         rc = mouseSetMouseShape(string, v3, v4);
     }
 
-    strncpy(Cache[lastMouseIndex].field_32C, fileName, 31);
+    if (rc && lastMouseIndex >= 0 && lastMouseIndex < MOUSE_MGR_CACHE_CAPACITY) {
+        strncpy(Cache[lastMouseIndex].field_32C, fileName, 31);
+        Cache[lastMouseIndex].field_32C[31] = '\0';
+    }
 
     return rc;
 }
@@ -648,10 +824,16 @@ bool mouseSetMousePointer(char* fileName)
 // 0x4780BC
 void mousemgrResetMouse()
 {
+    if (lastMouseIndex < 0 || lastMouseIndex >= MOUSE_MGR_CACHE_CAPACITY) {
+        return;
+    }
     MouseManagerCacheEntry* entry = &(Cache[lastMouseIndex]);
+    if (entry->data == NULL) {
+        return;
+    }
 
-    int imageWidth;
-    int imageHeight;
+    int imageWidth = 0;
+    int imageHeight = 0;
     switch (entry->type) {
     case MOUSE_MANAGER_MOUSE_TYPE_STATIC:
         imageWidth = entry->staticData->width;
@@ -663,15 +845,15 @@ void mousemgrResetMouse()
         break;
     }
 
+    if (!validMouseDims(imageWidth, imageHeight)) {
+        return;
+    }
     switch (entry->type) {
     case MOUSE_MANAGER_MOUSE_TYPE_STATIC:
-        if (curMouseBuf != NULL) {
-            if (curMouseBuf != NULL) {
-                myfree(curMouseBuf, __FILE__, __LINE__); // "..\\int\\MOUSEMGR.C", 572
-            }
-
-            curMouseBuf = (unsigned char*)mymalloc(imageWidth * imageHeight, __FILE__, __LINE__); // "..\\int\\MOUSEMGR.C", 574
-            memcpy(curMouseBuf, entry->staticData->data, imageWidth * imageHeight);
+        if (curMouseBuf != NULL && entry->staticData->data != NULL) {
+            myfree(curMouseBuf, __FILE__, __LINE__);
+            curMouseBuf = (unsigned char*)mymalloc((size_t)imageWidth * imageHeight, __FILE__, __LINE__);
+            memcpy(curMouseBuf, entry->staticData->data, (size_t)imageWidth * imageHeight);
             datafileConvertData(curMouseBuf, entry->palette, imageWidth, imageHeight);
 
             setShape(curMouseBuf,
@@ -686,9 +868,17 @@ void mousemgrResetMouse()
         }
         break;
     case MOUSE_MANAGER_MOUSE_TYPE_ANIMATED:
-        if (curAnim != NULL) {
+        if (curAnim != NULL && curAnim->frameCount >= 1
+            && curAnim->field_0 != NULL && curAnim->field_4 != NULL
+            && curAnim->field_8 != NULL && curAnim->field_C != NULL) {
+            if (curAnim->field_26 < 0 || curAnim->field_26 >= curAnim->frameCount) {
+                curAnim->field_26 = 0;
+            }
             for (int index = 0; index < curAnim->frameCount; index++) {
-                memcpy(curAnim->field_0[index], curAnim->field_4[index], imageWidth * imageHeight);
+                if (curAnim->field_0[index] == NULL || curAnim->field_4[index] == NULL) {
+                    continue;
+                }
+                memcpy(curAnim->field_0[index], curAnim->field_4[index], (size_t)imageWidth * imageHeight);
                 datafileConvertData(curAnim->field_0[index], entry->palette, imageWidth, imageHeight);
             }
 

@@ -1,6 +1,7 @@
 #include "int/audio.h"
 
-#include <assert.h>
+#include <limits.h>
+#include <stdio.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -43,9 +44,12 @@ static Audio* audio;
 // 0x4198F0
 static bool defaultCompressionFunc(char* filePath)
 {
+    if (filePath == NULL) {
+        return false;
+    }
     char* pch = strrchr(filePath, '.');
-    if (pch != NULL) {
-        strcpy(pch + 1, "raw");
+    if (pch != NULL && strlen(pch) >= 4) {
+        memcpy(pch + 1, "raw", 4);
     }
 
     return false;
@@ -57,9 +61,21 @@ static unsigned int decodeRead(void* stream, void* buffer, unsigned int size)
     return db_fread(buffer, 1, size, (DB_FILE*)stream);
 }
 
+static Audio* getAudioFile(int fileHandle)
+{
+    if (audio == NULL || fileHandle < 1 || fileHandle > numAudio) {
+        return NULL;
+    }
+    Audio* audioFile = &(audio[fileHandle - 1]);
+    return (audioFile->flags & AUDIO_FILE_IN_USE) != 0 ? audioFile : NULL;
+}
+
 // 0x41992C
 int audioOpen(const char* fname, int flags)
 {
+    if (fname == NULL || fname[0] == '\0' || strlen(fname) >= 80) {
+        return -1;
+    }
     char path[80];
     snprintf(path, sizeof(path), "%s", fname);
 
@@ -114,6 +130,7 @@ int audioOpen(const char* fname, int flags)
     }
 
     Audio* audioFile = &(audio[index]);
+    memset(audioFile, 0, sizeof(*audioFile));
     audioFile->flags = AUDIO_FILE_IN_USE;
     audioFile->stream = stream;
 
@@ -128,151 +145,195 @@ int audioOpen(const char* fname, int flags)
             return -1;
         }
 
+        if (audioFile->fileSize < 0 || audioFile->fileSize > INT_MAX / 2
+            || audioFile->channels < 1 || audioFile->channels > 8
+            || audioFile->sampleRate <= 0) {
+            if (audioFile->audioDecoder != NULL) {
+                AudioDecoder_Close(audioFile->audioDecoder);
+            }
+            db_fclose(stream);
+            memset(audioFile, 0, sizeof(*audioFile));
+            return -1;
+        }
         audioFile->fileSize *= 2;
     } else {
         audioFile->fileSize = db_filelength(stream);
     }
 
+    if (audioFile->fileSize < 0) {
+        audioFile->fileSize = 0;
+    }
     audioFile->position = 0;
 
     return index + 1;
 }
 
-// 0x419B4C
 int audioCloseFile(int fileHandle)
 {
-    Audio* audioFile = &(audio[fileHandle - 1]);
-    db_fclose(audioFile->stream);
-
-    if ((audioFile->flags & AUDIO_FILE_COMPRESSED) != 0) {
+    Audio* audioFile = getAudioFile(fileHandle);
+    if (audioFile == NULL) {
+        return -1;
+    }
+    if ((audioFile->flags & AUDIO_FILE_COMPRESSED) != 0
+        && audioFile->audioDecoder != NULL) {
         AudioDecoder_Close(audioFile->audioDecoder);
     }
-
-    memset(audioFile, 0, sizeof(Audio));
-
+    if (audioFile->stream != NULL) {
+        db_fclose(audioFile->stream);
+    }
+    memset(audioFile, 0, sizeof(*audioFile));
     return 0;
 }
 
-// 0x419BB4
 int audioRead(int fileHandle, void* buffer, unsigned int size)
 {
-    Audio* audioFile = &(audio[fileHandle - 1]);
-
+    Audio* audioFile = getAudioFile(fileHandle);
+    if (audioFile == NULL || (buffer == NULL && size != 0)) {
+        return -1;
+    }
+    if (size > (unsigned int)INT_MAX) {
+        size = (unsigned int)INT_MAX;
+    }
     int bytesRead;
     if ((audioFile->flags & AUDIO_FILE_COMPRESSED) != 0) {
-        bytesRead = AudioDecoder_Read(audioFile->audioDecoder, buffer, size);
+        if (audioFile->audioDecoder == NULL) {
+            return -1;
+        }
+        bytesRead = AudioDecoder_Read(audioFile->audioDecoder, buffer, (int)size);
     } else {
+        if (audioFile->stream == NULL) {
+            return -1;
+        }
         bytesRead = db_fread(buffer, 1, size, audioFile->stream);
     }
-
-    audioFile->position += bytesRead;
-
+    if (bytesRead < 0) {
+        bytesRead = 0;
+    }
+    if (bytesRead > (int)size) {
+        bytesRead = (int)size;
+    }
+    if (audioFile->position > INT_MAX - bytesRead) {
+        audioFile->position = INT_MAX;
+    } else {
+        audioFile->position += bytesRead;
+    }
     return bytesRead;
 }
 
-// 0x419C20
 long audioSeek(int fileHandle, long offset, int origin)
 {
-    int pos;
-    unsigned char* buf;
-    int v10;
+    Audio* audioFile = getAudioFile(fileHandle);
+    if (audioFile == NULL) {
+        return -1;
+    }
 
-    Audio* audioFile = &(audio[fileHandle - 1]);
-
+    long long target;
     switch (origin) {
     case SEEK_SET:
-        pos = offset;
+        target = offset;
         break;
     case SEEK_CUR:
-        pos = offset + audioFile->position;
+        target = (long long)audioFile->position + offset;
         break;
     case SEEK_END:
-        pos = offset + audioFile->fileSize;
+        target = (long long)audioFile->fileSize + offset;
         break;
     default:
-        assert(false && "Should be unreachable");
+        return -1;
     }
+    if (target < 0) {
+        target = 0;
+    }
+    if (target > audioFile->fileSize) {
+        target = audioFile->fileSize;
+    }
+    int pos = (int)target;
 
-    if ((audioFile->flags & AUDIO_FILE_COMPRESSED) != 0) {
-        if (pos < audioFile->position) {
-            AudioDecoder_Close(audioFile->audioDecoder);
-            db_fseek(audioFile->stream, 0, SEEK_SET);
-            audioFile->audioDecoder = Create_AudioDecoder(decodeRead, audioFile->stream, &(audioFile->channels), &(audioFile->sampleRate), &(audioFile->fileSize));
-            audioFile->position = 0;
-            audioFile->fileSize *= 2;
-
-            if (pos != 0) {
-                buf = (unsigned char*)mymalloc(4096, __FILE__, __LINE__); // "..\int\audio.c", 361
-                while (pos > 4096) {
-                    pos -= 4096;
-                    audioRead(fileHandle, buf, 4096);
-                }
-
-                if (pos != 0) {
-                    audioRead(fileHandle, buf, pos);
-                }
-
-                myfree(buf, __FILE__, __LINE__); // // "..\int\audio.c", 367
-            }
-        } else {
-            buf = (unsigned char*)mymalloc(1024, __FILE__, __LINE__); // "..\int\audio.c", 321
-            v10 = audioFile->position - pos;
-            while (v10 > 1024) {
-                v10 -= 1024;
-                audioRead(fileHandle, buf, 1024);
-            }
-
-            if (v10 != 0) {
-                audioRead(fileHandle, buf, v10);
-            }
-
-            // TODO: Probably leaks memory.
+    if ((audioFile->flags & AUDIO_FILE_COMPRESSED) == 0) {
+        if (audioFile->stream == NULL || db_fseek(audioFile->stream, pos, SEEK_SET) != 0) {
+            return -1;
         }
-
-        return audioFile->position;
-    } else {
-        return db_fseek(audioFile->stream, offset, origin);
+        audioFile->position = pos;
+        return pos;
     }
-}
 
-// 0x419DCC
-long audioFileSize(int fileHandle)
-{
-    Audio* audioFile = &(audio[fileHandle - 1]);
-    return audioFile->fileSize;
-}
+    if (pos < audioFile->position) {
+        if (audioFile->audioDecoder != NULL) {
+            AudioDecoder_Close(audioFile->audioDecoder);
+            audioFile->audioDecoder = NULL;
+        }
+        db_fseek(audioFile->stream, 0, SEEK_SET);
+        audioFile->audioDecoder = Create_AudioDecoder(decodeRead, audioFile->stream,
+            &(audioFile->channels), &(audioFile->sampleRate), &(audioFile->fileSize));
+        audioFile->position = 0;
+        if (audioFile->audioDecoder == NULL || audioFile->fileSize < 0
+            || audioFile->fileSize > INT_MAX / 2) {
+            audioFile->fileSize = 0;
+            return -1;
+        }
+        audioFile->fileSize *= 2;
+        if (pos > audioFile->fileSize) {
+            pos = audioFile->fileSize;
+        }
+    }
 
-// 0x419DE8
-long audioTell(int fileHandle)
-{
-    Audio* audioFile = &(audio[fileHandle - 1]);
+    // Skip forward by decoding/discarding. The remaining count is
+    // pos - position (the original had it backwards, passing a negative
+    // length as a huge unsigned into a 1KB buffer; C12).
+    int remaining = pos - audioFile->position;
+    if (remaining > 0) {
+        unsigned char* buf = (unsigned char*)mymalloc(4096, __FILE__, __LINE__);
+        while (remaining > 0) {
+            int chunk = remaining > 4096 ? 4096 : remaining;
+            int bytesRead = audioRead(fileHandle, buf, chunk);
+            if (bytesRead <= 0) {
+                break;
+            }
+            remaining -= bytesRead;
+        }
+        myfree(buf, __FILE__, __LINE__);
+    }
     return audioFile->position;
 }
 
-// 0x419E04
+long audioFileSize(int fileHandle)
+{
+    Audio* audioFile = getAudioFile(fileHandle);
+    return audioFile != NULL ? audioFile->fileSize : -1;
+}
+
+long audioTell(int fileHandle)
+{
+    Audio* audioFile = getAudioFile(fileHandle);
+    return audioFile != NULL ? audioFile->position : -1;
+}
+
 int audioWrite(int handle, const void* buf, unsigned int size)
 {
-    debug_printf("AudioWrite shouldn't be ever called\n");
+    (void)handle;
+    (void)buf;
+    (void)size;
+    debug_printf("audioWrite shouldn't be ever called\n");
     return 0;
 }
 
-// 0x419E14
 int initAudio(AudioQueryCompressedFunc* isCompressedProc)
 {
-    queryCompressedFunc = isCompressedProc;
-    audio = NULL;
-    numAudio = 0;
-
+    audioClose();
+    queryCompressedFunc = isCompressedProc != NULL ? isCompressedProc : defaultCompressionFunc;
     return soundSetDefaultFileIO(audioOpen, audioCloseFile, audioRead, audioWrite, audioSeek, audioTell, audioFileSize);
 }
 
-// 0x419E58
 void audioClose()
 {
     if (audio != NULL) {
-        myfree(audio, __FILE__, __LINE__); // "..\int\audio.c", 406
+        for (int index = 0; index < numAudio; index++) {
+            if ((audio[index].flags & AUDIO_FILE_IN_USE) != 0) {
+                audioCloseFile(index + 1);
+            }
+        }
+        myfree(audio, __FILE__, __LINE__);
     }
-
     numAudio = 0;
     audio = NULL;
 }

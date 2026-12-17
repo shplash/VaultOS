@@ -28,8 +28,15 @@ inline MovieSubtitleRect movieSubtitleRect(int windowWidth, int windowHeight, in
     rect.x = 0;
     rect.width = std::max(windowWidth, 0);
 
-    int height = std::max(lineHeight, 0) + 4;
-    if (windowHeight < 1 || height > windowHeight) {
+    // Clamp before adding the padding so a lineHeight near INT_MAX cannot
+    // overflow; anything taller than the window fills the window anyway.
+    int height = std::min(std::max(lineHeight, 0), std::max(windowHeight, 0));
+    if (height <= std::max(windowHeight, 0) - 4) {
+        height += 4;
+    } else {
+        height = windowHeight;
+    }
+    if (windowHeight < 1) {
         height = windowHeight;
     }
 

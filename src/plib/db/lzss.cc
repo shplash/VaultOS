@@ -1,306 +1,167 @@
-// NOTE: Functions in these module are somewhat different from what can be seen
-// in IDA because of two new helper functions that deal with incoming bits. I
-// bet something like these were implemented via function-like macro in the
-// same manner zlib deals with bits. The pattern is so common in this module so
-// I made an exception and extracted it into separate functions to increase
-// readability.
-
 #include "plib/db/lzss.h"
 
 #include <string.h>
 
 namespace fallout {
 
-static inline void lzss_fill_decode_buffer(FILE* stream);
-static inline void lzss_decode_chunk_to_buf(unsigned int type, unsigned char** dest, unsigned int* length);
-static inline void lzss_decode_chunk_to_file(unsigned int type, FILE* stream, unsigned int* length);
+// Bounded LZSS decoder for DAT entries.
+//
+// Format (unchanged from the original decoder): a flag byte whose bits are
+// consumed LSB-first; a set bit is a literal byte, a clear bit is a
+// two-byte back-reference (12-bit dictionary offset, 4-bit length + 3).
+// The dictionary is a 4096-byte ring pre-filled with spaces, write position
+// starting at 4078. [length] is the total compressed size including flag
+// bytes.
+//
+// Unlike the original, every input byte is checked against the claimed
+// compressed length and the actual stream (EOF is an error, not a source of
+// stale buffer bytes), and every output byte is checked against the
+// destination capacity before it is written.
 
-// 0x6B0860
-static unsigned char decode_buffer[1024];
+namespace {
 
-// 0x6B0C60
-static unsigned char* decode_buffer_position;
+struct LzssDecoder {
+    FILE* in;
+    unsigned int inputLeft;
+    unsigned char ring[4096];
+    int ringIndex;
+    bool failed;
 
-// 0x6B0C64
-static unsigned int decode_bytes_left;
-
-// 0x6B0C68
-static int ring_buffer_index;
-
-// 0x6B0C6C
-static unsigned char* decode_buffer_end;
-
-// 0x6B0C70
-static unsigned char ring_buffer[4116];
-
-// 0x4CA260
-int lzss_decode_to_buf(FILE* in, unsigned char* dest, unsigned int length)
-{
-    unsigned char* curr;
-    unsigned char byte;
-
-    curr = dest;
-    memset(ring_buffer, ' ', 4078);
-    ring_buffer_index = 4078;
-    decode_buffer_end = decode_buffer;
-    decode_buffer_position = decode_buffer;
-    decode_bytes_left = length;
-
-    while (length > 16) {
-        lzss_fill_decode_buffer(in);
-
-        length -= 1;
-        byte = *decode_buffer_position++;
-        lzss_decode_chunk_to_buf(byte & 0x01, &curr, &length);
-        lzss_decode_chunk_to_buf(byte & 0x02, &curr, &length);
-        lzss_decode_chunk_to_buf(byte & 0x04, &curr, &length);
-        lzss_decode_chunk_to_buf(byte & 0x08, &curr, &length);
-        lzss_decode_chunk_to_buf(byte & 0x10, &curr, &length);
-        lzss_decode_chunk_to_buf(byte & 0x20, &curr, &length);
-        lzss_decode_chunk_to_buf(byte & 0x40, &curr, &length);
-        lzss_decode_chunk_to_buf(byte & 0x80, &curr, &length);
+    void init(FILE* stream, unsigned int length)
+    {
+        in = stream;
+        inputLeft = length;
+        memset(ring, ' ', sizeof(ring));
+        ringIndex = 4078;
+        failed = false;
     }
 
-    do {
-        if (length == 0) break;
+    // Reads one compressed byte; -1 on truncation/EOF.
+    int nextByte()
+    {
+        if (inputLeft == 0) {
+            failed = true;
+            return -1;
+        }
+        int ch = fgetc(in);
+        if (ch == EOF) {
+            failed = true;
+            inputLeft = 0;
+            return -1;
+        }
+        inputLeft--;
+        return ch & 0xFF;
+    }
+};
 
-        lzss_fill_decode_buffer(in);
+} // namespace
 
-        length -= 1;
-        byte = *decode_buffer_position++;
+int lzss_decode_to_buf(FILE* in, unsigned char* dest, unsigned int length, size_t capacity)
+{
+    if (in == NULL || (dest == NULL && capacity != 0)) {
+        return -1;
+    }
 
-        if (length == 0) break;
-        lzss_decode_chunk_to_buf(byte & 0x01, &curr, &length);
+    LzssDecoder decoder;
+    decoder.init(in, length);
 
-        if (length == 0) break;
-        lzss_decode_chunk_to_buf(byte & 0x02, &curr, &length);
+    size_t produced = 0;
+    while (decoder.inputLeft > 0) {
+        int flags = decoder.nextByte();
+        if (flags < 0) {
+            return -1;
+        }
 
-        if (length == 0) break;
-        lzss_decode_chunk_to_buf(byte & 0x04, &curr, &length);
+        for (int bit = 0; bit < 8; bit++) {
+            if (decoder.inputLeft == 0) {
+                // Compressed stream ended exactly at a chunk boundary.
+                break;
+            }
 
-        if (length == 0) break;
-        lzss_decode_chunk_to_buf(byte & 0x08, &curr, &length);
+            if ((flags & (1 << bit)) != 0) {
+                int ch = decoder.nextByte();
+                if (ch < 0) {
+                    return -1;
+                }
+                if (produced >= capacity) {
+                    return -1;
+                }
+                dest[produced++] = static_cast<unsigned char>(ch);
+                decoder.ring[decoder.ringIndex] = static_cast<unsigned char>(ch);
+                decoder.ringIndex = (decoder.ringIndex + 1) & 0xFFF;
+            } else {
+                int low = decoder.nextByte();
+                int high = decoder.nextByte();
+                if (low < 0 || high < 0) {
+                    return -1;
+                }
+                int dictOffset = low | ((high & 0xF0) << 4);
+                int chunkLength = (high & 0x0F) + 3;
+                if (produced + static_cast<size_t>(chunkLength) > capacity) {
+                    return -1;
+                }
+                for (int index = 0; index < chunkLength; index++) {
+                    unsigned char ch = decoder.ring[(dictOffset + index) & 0xFFF];
+                    dest[produced++] = ch;
+                    decoder.ring[decoder.ringIndex] = ch;
+                    decoder.ringIndex = (decoder.ringIndex + 1) & 0xFFF;
+                }
+            }
+        }
+    }
 
-        if (length == 0) break;
-        lzss_decode_chunk_to_buf(byte & 0x10, &curr, &length);
-
-        if (length == 0) break;
-        lzss_decode_chunk_to_buf(byte & 0x20, &curr, &length);
-
-        if (length == 0) break;
-        lzss_decode_chunk_to_buf(byte & 0x40, &curr, &length);
-
-        if (length == 0) break;
-        lzss_decode_chunk_to_buf(byte & 0x80, &curr, &length);
-
-        if (length == 0) break;
-
-        length -= 1;
-        byte = *decode_buffer_position++;
-
-        if (length == 0) break;
-        lzss_decode_chunk_to_buf(byte & 0x01, &curr, &length);
-
-        if (length == 0) break;
-        lzss_decode_chunk_to_buf(byte & 0x02, &curr, &length);
-
-        if (length == 0) break;
-        lzss_decode_chunk_to_buf(byte & 0x04, &curr, &length);
-
-        if (length == 0) break;
-        lzss_decode_chunk_to_buf(byte & 0x08, &curr, &length);
-
-        if (length == 0) break;
-        lzss_decode_chunk_to_buf(byte & 0x10, &curr, &length);
-
-        if (length == 0) break;
-        lzss_decode_chunk_to_buf(byte & 0x20, &curr, &length);
-
-        if (length == 0) break;
-        lzss_decode_chunk_to_buf(byte & 0x40, &curr, &length);
-
-        if (length == 0) break;
-        lzss_decode_chunk_to_buf(byte & 0x80, &curr, &length);
-    } while (0);
-
-    return curr - dest;
+    if (decoder.failed) {
+        return -1;
+    }
+    if (produced > 0x7FFFFFFF) {
+        return -1;
+    }
+    return static_cast<int>(produced);
 }
 
-// 0x4CB570
 void lzss_decode_to_file(FILE* in, FILE* out, unsigned int length)
 {
-    unsigned char byte;
-
-    memset(ring_buffer, ' ', 4078);
-    ring_buffer_index = 4078;
-    decode_buffer_end = decode_buffer;
-    decode_buffer_position = decode_buffer;
-    decode_bytes_left = length;
-
-    while (length > 16) {
-        lzss_fill_decode_buffer(in);
-
-        length -= 1;
-        byte = *decode_buffer_position++;
-        lzss_decode_chunk_to_file(byte & 0x01, out, &length);
-        lzss_decode_chunk_to_file(byte & 0x02, out, &length);
-        lzss_decode_chunk_to_file(byte & 0x04, out, &length);
-        lzss_decode_chunk_to_file(byte & 0x08, out, &length);
-        lzss_decode_chunk_to_file(byte & 0x10, out, &length);
-        lzss_decode_chunk_to_file(byte & 0x20, out, &length);
-        lzss_decode_chunk_to_file(byte & 0x40, out, &length);
-        lzss_decode_chunk_to_file(byte & 0x80, out, &length);
+    if (in == NULL || out == NULL) {
+        return;
     }
 
-    do {
-        if (length == 0) break;
+    LzssDecoder decoder;
+    decoder.init(in, length);
 
-        lzss_fill_decode_buffer(in);
-
-        length -= 1;
-        byte = *decode_buffer_position++;
-
-        if (length == 0) break;
-        lzss_decode_chunk_to_file(byte & 0x01, out, &length);
-
-        if (length == 0) break;
-        lzss_decode_chunk_to_file(byte & 0x02, out, &length);
-
-        if (length == 0) break;
-        lzss_decode_chunk_to_file(byte & 0x04, out, &length);
-
-        if (length == 0) break;
-        lzss_decode_chunk_to_file(byte & 0x08, out, &length);
-
-        if (length == 0) break;
-        lzss_decode_chunk_to_file(byte & 0x10, out, &length);
-
-        if (length == 0) break;
-        lzss_decode_chunk_to_file(byte & 0x20, out, &length);
-
-        if (length == 0) break;
-        lzss_decode_chunk_to_file(byte & 0x40, out, &length);
-
-        if (length == 0) break;
-        lzss_decode_chunk_to_file(byte & 0x80, out, &length);
-
-        if (length == 0) break;
-
-        length -= 1;
-        byte = *decode_buffer_position++;
-
-        if (length == 0) break;
-        lzss_decode_chunk_to_file(byte & 0x01, out, &length);
-
-        if (length == 0) break;
-        lzss_decode_chunk_to_file(byte & 0x02, out, &length);
-
-        if (length == 0) break;
-        lzss_decode_chunk_to_file(byte & 0x04, out, &length);
-
-        if (length == 0) break;
-        lzss_decode_chunk_to_file(byte & 0x08, out, &length);
-
-        if (length == 0) break;
-        lzss_decode_chunk_to_file(byte & 0x10, out, &length);
-
-        if (length == 0) break;
-        lzss_decode_chunk_to_file(byte & 0x20, out, &length);
-
-        if (length == 0) break;
-        lzss_decode_chunk_to_file(byte & 0x40, out, &length);
-
-        if (length == 0) break;
-        lzss_decode_chunk_to_file(byte & 0x80, out, &length);
-    } while (0);
-}
-
-static inline void lzss_fill_decode_buffer(FILE* stream)
-{
-    size_t bytes_to_read;
-    size_t bytes_read;
-
-    if (decode_bytes_left != 0 && decode_buffer_end - decode_buffer_position <= 16) {
-        if (decode_buffer_position == decode_buffer_end) {
-            decode_buffer_end = decode_buffer;
-        } else {
-            memmove(decode_buffer, decode_buffer_position, decode_buffer_end - decode_buffer_position);
-            decode_buffer_end = decode_buffer + (decode_buffer_end - decode_buffer_position);
+    while (decoder.inputLeft > 0) {
+        int flags = decoder.nextByte();
+        if (flags < 0) {
+            return;
         }
 
-        decode_buffer_position = decode_buffer;
+        for (int bit = 0; bit < 8; bit++) {
+            if (decoder.inputLeft == 0) {
+                break;
+            }
 
-        bytes_to_read = 1024 - (decode_buffer_end - decode_buffer);
-        if (bytes_to_read > decode_bytes_left) {
-            bytes_to_read = decode_bytes_left;
-        }
-
-        bytes_read = fread(decode_buffer_end, 1, bytes_to_read, stream);
-        decode_buffer_end += bytes_read;
-        decode_bytes_left -= bytes_read;
-    }
-}
-
-static inline void lzss_decode_chunk_to_buf(unsigned int type, unsigned char** dest, unsigned int* length)
-{
-    unsigned char low;
-    unsigned char high;
-    int dict_offset;
-    int dict_index;
-    int chunk_length;
-    int index;
-
-    if (type != 0) {
-        *length -= 1;
-        *(*dest) = *decode_buffer_position++;
-        ring_buffer[ring_buffer_index] = *(*dest)++;
-        ring_buffer_index += 1;
-        ring_buffer_index &= 0xFFF;
-    } else {
-        *length -= 2;
-        low = *decode_buffer_position++;
-        high = *decode_buffer_position++;
-        dict_offset = low | ((high & 0xF0) << 4);
-        chunk_length = (high & 0x0F) + 3;
-
-        for (index = 0; index < chunk_length; index++) {
-            dict_index = (dict_offset + index) & 0xFFF;
-            *(*dest) = ring_buffer[dict_index];
-            ring_buffer[ring_buffer_index] = *(*dest)++;
-            ring_buffer_index += 1;
-            ring_buffer_index &= 0xFFF;
-        }
-    }
-}
-
-static inline void lzss_decode_chunk_to_file(unsigned int type, FILE* stream, unsigned int* length)
-{
-    unsigned char low;
-    unsigned char high;
-    int dict_offset;
-    int dict_index;
-    int chunk_length;
-    int index;
-
-    if (type != 0) {
-        *length -= 1;
-        fputc(*decode_buffer_position, stream);
-        ring_buffer[ring_buffer_index] = *decode_buffer_position++;
-        ring_buffer_index += 1;
-        ring_buffer_index &= 0xFFF;
-    } else {
-        *length -= 2;
-        low = *decode_buffer_position++;
-        high = *decode_buffer_position++;
-        dict_offset = low | ((high & 0xF0) << 4);
-        chunk_length = (high & 0x0F) + 3;
-
-        for (index = 0; index < chunk_length; index++) {
-            dict_index = (dict_offset + index) & 0xFFF;
-            fputc(ring_buffer[dict_index], stream);
-            ring_buffer[ring_buffer_index] = ring_buffer[dict_index];
-            ring_buffer_index += 1;
-            ring_buffer_index &= 0xFFF;
+            if ((flags & (1 << bit)) != 0) {
+                int ch = decoder.nextByte();
+                if (ch < 0) {
+                    return;
+                }
+                fputc(ch, out);
+                decoder.ring[decoder.ringIndex] = static_cast<unsigned char>(ch);
+                decoder.ringIndex = (decoder.ringIndex + 1) & 0xFFF;
+            } else {
+                int low = decoder.nextByte();
+                int high = decoder.nextByte();
+                if (low < 0 || high < 0) {
+                    return;
+                }
+                int dictOffset = low | ((high & 0xF0) << 4);
+                int chunkLength = (high & 0x0F) + 3;
+                for (int index = 0; index < chunkLength; index++) {
+                    unsigned char ch = decoder.ring[(dictOffset + index) & 0xFFF];
+                    fputc(ch, out);
+                    decoder.ring[decoder.ringIndex] = ch;
+                    decoder.ringIndex = (decoder.ringIndex + 1) & 0xFFF;
+                }
+            }
         }
     }
 }

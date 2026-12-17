@@ -30,7 +30,9 @@ static int proto_read_CombatData(CritterCombatData* data, DB_FILE* stream);
 static int proto_write_CombatData(CritterCombatData* data, DB_FILE* stream);
 static int proto_read_item_data(ItemProtoData* item_data, int type, DB_FILE* stream);
 static int proto_read_scenery_data(SceneryProtoData* scenery_data, int type, DB_FILE* stream);
-static int proto_read_protoSubNode(Proto* buf, DB_FILE* stream);
+static int proto_read_protoSubNode(Proto* buf, DB_FILE* stream, int expectedPid);
+static bool proto_pid_valid(int pid);
+static void proto_unlink_free(int type, Proto* proto);
 static int proto_write_item_data(ItemProtoData* item_data, int type, DB_FILE* stream);
 static int proto_write_scenery_data(SceneryProtoData* scenery_data, int type, DB_FILE* stream);
 static int proto_write_protoSubNode(Proto* buf, DB_FILE* stream);
@@ -174,14 +176,27 @@ char** perk_code_strs;
 // 0x662F48
 char** critter_stats_list;
 
+// Only types 0..5 have protos; index 0 is never a real proto (C6).
+static bool proto_pid_valid(int pid)
+{
+    int type = PID_TYPE(pid);
+    return type >= 0 && type <= OBJ_TYPE_MISC && (pid & 0xFFFFFF) != 0;
+}
+
 // 0x48C87C
 void proto_make_path(char* path, int pid)
 {
-    strcpy(path, cd_path_base);
-    strcat(path, proto_path_base);
-    if (pid != -1) {
-        strcat(path, art_dir(PID_TYPE(pid)));
+    if (path == NULL) return;
+    const char* dir = "";
+    if (pid != -1 && proto_pid_valid(pid)) {
+        const char* d = art_dir(PID_TYPE(pid));
+        if (d != NULL) dir = d;
+    } else if (pid != -1 && PID_TYPE(pid) >= 0 && PID_TYPE(pid) < OBJ_TYPE_COUNT) {
+        // Header load passes type<<24 (index 0); allow its directory.
+        const char* d = art_dir(PID_TYPE(pid));
+        if (d != NULL) dir = d;
     }
+    snprintf(path, COMPAT_MAX_PATH, "%s%s%s", cd_path_base, proto_path_base, dir);
 }
 
 // Append proto file name to proto_path from proto.lst.
@@ -189,50 +204,57 @@ void proto_make_path(char* path, int pid)
 // 0x48CD64
 int proto_list_str(int pid, char* proto_path)
 {
-    if (pid == -1) {
+    if (!proto_pid_valid(pid) || proto_path == NULL) {
         return -1;
     }
-
-    if (proto_path == NULL) {
-        return -1;
-    }
+    proto_path[0] = '\0';
 
     char path[COMPAT_MAX_PATH];
     proto_make_path(path, pid);
-    strcat(path, "\\");
-    strcat(path, art_dir(PID_TYPE(pid)));
-    strcat(path, ".lst");
+    size_t used = strlen(path);
+    snprintf(path + used, sizeof(path) - used, "\\%s.lst", art_dir(PID_TYPE(pid)));
 
     DB_FILE* stream = db_fopen(path, "rt");
-
-    int i = 1;
-    char string[256];
-    while (db_fgets(string, sizeof(string), stream)) {
-        if (i == (pid & 0xFFFFFF)) {
-            break;
-        }
-
-        i++;
+    if (stream == NULL) {
+        return -1; // C16: never use an unread buffer as a filename.
     }
 
+    int wanted = pid & 0xFFFFFF;
+    int i = 1;
+    char string[256];
+    string[0] = '\0';
+    bool found = false;
+    while (db_fgets(string, sizeof(string), stream)) {
+        if (i == wanted) {
+            found = true;
+            break;
+        }
+        i++;
+        if (i > 1000000) break;
+    }
     db_fclose(stream);
 
-    if (i != (pid & 0xFFFFFF)) {
+    if (!found) {
         return -1;
     }
 
-    char* pch = strchr(string, ' ');
+    char* pch = strpbrk(string, " \t\r\n");
     if (pch != NULL) {
         *pch = '\0';
     }
-
-    pch = strchr(string, '\n');
-    if (pch != NULL) {
-        *pch = '\0';
+    // Basename only, bounded: a crafted .lst must not traverse directories.
+    size_t length = strlen(string);
+    if (length == 0 || length > 64 || strchr(string, '\\') != NULL || strchr(string, '/') != NULL
+        || strstr(string, "..") != NULL) {
+        return -1;
     }
-
-    strcpy(proto_path, string);
-
+    for (size_t k = 0; k < length; k++) {
+        char c = string[k];
+        bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+            || c == '.' || c == '_' || c == '-' || c == '$' || c == '#';
+        if (!ok) return -1;
+    }
+    snprintf(proto_path, 65, "%s", string);
     return 0;
 }
 
@@ -332,8 +354,8 @@ static char* proto_get_msg_info(int pid, int message)
     char* v1 = proto_none_str;
 
     Proto* proto;
-    if (proto_ptr(pid, &proto) != -1) {
-        if (proto->messageId != -1) {
+    if (proto_pid_valid(pid) && proto_ptr(pid, &proto) != -1) {
+        if (proto->messageId >= 0 && proto->messageId <= 100000000) {
             MessageList* messageList = &(proto_msg_files[PID_TYPE(pid)]);
 
             MessageListItem messageListItem;
@@ -439,11 +461,15 @@ int proto_read_protoUpdateData(Object* obj, DB_FILE* stream)
     Proto* proto;
     int temp;
 
+    if (obj == NULL || stream == NULL || !proto_pid_valid(obj->pid)) return -1;
     Inventory* inventory = &(obj->data.inventory);
+    inventory->items = NULL;
     if (db_freadInt32(stream, &(inventory->length)) == -1) return -1;
     if (db_freadInt32(stream, &(inventory->capacity)) == -1) return -1;
     // CE: Original code reads inventory items pointer which is meaningless.
     if (db_freadInt32(stream, &temp) == -1) return -1;
+    // C3: allocation is by capacity, filling is by length; require sane order.
+    if (inventory->length < 0 || inventory->capacity < inventory->length || inventory->capacity > 10000) return -1;
 
     if (PID_TYPE(obj->pid) == OBJ_TYPE_CRITTER) {
         if (db_freadInt32(stream, &(obj->data.critter.field_0)) == -1) return -1;
@@ -1196,9 +1222,8 @@ int proto_header_load()
 
         char path[COMPAT_MAX_PATH];
         proto_make_path(path, index << 24);
-        strcat(path, "\\");
-        strcat(path, art_dir(index));
-        strcat(path, ".lst");
+        size_t used = strlen(path);
+        snprintf(path + used, sizeof(path) - used, "\\%s.lst", art_dir(index));
 
         DB_FILE* stream = db_fopen(path, "rt");
         if (stream == NULL) {
@@ -1338,9 +1363,12 @@ static int proto_read_scenery_data(SceneryProtoData* scenery_data, int type, DB_
 
 // read .pro file
 // 0x48F398
-static int proto_read_protoSubNode(Proto* proto, DB_FILE* stream)
+static int proto_read_protoSubNode(Proto* proto, DB_FILE* stream, int expectedPid)
 {
+    if (proto == NULL || stream == NULL) return -1;
     if (db_freadInt32(stream, &(proto->pid)) == -1) return -1;
+    // C5: layout is chosen by file PID; it must be the PID we allocated for.
+    if (proto->pid != expectedPid || !proto_pid_valid(proto->pid)) return -1;
     if (db_freadInt32(stream, &(proto->messageId)) == -1) return -1;
     if (db_freadInt32(stream, &(proto->fid)) == -1) return -1;
 
@@ -1604,11 +1632,14 @@ int proto_save_pid(int pid)
         return -1;
     }
 
+    if (!proto_pid_valid(pid)) return -1;
     char path[COMPAT_MAX_PATH];
     proto_make_path(path, pid);
-    strcat(path, "\\");
-
-    proto_list_str(pid, path + strlen(path));
+    size_t used = strlen(path);
+    if (used + 67 >= sizeof(path)) return -1;
+    path[used++] = '\\';
+    path[used] = '\0';
+    if (proto_list_str(pid, path + used) == -1) return -1;
 
     DB_FILE* stream = db_fopen(path, "wb");
     if (stream == NULL) {
@@ -1625,18 +1656,24 @@ int proto_save_pid(int pid)
 // 0x490034
 int proto_load_pid(int pid, Proto** protoPtr)
 {
+    if (protoPtr == NULL) return -1;
+    *protoPtr = NULL;
+    if (!proto_pid_valid(pid)) return -1;
+
     char path[COMPAT_MAX_PATH];
     proto_make_path(path, pid);
-    strcat(path, "\\");
+    size_t used = strlen(path);
+    if (used + 67 >= sizeof(path)) return -1;
+    path[used++] = '\\';
+    path[used] = '\0';
 
-    if (proto_list_str(pid, path + strlen(path)) == -1) {
+    if (proto_list_str(pid, path + used) == -1) {
         return -1;
     }
 
     DB_FILE* stream = db_fopen(path, "rb");
     if (stream == NULL) {
         debug_printf("\nError: Can't fopen proto!\n");
-        *protoPtr = NULL;
         return -1;
     }
 
@@ -1645,8 +1682,11 @@ int proto_load_pid(int pid, Proto** protoPtr)
         return -1;
     }
 
-    if (proto_read_protoSubNode(*protoPtr, stream) != 0) {
+    if (proto_read_protoSubNode(*protoPtr, stream, pid) != 0) {
         db_fclose(stream);
+        // C5: do not leave a half-initialized proto linked for later lookups.
+        proto_unlink_free(PID_TYPE(pid), *protoPtr);
+        *protoPtr = NULL;
         return -1;
     }
 
@@ -1654,31 +1694,60 @@ int proto_load_pid(int pid, Proto** protoPtr)
     return 0;
 }
 
+static void proto_unlink_free(int type, Proto* proto)
+{
+    if (proto == NULL || type < 0 || type > OBJ_TYPE_MISC) return;
+    ProtoList* protoList = &(protolists[type]);
+    for (ProtoListExtent* extent = protoList->head; extent != NULL; extent = extent->next) {
+        for (int index = 0; index < extent->length; index++) {
+            if (extent->proto[index] == proto) {
+                for (int k = index + 1; k < extent->length; k++) {
+                    extent->proto[k - 1] = extent->proto[k];
+                }
+                extent->length--;
+                extent->proto[extent->length] = NULL;
+                mem_free(proto);
+                return;
+            }
+        }
+    }
+    mem_free(proto);
+}
+
 // 0x490190
 int proto_find_free_subnode(int type, Proto** protoPtr)
 {
-    size_t size = (type >= 0 && type < 11) ? proto_sizes[type] : 0;
+    if (protoPtr == NULL) return -1;
+    *protoPtr = NULL;
+    if (type < 0 || type > OBJ_TYPE_MISC) return -1;
+    size_t size = proto_sizes[type];
+    if (size == 0) return -1;
 
     Proto* proto = (Proto*)mem_malloc(size);
     *protoPtr = proto;
     if (proto == NULL) {
         return -1;
     }
+    memset(proto, 0, size);
+    proto->pid = -1;
 
     ProtoList* protoList = &(protolists[type]);
     ProtoListExtent* protoListExtent = protoList->tail;
 
     if (protoList->head != NULL) {
         if (protoListExtent->length == PROTO_LIST_EXTENT_SIZE) {
-            ProtoListExtent* newExtent = protoListExtent->next = (ProtoListExtent*)mem_malloc(sizeof(ProtoListExtent));
-            if (protoListExtent == NULL) {
+            ProtoListExtent* newExtent = (ProtoListExtent*)mem_malloc(sizeof(ProtoListExtent));
+            if (newExtent == NULL) { // P1: check the new extent, not the old one.
+
                 mem_free(proto);
                 *protoPtr = NULL;
                 return -1;
             }
 
+            protoListExtent->next = newExtent;
             newExtent->length = 0;
             newExtent->next = NULL;
+            memset(newExtent->proto, 0, sizeof(newExtent->proto));
 
             protoList->tail = newExtent;
             protoList->length++;
@@ -1695,6 +1764,7 @@ int proto_find_free_subnode(int type, Proto** protoPtr)
 
         protoListExtent->next = NULL;
         protoListExtent->length = 0;
+        memset(protoListExtent->proto, 0, sizeof(protoListExtent->proto));
 
         protoList->length = 1;
         protoList->tail = protoListExtent;
@@ -1734,10 +1804,14 @@ void proto_remove_all()
 // 0x4904AC
 int proto_ptr(int pid, Proto** protoPtr)
 {
+    if (protoPtr == NULL) return -1;
     *protoPtr = NULL;
 
     if (pid == -1) {
         return -1;
+    }
+    if (pid != 0x1000000 && !proto_pid_valid(pid)) {
+        return -1; // C6
     }
 
     if (pid == 0x1000000) {
@@ -1764,18 +1838,21 @@ int proto_ptr(int pid, Proto** protoPtr)
 // 0x490530
 static int proto_new_id(int type)
 {
+    if (type < 0 || type > OBJ_TYPE_MISC) return -1;
     return protolists[type].max_entries_num++;
 }
 
 // 0x49054C
 int proto_undo_new_id(int type)
 {
+    if (type < 0 || type > OBJ_TYPE_MISC) return -1;
     return protolists[type].max_entries_num--;
 }
 
 // 0x490568
 int proto_max_id(int a1)
 {
+    if (a1 < 0 || a1 > OBJ_TYPE_MISC) return -1;
     return protolists[a1].max_entries_num;
 }
 
@@ -1783,7 +1860,7 @@ int proto_max_id(int a1)
 int ResetPlayer()
 {
     Proto* proto;
-    proto_ptr(obj_dude->pid, &proto);
+    if (obj_dude == NULL || proto_ptr(obj_dude->pid, &proto) == -1 || proto == NULL) return -1;
 
     stat_pc_set_defaults();
     stat_set_defaults(&(proto->critter.data));

@@ -1,6 +1,7 @@
 #include "plib/assoc/assoc.h"
 
 #include <assert.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -21,6 +22,13 @@ static int assoc_read_long(FILE* fp, long* theLong);
 static int assoc_read_assoc_array(FILE* fp, assoc_array* a);
 static int assoc_write_long(FILE* fp, long theLong);
 static int assoc_write_assoc_array(FILE* fp, assoc_array* a);
+static void assoc_clear_entries(assoc_array* a);
+
+// Sanity caps for archive-controlled directory headers. Real Fallout DAT
+// directories hold at most a few thousand entries; these caps are far above
+// that while keeping a crafted header from forcing huge allocations.
+#define ASSOC_MAX_ENTRIES 1000000
+#define ASSOC_MAX_DATASIZE 1048576
 
 // 0x51E408
 static assoc_malloc_func* internal_malloc = default_malloc;
@@ -52,6 +60,9 @@ static void default_free(void* p)
 // 0x4D9BA8
 int assoc_init(assoc_array* a, int n, size_t datasize, assoc_func_list* assoc_funcs)
 {
+    if (a == NULL || n < 0 || n > ASSOC_MAX_ENTRIES || datasize > ASSOC_MAX_DATASIZE) {
+        return -1;
+    }
     a->max = n;
     a->datasize = datasize;
     a->size = 0;
@@ -63,12 +74,16 @@ int assoc_init(assoc_array* a, int n, size_t datasize, assoc_func_list* assoc_fu
         a->load_save_funcs.saveFunc = NULL;
         a->load_save_funcs.loadFuncDB = NULL;
         a->load_save_funcs.saveFuncDB = NULL;
+        a->load_save_funcs.newLoadFunc = NULL;
     }
 
     int rc = 0;
 
     if (n != 0) {
-        a->list = (assoc_pair*)internal_malloc(sizeof(*a->list) * n);
+        a->list = (assoc_pair*)internal_malloc(sizeof(*a->list) * (size_t)n);
+        if (a->list != NULL) {
+            memset(a->list, 0, sizeof(*a->list) * (size_t)n);
+        }
         if (a->list == NULL) {
             rc = -1;
         }
@@ -78,117 +93,100 @@ int assoc_init(assoc_array* a, int n, size_t datasize, assoc_func_list* assoc_fu
 
     if (rc != -1) {
         a->init_flag = DICTIONARY_MARKER;
+    } else {
+        a->list = NULL;
+        a->max = 0;
+        a->init_flag = 0;
     }
 
     return rc;
 }
 
+
 // 0x4D9C0C
 int assoc_resize(assoc_array* a, int n)
 {
-    if (a->init_flag != DICTIONARY_MARKER) {
-        return -1;
+    if (a == NULL || a->init_flag != DICTIONARY_MARKER) return -1;
+    if (n < a->size || n < 0 || n > ASSOC_MAX_ENTRIES) return -1;
+    if (n == 0) {
+        internal_free(a->list);
+        a->list = NULL;
+        a->max = 0;
+        return 0;
     }
-
-    if (n < a->size) {
-        return -1;
+    assoc_pair* entries = (assoc_pair*)internal_realloc(a->list, sizeof(*a->list) * (size_t)n);
+    if (entries == NULL) return -1;
+    if (n > a->max) {
+        memset(entries + a->max, 0, sizeof(*entries) * (size_t)(n - a->max));
     }
-
-    assoc_pair* entries = (assoc_pair*)internal_realloc(a->list, sizeof(*a->list) * n);
-    if (entries == NULL) {
-        return -1;
-    }
-
     a->max = n;
     a->list = entries;
-
     return 0;
 }
+
+// Frees every entry name/data and the list itself, leaving a valid empty
+// array (marker and datasize/load-save funcs are preserved).
+static void assoc_clear_entries(assoc_array* a)
+{
+    if (a->list != NULL) {
+        int count = a->size;
+        if (count < 0) count = 0;
+        if (count > a->max) count = a->max;
+        for (int index = 0; index < count; index++) {
+            internal_free(a->list[index].name);
+            internal_free(a->list[index].data);
+        }
+        internal_free(a->list);
+    }
+    a->list = NULL;
+    a->size = 0;
+    a->max = 0;
+}
+
 
 // 0x4D9C48
 int assoc_free(assoc_array* a)
 {
-    if (a->init_flag != DICTIONARY_MARKER) {
-        return -1;
-    }
-
-    for (int index = 0; index < a->size; index++) {
-        assoc_pair* entry = &(a->list[index]);
-        if (entry->name != NULL) {
-            internal_free(entry->name);
-        }
-
-        if (entry->data != NULL) {
-            internal_free(entry->data);
-        }
-    }
-
-    if (a->list != NULL) {
-        internal_free(a->list);
-    }
-
+    if (a == NULL || a->init_flag != DICTIONARY_MARKER) return -1;
+    assoc_clear_entries(a);
     memset(a, 0, sizeof(*a));
-
     return 0;
 }
 
-// Finds index for the given key.
-//
-// Returns 0 if key is found. Otherwise returns -1, in this case [indexPtr]
-// specifies an insertion point for given key.
+
+// Finds index for the given key. Returns 0 if found, otherwise -1 with
+// [position] set to the insertion point.
 //
 // 0x4D9CC4
 static int assoc_find(assoc_array* a, const char* name, int* position)
 {
-    if (a->init_flag != DICTIONARY_MARKER) {
-        return -1;
-    }
-
-    if (a->size == 0) {
+    if (a == NULL || name == NULL || position == NULL || a->init_flag != DICTIONARY_MARKER) return -1;
+    if (a->size <= 0 || a->list == NULL) {
         *position = 0;
         return -1;
     }
-
-    int r = a->size - 1;
+    int size = a->size;
+    if (size > a->max) size = a->max;
     int l = 0;
-    int mid = 0;
-    int cmp = 0;
-    while (r >= l) {
-        mid = (l + r) / 2;
-
-        cmp = compat_stricmp(name, a->list[mid].name);
+    int r = size;
+    while (l < r) {
+        int mid = l + (r - l) / 2;
+        const char* midName = a->list[mid].name;
+        int cmp = midName != NULL ? compat_stricmp(name, midName) : 1;
         if (cmp == 0) {
-            break;
+            *position = mid;
+            return 0;
         }
-
-        if (cmp > 0) {
-            l = l + 1;
-        } else {
-            r = r - 1;
-        }
+        if (cmp > 0) l = mid + 1;
+        else r = mid;
     }
-
-    if (cmp == 0) {
-        *position = mid;
-        return 0;
-    }
-
-    if (cmp < 0) {
-        *position = mid;
-    } else {
-        *position = mid + 1;
-    }
-
+    *position = l;
     return -1;
 }
 
-// Returns the index of the entry for the specified key, or -1 if it's not
-// present in the dictionary.
-//
-// 0x4D9D5C
 int assoc_search(assoc_array* a, const char* name)
 {
-    if (a->init_flag != DICTIONARY_MARKER) {
+    if (a == NULL || name == NULL || a->init_flag != DICTIONARY_MARKER) {
         return -1;
     }
 
@@ -209,7 +207,15 @@ int assoc_search(assoc_array* a, const char* name)
 // 0x4D9D88
 int assoc_insert(assoc_array* a, const char* name, const void* data)
 {
-    if (a->init_flag != DICTIONARY_MARKER) {
+    if (a == NULL || name == NULL || a->init_flag != DICTIONARY_MARKER) {
+        return -1;
+    }
+    if (a->size < 0 || a->max < a->size || (a->max > 0 && a->list == NULL)) {
+        return -1;
+    }
+    // A value slot must never be left NULL when datasize says data exists:
+    // consumers (e.g. db_find_dir_entry) dereference it unconditionally.
+    if (a->datasize != 0 && data == NULL) {
         return -1;
     }
 
@@ -220,10 +226,10 @@ int assoc_insert(assoc_array* a, const char* name, const void* data)
     }
 
     if (a->size == a->max) {
-        // assoc array reached it's capacity and needs to be enlarged.
-        if (assoc_resize(a, 2 * (a->max + 1)) == -1) {
-            return -1;
-        }
+        if (a->max >= ASSOC_MAX_ENTRIES) return -1;
+        int newMax = a->max + 1;
+        newMax = newMax <= ASSOC_MAX_ENTRIES / 2 ? newMax * 2 : ASSOC_MAX_ENTRIES;
+        if (assoc_resize(a, newMax) == -1) return -1;
     }
 
     // Make a copy of the key.
@@ -273,7 +279,7 @@ int assoc_insert(assoc_array* a, const char* name, const void* data)
 // 0x4D9EE8
 int assoc_delete(assoc_array* a, const char* name)
 {
-    if (a->init_flag != DICTIONARY_MARKER) {
+    if (a == NULL || name == NULL || a->init_flag != DICTIONARY_MARKER || a->list == NULL) {
         return -1;
     }
 
@@ -305,35 +311,28 @@ int assoc_delete(assoc_array* a, const char* name)
 
 // NOTE: Unused.
 //
-// 0x4D9F84
-int assoc_copy(assoc_array* dst, assoc_array* src)
-{
-    if (src->init_flag != DICTIONARY_MARKER) {
-        return -1;
-    }
-
-    if (assoc_init(dst, src->max, src->datasize, &(src->load_save_funcs)) != 0) {
-        // FIXME: Should return -1, as we were unable to initialize dictionary.
-        return 0;
-    }
-
-    for (int index = 0; index < src->size; index++) {
-        assoc_pair* entry = &(src->list[index]);
-        if (assoc_insert(dst, entry->name, entry->data) == -1) {
-            return -1;
-        }
-    }
-
-    return 0;
-}
 
 // NOTE: Unused.
 //
-// 0x4DA090
+// 0x4D9F84
+int assoc_copy(assoc_array* dst, assoc_array* src)
+{
+    if (dst == NULL || src == NULL || src->init_flag != DICTIONARY_MARKER) return -1;
+    if (assoc_init(dst, src->max, src->datasize, &(src->load_save_funcs)) != 0) return -1;
+    for (int index = 0; index < src->size; index++) {
+        assoc_pair* entry = &(src->list[index]);
+        if (assoc_insert(dst, entry->name, entry->data) == -1) {
+            assoc_free(dst);
+            return -1;
+        }
+    }
+    return 0;
+}
+
 static int assoc_read_long(FILE* fp, long* theLong)
 {
     int c;
-    int temp;
+    uint32_t temp;
 
     c = fgetc(fp);
     if (c == -1) {
@@ -363,122 +362,106 @@ static int assoc_read_long(FILE* fp, long* theLong)
 
     temp = (temp << 8) | (c & 0xFF);
 
-    *theLong = temp;
+    *theLong = (long)(int32_t)temp;
 
     return 0;
 }
+
+// NOTE: Unused.
+//
 
 // NOTE: Unused.
 //
 // 0x4DA0F4
 static int assoc_read_assoc_array(FILE* fp, assoc_array* a)
 {
-    long temp;
-
-    if (assoc_read_long(fp, &temp) != 0) return -1;
-    a->size = temp;
-
-    if (assoc_read_long(fp, &temp) != 0) return -1;
-    a->max = temp;
-
-    if (assoc_read_long(fp, &temp) != 0) return -1;
-    a->datasize = temp;
-
+    long size;
+    long max;
+    long datasize;
+    long unused;
+    if (assoc_read_long(fp, &size) != 0) return -1;
+    if (assoc_read_long(fp, &max) != 0) return -1;
+    if (assoc_read_long(fp, &datasize) != 0) return -1;
     // NOTE: original code reads `a->list` pointer which is meaningless.
-    if (assoc_read_long(fp, &temp) != 0) return -1;
-
+    if (assoc_read_long(fp, &unused) != 0) return -1;
+    if (size < 0 || max < size || max > ASSOC_MAX_ENTRIES) return -1;
+    if (datasize < 0 || datasize > ASSOC_MAX_DATASIZE) return -1;
+    a->size = (int)size;
+    a->max = (int)max;
+    a->datasize = (size_t)datasize;
     return 0;
 }
+
 
 // NOTE: Unused.
 //
 // 0x4DA158
 int assoc_load(FILE* fp, assoc_array* a, int flags)
 {
-    if (a->init_flag != DICTIONARY_MARKER) {
+    if (fp == NULL || a == NULL || a->init_flag != DICTIONARY_MARKER) return -1;
+
+    // The datasize the caller initialized with is the expected value size
+    // (e.g. sizeof(dir_entry) for DAT subdirectories). A header claiming
+    // anything else - including zero, which used to leave every data
+    // pointer NULL for later dereference - is rejected. Callers expecting
+    // no value data initialize with 0 (DAT root); their on-disk datasize
+    // is still capped and consumed.
+    size_t expectedDatasize = a->datasize;
+    assoc_clear_entries(a);
+    a->datasize = expectedDatasize;
+
+    if (assoc_read_assoc_array(fp, a) != 0
+        || (expectedDatasize != 0 && a->datasize != expectedDatasize)) {
+        a->size = 0;
+        a->max = 0;
+        a->list = NULL;
+        a->datasize = expectedDatasize;
         return -1;
     }
 
-    for (int index = 0; index < a->size; index++) {
-        assoc_pair* entry = &(a->list[index]);
-        if (entry->name != NULL) {
-            internal_free(entry->name);
-        }
-
-        if (entry->data != NULL) {
-            internal_free(entry->data);
-        }
-    }
-
-    if (a->list != NULL) {
-        internal_free(a->list);
-    }
-
-    if (assoc_read_assoc_array(fp, a) != 0) {
-        return -1;
-    }
-
-    a->list = NULL;
-
-    if (a->max <= 0) {
+    if (a->max == 0) {
+        a->list = NULL;
         return 0;
     }
 
-    a->list = (assoc_pair*)internal_malloc(sizeof(*a->list) * a->max);
+    a->list = (assoc_pair*)internal_malloc(sizeof(*a->list) * (size_t)a->max);
     if (a->list == NULL) {
+        a->size = 0;
+        a->max = 0;
+        a->datasize = expectedDatasize;
         return -1;
     }
-
-    for (int index = 0; index < a->size; index++) {
-        assoc_pair* entry = &(a->list[index]);
-        entry->name = NULL;
-        entry->data = NULL;
-    }
-
-    if (a->size <= 0) {
-        return 0;
-    }
+    memset(a->list, 0, sizeof(*a->list) * (size_t)a->max);
 
     for (int index = 0; index < a->size; index++) {
         assoc_pair* entry = &(a->list[index]);
         int keyLength = fgetc(fp);
-        if (keyLength == -1) {
-            return -1;
-        }
-
-        entry->name = (char*)internal_malloc(keyLength + 1);
-        if (entry->name == NULL) {
-            return -1;
-        }
-
-        if (fgets(entry->name, keyLength + 1, fp) == NULL) {
-            return -1;
-        }
+        if (keyLength == EOF) goto fail;
+        entry->name = (char*)internal_malloc((size_t)keyLength + 1);
+        if (entry->name == NULL) goto fail;
+        if (keyLength > 0 && fread(entry->name, 1, (size_t)keyLength, fp) != (size_t)keyLength) goto fail;
+        entry->name[keyLength] = '\0';
+        if (strlen(entry->name) != (size_t)keyLength) goto fail;
 
         if (a->datasize != 0) {
             entry->data = internal_malloc(a->datasize);
-            if (entry->data == NULL) {
-                return -1;
-            }
-
+            if (entry->data == NULL) goto fail;
+            memset(entry->data, 0, a->datasize);
             if (a->load_save_funcs.loadFunc != NULL) {
-                if (a->load_save_funcs.loadFunc(fp, entry->data, a->datasize, flags) != 0) {
-                    return -1;
-                }
-            } else {
-                if (fread(entry->data, a->datasize, 1, fp) != 1) {
-                    return -1;
-                }
+                if (a->load_save_funcs.loadFunc(fp, entry->data, a->datasize, flags) != 0) goto fail;
+            } else if (fread(entry->data, 1, a->datasize, fp) != a->datasize) {
+                goto fail;
             }
         }
     }
-
     return 0;
+
+fail:
+    assoc_clear_entries(a);
+    a->datasize = expectedDatasize;
+    return -1;
 }
 
-// NOTE: Unused.
-//
-// 0x4DA2EC
 static int assoc_write_long(FILE* fp, long theLong)
 {
     if (fputc((theLong >> 24) & 0xFF, fp) == -1) return -1;
@@ -508,7 +491,10 @@ static int assoc_write_assoc_array(FILE* fp, assoc_array* a)
 // 0x4DA3A4
 int assoc_save(FILE* fp, assoc_array* a, int flags)
 {
-    if (a->init_flag != DICTIONARY_MARKER) {
+    if (fp == NULL || a == NULL || a->init_flag != DICTIONARY_MARKER) {
+        return -1;
+    }
+    if (a->size < 0 || a->max < a->size || (a->size > 0 && a->list == NULL)) {
         return -1;
     }
 
@@ -518,6 +504,8 @@ int assoc_save(FILE* fp, assoc_array* a, int flags)
 
     for (int index = 0; index < a->size; index++) {
         assoc_pair* entry = &(a->list[index]);
+        if (entry->name == NULL || strlen(entry->name) > 255) return -1;
+        if (a->datasize != 0 && entry->data == NULL) return -1;
         int keyLength = strlen(entry->name);
         if (fputc(keyLength, fp) == -1) {
             return -1;

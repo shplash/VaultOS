@@ -1,4 +1,5 @@
 #include "game/skill.h"
+#include "game/safe_text.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -427,7 +428,7 @@ static void show_skill_use_messages(Object* obj, int skill, Object* a3, int a4, 
             int after = stat_pc_get(PC_STAT_EXPERIENCE);
 
             char text[60];
-            snprintf(text, sizeof(text), messageListItem.text, after - before);
+            format_message(text, sizeof(text), messageListItem.text, { MessageArg(after - before) });
             display_print(text);
         }
     }
@@ -512,7 +513,7 @@ int skill_use(Object* obj, Object* a2, int skill, int criticalChanceModifier)
                         hpToHeal = maximumHp - currentHp;
                     }
 
-                    snprintf(text, sizeof(text), messageListItem.text, hpToHeal);
+                    format_message(text, sizeof(text), messageListItem.text, { MessageArg(hpToHeal) });
                     display_print(text);
                 }
 
@@ -530,7 +531,7 @@ int skill_use(Object* obj, Object* a2, int skill, int criticalChanceModifier)
                     return -1;
                 }
 
-                snprintf(text, sizeof(text), messageListItem.text, hpToHeal);
+                format_message(text, sizeof(text), messageListItem.text, { MessageArg(hpToHeal) });
                 display_print(text);
             }
 
@@ -546,9 +547,9 @@ int skill_use(Object* obj, Object* a2, int skill, int criticalChanceModifier)
                 }
 
                 if (a2 == obj_dude) {
-                    strcpy(text, messageListItem.text);
+                    bounded_copy(text, sizeof(text), messageListItem.text);
                 } else {
-                    snprintf(text, sizeof(text), messageListItem.text, object_name(a2));
+                    format_message(text, sizeof(text), messageListItem.text, { MessageArg(object_name(a2)) });
                 }
 
                 display_print(text);
@@ -639,7 +640,7 @@ int skill_use(Object* obj, Object* a2, int skill, int criticalChanceModifier)
                             return -1;
                         }
 
-                        snprintf(text, sizeof(text), prefix.text, messageListItem.text);
+                        format_message(text, sizeof(text), prefix.text, { MessageArg(messageListItem.text) });
                         display_print(text);
                         show_skill_use_messages(obj, skill, a2, v1, criticalChanceModifier);
 
@@ -670,7 +671,7 @@ int skill_use(Object* obj, Object* a2, int skill, int criticalChanceModifier)
                     if (maximumHp - currentHp < hpToHeal) {
                         hpToHeal = maximumHp - currentHp;
                     }
-                    snprintf(text, sizeof(text), messageListItem.text, hpToHeal);
+                    format_message(text, sizeof(text), messageListItem.text, { MessageArg(hpToHeal) });
                     display_print(text);
                 }
 
@@ -695,7 +696,7 @@ int skill_use(Object* obj, Object* a2, int skill, int criticalChanceModifier)
                     return -1;
                 }
 
-                snprintf(text, sizeof(text), messageListItem.text, hpToHeal);
+                format_message(text, sizeof(text), messageListItem.text, { MessageArg(hpToHeal) });
                 display_print(text);
 
                 scr_exec_map_update_scripts();
@@ -711,9 +712,9 @@ int skill_use(Object* obj, Object* a2, int skill, int criticalChanceModifier)
                 }
 
                 if (a2 == obj_dude) {
-                    strcpy(text, messageListItem.text);
+                    bounded_copy(text, sizeof(text), messageListItem.text);
                 } else {
-                    snprintf(text, sizeof(text), messageListItem.text, object_name(a2));
+                    format_message(text, sizeof(text), messageListItem.text, { MessageArg(object_name(a2)) });
                 }
 
                 display_print(text);
@@ -840,7 +841,7 @@ int skill_check_stealing(Object* a1, Object* a2, Object* item, bool isPlanting)
             return -1;
         }
 
-        snprintf(text, sizeof(text), messageListItem.text, object_name(item));
+        format_message(text, sizeof(text), messageListItem.text, { MessageArg(object_name(item)) });
         display_print(text);
 
         return 1;
@@ -852,7 +853,7 @@ int skill_check_stealing(Object* a1, Object* a2, Object* item, bool isPlanting)
             return -1;
         }
 
-        snprintf(text, sizeof(text), messageListItem.text, object_name(item));
+        format_message(text, sizeof(text), messageListItem.text, { MessageArg(object_name(item)) });
         display_print(text);
 
         return 0;

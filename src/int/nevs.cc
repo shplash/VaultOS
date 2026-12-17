@@ -41,8 +41,7 @@ static Nevs* nevs_alloc()
     Nevs* entry;
 
     if (nevs == NULL) {
-        debug_printf("nevs_alloc(): nevs_initonce() not called!");
-        exit(99);
+        return NULL;
     }
 
     for (index = 0; index < NEVS_COUNT; index++) {
@@ -60,17 +59,26 @@ static Nevs* nevs_alloc()
 // 0x47A1A4
 static void nevs_free(Nevs* entry)
 {
-    entry->used = false;
+    if (entry == NULL) {
+        return;
+    }
     memset(entry, 0, sizeof(*entry));
+    entry->used = false;
+}
+
+static bool nevsValidName(const char* name)
+{
+    return name != NULL && name[0] != '\0' && strlen(name) < 32;
 }
 
 // 0x47A1BC
 void nevs_close()
 {
     if (nevs != NULL) {
-        myfree(nevs, __FILE__, __LINE__); // "..\\int\\NEVS.C", 97
+        myfree(nevs, __FILE__, __LINE__);
         nevs = NULL;
     }
+    anyhits = 0;
 }
 
 // 0x47A1E4
@@ -96,11 +104,7 @@ void nevs_initonce()
     interpretRegisterProgramDeleteCallback(nevs_removeprogramreferences);
 
     if (nevs == NULL) {
-        nevs = (Nevs*)mycalloc(sizeof(Nevs), NEVS_COUNT, __FILE__, __LINE__); // "..\\int\\NEVS.C", 131
-        if (nevs == NULL) {
-            debug_printf("nevs_initonce(): out of memory");
-            exit(99);
-        }
+        nevs = (Nevs*)mycalloc(sizeof(Nevs), NEVS_COUNT, __FILE__, __LINE__);
     }
 }
 
@@ -110,9 +114,8 @@ static Nevs* nevs_find(const char* name)
     int index;
     Nevs* entry;
 
-    if (nevs == NULL) {
-        debug_printf("nevs_find(): nevs_initonce() not called!");
-        exit(99);
+    if (nevs == NULL || name == NULL) {
+        return NULL;
     }
 
     for (index = 0; index < NEVS_COUNT; index++) {
@@ -128,6 +131,10 @@ static Nevs* nevs_find(const char* name)
 // 0x47A2D8
 int nevs_addevent(const char* name, Program* program, int proc, int type)
 {
+    if (!nevsValidName(name) || program == NULL
+        || proc < 0 || proc >= program->procedureCount) {
+        return 1;
+    }
     Nevs* entry;
 
     entry = nevs_find(name);
@@ -139,6 +146,7 @@ int nevs_addevent(const char* name, Program* program, int proc, int type)
         return 1;
     }
 
+    memset(entry, 0, sizeof(*entry));
     entry->used = true;
     strcpy(entry->name, name);
     entry->program = program;
@@ -152,9 +160,12 @@ int nevs_addevent(const char* name, Program* program, int proc, int type)
 // 0x47A338
 int nevs_addCevent(const char* name, NevsCallback* callback, int type)
 {
+    if (!nevsValidName(name) || callback == NULL) {
+        return 1;
+    }
     Nevs* entry;
 
-    debug_printf("nevs_addCevent( '%s', %p);\n", name, callback);
+    debug_printf("nevs_addCevent( '%s', %p);\n", name, (void*)callback);
 
     entry = nevs_find(name);
     if (entry == NULL) {
@@ -165,12 +176,13 @@ int nevs_addCevent(const char* name, NevsCallback* callback, int type)
         return 1;
     }
 
+    memset(entry, 0, sizeof(*entry));
     entry->used = true;
     strcpy(entry->name, name);
     entry->program = NULL;
     entry->proc = 0;
     entry->type = type;
-    entry->callback = NULL;
+    entry->callback = callback;
 
     return 0;
 }
@@ -180,7 +192,7 @@ int nevs_clearevent(const char* name)
 {
     Nevs* entry;
 
-    debug_printf("nevs_clearevent( '%s');\n", name);
+    debug_printf("nevs_clearevent( '%s');\n", name != NULL ? name : "(null)");
 
     entry = nevs_find(name);
     if (entry != NULL) {
@@ -197,7 +209,7 @@ int nevs_signal(const char* name)
 {
     Nevs* entry;
 
-    debug_printf("nevs_signal( '%s');\n", name);
+    debug_printf("nevs_signal( '%s');\n", name != NULL ? name : "(null)");
 
     entry = nevs_find(name);
     if (entry == NULL) {
@@ -207,10 +219,12 @@ int nevs_signal(const char* name)
     debug_printf("nep: %p,  used = %u, prog = %p, proc = %d", entry, entry->used, entry->program, entry->proc);
 
     if (entry->used
-        && ((entry->program != NULL && entry->proc != 0) || entry->callback != NULL)
+        && (entry->program != NULL || entry->callback != NULL)
         && !entry->busy) {
-        entry->hits++;
-        anyhits++;
+        if (entry->hits < 1000000) {
+            entry->hits++;
+            anyhits++;
+        }
         return 0;
     }
 
@@ -223,7 +237,7 @@ void nevs_update()
     int index;
     Nevs* entry;
 
-    if (anyhits == 0) {
+    if (nevs == NULL || anyhits == 0) {
         return;
     }
 
@@ -234,25 +248,33 @@ void nevs_update()
     for (index = 0; index < NEVS_COUNT; index++) {
         entry = &(nevs[index]);
         if (entry->used
-            && ((entry->program != NULL && entry->proc != 0) || entry->callback != NULL)
+            && (entry->program != NULL || entry->callback != NULL)
             && !entry->busy) {
             if (entry->hits > 0) {
                 entry->busy = true;
-
                 entry->hits -= 1;
                 anyhits += entry->hits;
+                int entryType = entry->type;
+                Program* entryProgram = entry->program;
+                int entryProc = entry->proc;
+                NevsCallback* entryCallback = entry->callback;
+                char entryName[32];
+                strcpy(entryName, entry->name);
 
-                if (entry->callback == NULL) {
-                    executeProc(entry->program, entry->proc);
+                if (entryCallback == NULL) {
+                    executeProc(entryProgram, entryProc);
                 } else {
-                    entry->callback(entry->name);
+                    entryCallback(entryName);
                 }
 
-                entry->busy = false;
-
-                if (entry->type == NEVS_TYPE_EVENT) {
-                    // NOTE: Uninline.
-                    nevs_free(entry);
+                // The handler may have cleared/reused this slot.
+                if (entry->used && entry->program == entryProgram
+                    && entry->callback == entryCallback
+                    && strcmp(entry->name, entryName) == 0) {
+                    entry->busy = false;
+                    if (entryType == NEVS_TYPE_EVENT) {
+                        nevs_free(entry);
+                    }
                 }
             }
         }

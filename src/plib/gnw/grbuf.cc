@@ -9,6 +9,16 @@ namespace fallout {
 // 0x4BD850
 void draw_line(unsigned char* buf, int pitch, int x1, int y1, int x2, int y2, int color)
 {
+    if (buf == NULL || pitch <= 0) return;
+    // No height is passed, so callers clip vertically (win_line/win_box);
+    // horizontally and against negative coordinates we clip here.
+    if (x1 < 0) x1 = 0;
+    if (x2 < 0) x2 = 0;
+    if (x1 >= pitch) x1 = pitch - 1;
+    if (x2 >= pitch) x2 = pitch - 1;
+    if (y1 < 0) y1 = 0;
+    if (y2 < 0) y2 = 0;
+    color &= 0xFF;
     int temp;
     int dx;
     int dy;
@@ -150,8 +160,14 @@ void draw_shaded_box(unsigned char* buf, int pitch, int left, int top, int right
 // 0x4BDC80
 void cscale(unsigned char* src, int srcWidth, int srcHeight, int srcPitch, unsigned char* dest, int destWidth, int destHeight, int destPitch)
 {
-    int stepX = (destWidth << 16) / srcWidth;
-    int stepY = (destHeight << 16) / srcHeight;
+    if (src == NULL || dest == NULL || srcWidth <= 0 || srcHeight <= 0
+        || destWidth <= 0 || destHeight <= 0 || srcPitch < srcWidth || destPitch < destWidth) {
+        return;
+    }
+    long long stepXll = ((long long)destWidth << 16) / srcWidth;
+    long long stepYll = ((long long)destHeight << 16) / srcHeight;
+    int stepX = stepXll > 0x7FFFFFFF ? 0x7FFFFFFF : (int)stepXll;
+    int stepY = stepYll > 0x7FFFFFFF ? 0x7FFFFFFF : (int)stepYll;
 
     for (int srcY = 0; srcY < srcHeight; srcY += 1) {
         int startDestY = (srcY * stepY) >> 16;
@@ -177,8 +193,14 @@ void cscale(unsigned char* src, int srcWidth, int srcHeight, int srcPitch, unsig
 // 0x4BDDF0
 void trans_cscale(unsigned char* src, int srcWidth, int srcHeight, int srcPitch, unsigned char* dest, int destWidth, int destHeight, int destPitch)
 {
-    int stepX = (destWidth << 16) / srcWidth;
-    int stepY = (destHeight << 16) / srcHeight;
+    if (src == NULL || dest == NULL || srcWidth <= 0 || srcHeight <= 0
+        || destWidth <= 0 || destHeight <= 0 || srcPitch < srcWidth || destPitch < destWidth) {
+        return;
+    }
+    long long stepXll = ((long long)destWidth << 16) / srcWidth;
+    long long stepYll = ((long long)destHeight << 16) / srcHeight;
+    int stepX = stepXll > 0x7FFFFFFF ? 0x7FFFFFFF : (int)stepXll;
+    int stepY = stepYll > 0x7FFFFFFF ? 0x7FFFFFFF : (int)stepYll;
 
     for (int srcY = 0; srcY < srcHeight; srcY += 1) {
         int startDestY = (srcY * stepY) >> 16;
@@ -218,6 +240,8 @@ void trans_buf_to_buf(unsigned char* src, int width, int height, int srcPitch, u
 // 0x4BDFC4
 void mask_buf_to_buf(unsigned char* src, int width, int height, int srcPitch, unsigned char* mask, int maskPitch, unsigned char* dest, int destPitch)
 {
+    if (src == NULL || mask == NULL || dest == NULL || width <= 0 || height <= 0
+        || srcPitch < width || maskPitch < width || destPitch < width) return;
     int y;
     int x;
 
@@ -239,6 +263,7 @@ void mask_buf_to_buf(unsigned char* src, int width, int height, int srcPitch, un
 // 0x4BE10C
 void buf_fill(unsigned char* buf, int width, int height, int pitch, int a5)
 {
+    if (buf == NULL || width <= 0 || height <= 0 || pitch < width) return;
     int y;
 
     for (y = 0; y < height; y++) {
@@ -256,6 +281,7 @@ void buf_texture(unsigned char* buf, int width, int height, int pitch, void* a5,
 // 0x4BE2D8
 void lighten_buf(unsigned char* buf, int width, int height, int pitch)
 {
+    if (buf == NULL || width <= 0 || height <= 0 || pitch < width) return;
     int skip = pitch - width;
 
     for (int y = 0; y < height; y++) {
@@ -272,6 +298,7 @@ void lighten_buf(unsigned char* buf, int width, int height, int pitch)
 // 0x4BE31C
 void swap_color_buf(unsigned char* buf, int width, int height, int pitch, int color1, int color2)
 {
+    if (buf == NULL || width <= 0 || height <= 0 || pitch < width) return;
     int step = pitch - width;
     for (int y = 0; y < height; y++) {
         for (int x = 0; x < width; x++) {
@@ -287,52 +314,52 @@ void swap_color_buf(unsigned char* buf, int width, int height, int pitch, int co
     }
 }
 
+
 // 0x4BE370
 void buf_outline(unsigned char* buf, int width, int height, int pitch, int color)
 {
-    unsigned char* ptr = buf + pitch;
+    if (buf == NULL || width <= 0 || height <= 0 || pitch < width) return;
+    color &= 0xFF;
 
-    bool cycle;
-    for (int y = 0; y < height - 2; y++) {
-        cycle = true;
-
-        for (int x = 0; x < width; x++) {
+    // Horizontal edges: outline pixel left of each run start / at run end.
+    for (int y = 1; y < height - 1; y++) {
+        unsigned char* ptr = buf + (long long)pitch * y;
+        bool cycle = true;
+        for (int px = 0; px < width; px++) {
             if (*ptr != 0 && cycle) {
-                *(ptr - 1) = color & 0xFF;
+                if (px > 0) *(ptr - 1) = (unsigned char)color;
                 cycle = false;
             } else if (*ptr == 0 && !cycle) {
-                *ptr = color & 0xFF;
+                *ptr = (unsigned char)color;
                 cycle = true;
             }
-
             ptr++;
         }
-
-        ptr += pitch - width;
     }
 
-    for (int x = 0; x < width; x++) {
-        ptr = buf + x;
-        cycle = true;
-
+    // Vertical edges: outline pixel above each run start / at run end.
+    // The y == 0 upward write is skipped (it used to write one row before
+    // the buffer).
+    for (int px = 0; px < width; px++) {
+        unsigned char* ptr = buf + px;
+        bool cycle = true;
         for (int y = 0; y < height; y++) {
             if (*ptr != 0 && cycle) {
-                // TODO: Check in debugger, might be a bug.
-                *(ptr - pitch) = color & 0xFF;
+                if (y > 0) *(ptr - pitch) = (unsigned char)color;
                 cycle = false;
             } else if (*ptr == 0 && !cycle) {
-                *ptr = color & 0xFF;
+                *ptr = (unsigned char)color;
                 cycle = true;
             }
-
             ptr += pitch;
         }
     }
 }
 
-// 0x4CDB50
 void srcCopy(unsigned char* dest, int destPitch, unsigned char* src, int srcPitch, int width, int height)
 {
+    if (dest == NULL || src == NULL || width <= 0 || height <= 0
+        || destPitch < width || srcPitch < width) return;
     for (int y = 0; y < height; y++) {
         memcpy(dest, src, width);
         dest += destPitch;
@@ -343,6 +370,8 @@ void srcCopy(unsigned char* dest, int destPitch, unsigned char* src, int srcPitc
 // 0x4CDC75
 void transSrcCopy(unsigned char* dest, int destPitch, unsigned char* src, int srcPitch, int width, int height)
 {
+    if (dest == NULL || src == NULL || width <= 0 || height <= 0
+        || destPitch < width || srcPitch < width) return;
     int destSkip = destPitch - width;
     int srcSkip = srcPitch - width;
 

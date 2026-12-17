@@ -30,7 +30,9 @@ static char* defaultMangleName(char* path)
 // 0x429454
 void datafileSetFilenameFunc(DatafileNameMangler* mangler)
 {
-    mangleName = mangler;
+    if (mangler != NULL) {
+        mangleName = mangler;
+    }
 }
 
 // 0x42945C
@@ -42,6 +44,10 @@ void setBitmapLoadFunc(DatafileLoader* loader)
 // 0x429464
 void datafileConvertData(unsigned char* data, unsigned char* palette, int width, int height)
 {
+    if (data == NULL || palette == NULL || width <= 0 || height <= 0
+        || (long long)width * height > 256LL * 1024 * 1024) {
+        return;
+    }
     unsigned char indexedPalette[256];
 
     indexedPalette[0] = 0;
@@ -54,8 +60,8 @@ void datafileConvertData(unsigned char* data, unsigned char* palette, int width,
         indexedPalette[index] = colorTable[colorTableIndex];
     }
 
-    int size = width * height;
-    for (int index = 0; index < size; index++) {
+    size_t size = (size_t)width * height;
+    for (size_t index = 0; index < size; index++) {
         data[index] = indexedPalette[data[index]];
     }
 }
@@ -63,20 +69,24 @@ void datafileConvertData(unsigned char* data, unsigned char* palette, int width,
 // 0x4294D8
 void datafileConvertDataVGA(unsigned char* data, unsigned char* palette, int width, int height)
 {
+    if (data == NULL || palette == NULL || width <= 0 || height <= 0
+        || (long long)width * height > 256LL * 1024 * 1024) {
+        return;
+    }
     unsigned char indexedPalette[256];
 
     indexedPalette[0] = 0;
     for (int index = 1; index < 256; index++) {
         // TODO: Check.
-        int r = palette[index * 3 + 2] >> 1;
-        int g = palette[index * 3 + 1] >> 1;
-        int b = palette[index * 3] >> 1;
+        int r = (palette[index * 3 + 2] >> 1) & 31;
+        int g = (palette[index * 3 + 1] >> 1) & 31;
+        int b = (palette[index * 3] >> 1) & 31;
         int colorTableIndex = (r << 10) | (g << 5) | b;
         indexedPalette[index] = colorTable[colorTableIndex];
     }
 
-    int size = width * height;
-    for (int index = 0; index < size; index++) {
+    size_t size = (size_t)width * height;
+    for (size_t index = 0; index < size; index++) {
         data[index] = indexedPalette[data[index]];
     }
 }
@@ -84,19 +94,39 @@ void datafileConvertDataVGA(unsigned char* data, unsigned char* palette, int wid
 // 0x429540
 unsigned char* loadRawDataFile(char* path, int* widthPtr, int* heightPtr)
 {
+    if (widthPtr != NULL) {
+        *widthPtr = 0;
+    }
+    if (heightPtr != NULL) {
+        *heightPtr = 0;
+    }
+    if (path == NULL || widthPtr == NULL || heightPtr == NULL) {
+        return NULL;
+    }
     char* mangledPath = mangleName(path);
+    if (mangledPath == NULL) {
+        return NULL;
+    }
+    unsigned char* data = NULL;
     char* dot = strrchr(mangledPath, '.');
-    if (dot != NULL) {
-        if (compat_stricmp(dot + 1, "pcx") == 0) {
-            return loadPCX(mangledPath, widthPtr, heightPtr, pal);
-        }
+    if (dot != NULL && compat_stricmp(dot + 1, "pcx") == 0) {
+        data = loadPCX(mangledPath, widthPtr, heightPtr, pal);
+    } else if (loadFunc != NULL) {
+        data = loadFunc(mangledPath, pal, widthPtr, heightPtr);
     }
 
-    if (loadFunc != NULL) {
-        return loadFunc(mangledPath, pal, widthPtr, heightPtr);
+    if (data != NULL && (*widthPtr <= 0 || *heightPtr <= 0
+            || (long long)*widthPtr * *heightPtr > 256LL * 1024 * 1024)) {
+        myfree(data, __FILE__, __LINE__);
+        *widthPtr = 0;
+        *heightPtr = 0;
+        return NULL;
     }
-
-    return NULL;
+    if (data == NULL) {
+        *widthPtr = 0;
+        *heightPtr = 0;
+    }
+    return data;
 }
 
 // 0x4295AC
@@ -126,34 +156,49 @@ unsigned char* load256Palette(char* path)
 // 0x429604
 void trimBuffer(unsigned char* data, int* widthPtr, int* heightPtr)
 {
+    if (data == NULL || widthPtr == NULL || heightPtr == NULL) {
+        return;
+    }
     int width = *widthPtr;
     int height = *heightPtr;
-    unsigned char* temp = (unsigned char*)mymalloc(width * height, __FILE__, __LINE__); // "..\\int\\DATAFILE.C", 157
-
-    // NOTE: Original code does not initialize `x`.
-    int y = 0;
-    int x = 0;
-    unsigned char* src1 = data;
-
-    for (y = 0; y < height; y++) {
-        if (*src1 == 0) {
-            break;
-        }
-
-        unsigned char* src2 = src1;
-        for (x = 0; x < width; x++) {
-            if (*src2 == 0) {
-                break;
-            }
-
-            *temp++ = *src2++;
-        }
-
-        src1 += width;
+    if (width <= 0 || height <= 0
+        || (long long)width * height > 256LL * 1024 * 1024) {
+        return;
     }
 
-    memcpy(data, temp, x * y);
-    myfree(temp, __FILE__, __LINE__); // // "..\\int\\DATAFILE.C", 171
+    // Trim at the first all-zero row start and the first zero column
+    // present in every kept row. (The original advanced `temp` while
+    // copying, then memcpy'd from the advanced pointer and freed an
+    // interior pointer; P1.)
+    int newHeight = height;
+    for (int y = 0; y < height; y++) {
+        if (data[(size_t)y * width] == 0) {
+            newHeight = y;
+            break;
+        }
+    }
+    int newWidth = width;
+    for (int y = 0; y < newHeight; y++) {
+        for (int x = 0; x < newWidth; x++) {
+            if (data[(size_t)y * width + x] == 0) {
+                newWidth = x;
+                break;
+            }
+        }
+    }
+    if (newWidth == width && newHeight == height) {
+        return;
+    }
+    if (newWidth > 0 && newHeight > 0) {
+        unsigned char* temp = (unsigned char*)mymalloc((size_t)newWidth * newHeight, __FILE__, __LINE__);
+        for (int y = 0; y < newHeight; y++) {
+            memcpy(temp + (size_t)y * newWidth, data + (size_t)y * width, newWidth);
+        }
+        memcpy(data, temp, (size_t)newWidth * newHeight);
+        myfree(temp, __FILE__, __LINE__);
+    }
+    *widthPtr = newWidth;
+    *heightPtr = newHeight;
 }
 
 // 0x4296C4
@@ -165,23 +210,33 @@ unsigned char* datafileGetPalette()
 // 0x4296CC
 unsigned char* datafileLoadBlock(char* path, int* sizePtr)
 {
+    if (sizePtr != NULL) {
+        *sizePtr = 0;
+    }
+    if (path == NULL || sizePtr == NULL) {
+        return NULL;
+    }
     const char* mangledPath = mangleName(path);
+    if (mangledPath == NULL) {
+        return NULL;
+    }
     DB_FILE* stream = db_fopen(mangledPath, "rb");
     if (stream == NULL) {
         return NULL;
     }
 
     int size = db_filelength(stream);
-    unsigned char* data = (unsigned char*)mymalloc(size, __FILE__, __LINE__); // "..\\int\\DATAFILE.C", 185
-    if (data == NULL) {
-        // NOTE: This code is unreachable, mymalloc never fails.
-        // Otherwise it leaks stream.
-        *sizePtr = 0;
+    if (size <= 0 || size > 256 * 1024 * 1024) {
+        db_fclose(stream);
         return NULL;
     }
-
-    db_fread(data, 1, size, stream);
+    unsigned char* data = (unsigned char*)mymalloc(size, __FILE__, __LINE__);
+    int bytesRead = db_fread(data, 1, size, stream);
     db_fclose(stream);
+    if (bytesRead != size) {
+        myfree(data, __FILE__, __LINE__);
+        return NULL;
+    }
     *sizePtr = size;
     return data;
 }

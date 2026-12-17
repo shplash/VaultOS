@@ -1,17 +1,24 @@
 // NOTE: This module is completely standalone. It does not have external
 // dependencies and uses __cdecl calling convention, which probably means it
 // was implemented as a separate library and linked statically.
+//
+// The MVE stream is treated as untrusted input: every record, chunk, palette
+// range, audio length and video block is bounds-checked against the buffer it
+// was read from, and malformed streams end the movie with a negative status
+// instead of reading or writing out of bounds.
 
 #include "movie_lib.h"
 
-#include <assert.h>
+#include <algorithm>
+#include <chrono>
+#include <stddef.h>
 #include <stdint.h>
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <thread>
+#include <vector>
 
 #include "audio_engine.h"
-#include "platform_compat.h"
 
 namespace fallout {
 
@@ -19,91 +26,79 @@ typedef struct STRUCT_6B3690 {
     void* field_0;
     unsigned int field_4;
     int field_8;
+    // Free proc that owns field_0, captured at allocation time so changing
+    // the registered procs between alloc and free cannot mismatch allocators.
+    MveFreeFunc* freeProc;
 } STRUCT_6B3690;
 
-#pragma pack(2)
-typedef struct Mve {
-    char sig[20];
-    short field_14;
-    short field_16;
-    short field_18;
-    int field_1A;
-} Mve;
-#pragma pack()
-
-typedef struct STRUCT_4F6930 {
-    int field_0;
-    MovieReadProc* readProc;
-    STRUCT_6B3690 field_8;
-    void* fileHandle;
-    int field_18;
-    SDL_Surface* field_24;
-    SDL_Surface* field_28;
-    int field_2C;
-    unsigned char* field_30;
-    unsigned char* field_34;
-    unsigned char field_38;
-    unsigned char field_39;
-    unsigned char field_3A;
-    unsigned char field_3B;
-    int field_3C;
-    int field_40;
-    int field_44;
-    int field_48;
-    int field_4C;
-    int field_50;
-} STRUCT_4F6930;
-
-static void _MVE_MemInit(STRUCT_6B3690* a1, int a2, void* a3);
+static void _MVE_MemInit(STRUCT_6B3690* a1, unsigned int a2, void* a3);
 static void _MVE_MemFree(STRUCT_6B3690* a1);
 static void _do_nothing_2(SDL_Surface* a1, int a2, int a3, int a4, int a5, int a6, int a7, int a8, int a9);
-static int _sub_4F4B5();
 static int _ioReset(void* handle);
 static void* _ioRead(int size);
 static void* _MVE_MemAlloc(STRUCT_6B3690* a1, unsigned int a2);
 static unsigned char* _ioNextRecord();
-static void _sub_4F4DD();
-static int _MVE_rmHoldMovie();
 static int _syncWait();
-static void _MVE_sndPause();
 static int _syncInit(int a1, int a2);
-static void _syncReset(int a1);
+static void _syncReset(int64_t durationUs);
 static int _MVE_sndConfigure(int a1, int a2, int a3, int a4, int a5, int a6);
-static void _MVE_syncSync();
 static void _MVE_sndReset();
 static void _MVE_sndSync();
-static int _syncWaitLevel(int a1);
-static void _CallsSndBuff_Loc(unsigned char* a1, int a2);
-static int _MVE_sndAdd(unsigned char* dest, unsigned char** src_ptr, int a3, int a4, int a5);
+static int _syncWaitLevel(int64_t offsetUs);
+static bool _CallsSndBuff_Loc(unsigned char* a1, size_t srcAvail, int a2);
+static bool _MVE_sndAdd(unsigned char* dest, unsigned char* src, size_t srcAvail, int outBytes);
 static void _MVE_sndResume();
 static int _nfConfig(int a1, int a2, int a3, int a4);
 static bool movieLockSurfaces();
 static void movieUnlockSurfaces();
 static void movieSwapSurfaces();
-static void _sfShowFrame(int a1, int a2, int a3);
-static void _do_nothing_(int a1, int a2, unsigned short* a3);
+static bool _sfShowFrame(int a1, int a2, int a3);
 static void _SetPalette_1(int a1, int a2);
 static void _SetPalette_(int a1, int a2);
-static void _palMakeSynthPalette(int a1, int a2, int a3, int a4, int a5, int a6);
-static void _palLoadPalette(unsigned char* palette, int a2, int a3);
+static bool _palMakeSynthPalette(int a1, int a2, int a3, int a4, int a5, int a6);
+static bool _palLoadPalette(unsigned char* palette, size_t paletteAvail, int a2, int a3);
 static void _syncRelease();
 static void _ioRelease();
-static void _MVE_sndRelease();
 static void _nfRelease();
-static void _frLoad(STRUCT_4F6930* a1);
-static void _frSave(STRUCT_4F6930* a1);
-static void _MVE_frClose(STRUCT_4F6930* a1);
-static int _MVE_sndDecompM16(unsigned short* a1, unsigned char* a2, int a3, int a4);
-static int _MVE_sndDecompS16(unsigned short* a1, unsigned char* a2, int a3, int a4);
+static int _MVE_sndDecompM16(unsigned char* a1, const unsigned char* a2, int a3, int a4);
+static int _MVE_sndDecompS16(unsigned char* a1, const unsigned char* a2, int a3, int a4);
 static void _nfPkConfig();
-static void _nfPkDecomp(unsigned char* buf, unsigned char* a2, int a3, int a4, int a5, int a6);
+static bool _nfPkDecomp(unsigned char* a1, unsigned char* a1End, unsigned char* a2, unsigned char* a2End, int a3, int a4, int a5, int a6);
 
 static constexpr uint16_t loadUInt16LE(const uint8_t* b);
 static constexpr uint32_t loadUInt32LE(const uint8_t* b);
 static int getOffset(uint16_t v);
 
-// 0x51EBD8
-static int dword_51EBD8 = 0;
+static inline void storeUInt16LE(unsigned char* b, uint16_t v)
+{
+    b[0] = static_cast<unsigned char>(v & 0xFF);
+    b[1] = static_cast<unsigned char>((v >> 8) & 0xFF);
+}
+
+static inline void storeUInt32LE(unsigned char* b, uint32_t v)
+{
+    b[0] = static_cast<unsigned char>(v & 0xFF);
+    b[1] = static_cast<unsigned char>((v >> 8) & 0xFF);
+    b[2] = static_cast<unsigned char>((v >> 16) & 0xFF);
+    b[3] = static_cast<unsigned char>((v >> 24) & 0xFF);
+}
+
+// 16-bit little-endian field `index` of a chunk payload. Callers must have
+// already checked that the payload is long enough.
+static inline int chunkField16(const unsigned char* payload, int index)
+{
+    return loadUInt16LE(payload + 2 * index);
+}
+
+static bool paletteRangeValid(int start, int count)
+{
+    return start >= 0 && count >= 0 && start <= 256 && count <= 256 - start;
+}
+
+static int clampInt(int value, int low, int high)
+{
+    return std::max(low, std::min(value, high));
+}
 
 // 0x51EBDC
 static int dword_51EBDC = 4;
@@ -165,7 +160,6 @@ static int gMovieLibPan = 0;
 static MovieShowFrameProc* _sf_ShowFrame = _do_nothing_2;
 
 // 0x51EE0C
-static int dword_51EE0C = 1;
 
 // TODO: There is a default function (not yet implemented).
 //
@@ -179,7 +173,6 @@ static int _rm_hold = 0;
 static int _rm_active = 0;
 
 // 0x51EE20
-static bool dword_51EE20 = false;
 
 // 0x51F018
 static int dword_51F018[256];
@@ -363,7 +356,7 @@ static int _snd_buf;
 static STRUCT_6B3690 _io_mem_buf;
 
 // 0x6B369C
-static int _io_next_hdr;
+static uint32_t _io_next_hdr;
 
 // 0x6B36A0
 static int dword_6B36A0;
@@ -417,7 +410,7 @@ static unsigned char* _rm_p;
 static int dword_6B39E0[60];
 
 // 0x6B3AD0
-static int _sync_wait_quanta;
+static int64_t _sync_wait_quanta;
 
 // 0x6B3AD4
 static int dword_6B3AD4;
@@ -426,16 +419,13 @@ static int dword_6B3AD4;
 static int _rm_track_bit;
 
 // 0x6B3ADC
-static int _sync_time;
+static int64_t _sync_deadline_us;
 
 // 0x6B3AE0
 static MovieReadProc* gMovieLibReadProc;
 
 // 0x6B3AE4
 static int dword_6B3AE4;
-
-// 0x6B3AE8
-static int dword_6B3AE8;
 
 // 0x6B3CEC
 static int dword_6B3CEC;
@@ -516,9 +506,67 @@ static SDL_Surface* gMovieSdlSurface1;
 static SDL_Surface* gMovieSdlSurface2;
 static unsigned char* gMovieFrameMemory1;
 static unsigned char* gMovieFrameMemory2;
-static const int gMovieFramePadding = 66560;
+// Sized from the configured stride in _nfConfig (motion-copy offsets reach
+// about +/-128 rows), not a fixed constant.
+static size_t gMovieFramePadding;
+static size_t gMovieFrameBytes;
+static bool gMovieConfigured;
+static bool gMovieSurfacesLocked;
+static int gMovieBlockWidth;
+static int gMovieBlockHeight;
+// Bounds of the chunk stream in the current record (excluding the trailing
+// next-record header). Every chunk must lie inside [start, end).
+static unsigned char* gMovieRecordStart;
+static unsigned char* gMovieRecordEnd;
+static bool _rm_ctl_abort;
 static int gMveSoundBuffer = -1;
 static unsigned int gMveBufferBytes;
+
+// ---------------------------------------------------------------------------
+// Control callback / timing helpers
+// ---------------------------------------------------------------------------
+
+static int64_t monotonicUs()
+{
+    return std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
+// Poll the registered control callback. A non-zero return requests abort
+// (the in-tree no-op callback returns 0, so 0 must mean "keep playing").
+// Returns true when an abort has been requested.
+static bool pollControl()
+{
+    if (_rm_ctl_abort) {
+        return true;
+    }
+    if (_rm_ctl != NULL && _rm_ctl() != 0) {
+        _rm_ctl_abort = true;
+        return true;
+    }
+    return false;
+}
+
+// Sleep (never busy-spin) until `deadlineUs`, polling the control callback.
+// Returns false if an abort was requested while waiting.
+static bool waitUntilUs(int64_t deadlineUs)
+{
+    while (true) {
+        int64_t remaining = deadlineUs - monotonicUs();
+        if (remaining <= 0) {
+            return true;
+        }
+        if (pollControl()) {
+            return false;
+        }
+        std::this_thread::sleep_for(std::chrono::microseconds(std::min<int64_t>(remaining, 1000)));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public setup API
+// ---------------------------------------------------------------------------
 
 // 0x4F4800
 void movieLibSetMemoryProcs(MveMallocFunc* mallocProc, MveFreeFunc* freeProc)
@@ -534,9 +582,9 @@ void movieLibSetReadProc(MovieReadProc* readProc)
 }
 
 // 0x4F4890
-static void _MVE_MemInit(STRUCT_6B3690* a1, int a2, void* a3)
+static void _MVE_MemInit(STRUCT_6B3690* a1, unsigned int a2, void* a3)
 {
-    if (a3 == NULL) {
+    if (a1 == NULL || a3 == NULL) {
         return;
     }
 
@@ -544,84 +592,99 @@ static void _MVE_MemInit(STRUCT_6B3690* a1, int a2, void* a3)
 
     a1->field_0 = a3;
     a1->field_4 = a2;
-    a1->field_8 = 0;
+    a1->field_8 = 1;
+    a1->freeProc = gMovieLibFreeProc;
 }
 
 // 0x4F48C0
 static void _MVE_MemFree(STRUCT_6B3690* a1)
 {
-    if (a1->field_8 && gMovieLibFreeProc != NULL) {
-        gMovieLibFreeProc(a1->field_0);
-        a1->field_8 = 0;
+    if (a1 == NULL) {
+        return;
     }
+    if (a1->field_8 && a1->field_0 != NULL) {
+        MveFreeFunc* freeProc = a1->freeProc != NULL ? a1->freeProc : gMovieLibFreeProc;
+        if (freeProc != NULL) {
+            freeProc(a1->field_0);
+        }
+        // If no free proc is available the allocation is leaked rather than
+        // left dangling for a later read to reuse.
+    }
+    a1->field_0 = NULL;
     a1->field_4 = 0;
+    a1->field_8 = 0;
+    a1->freeProc = NULL;
 }
 
 // 0x4F4900
 void movieLibSetVolume(int volume)
 {
-    gMovieLibVolume = volume;
+    gMovieLibVolume = clampInt(volume, 0, 128);
 
     if (gMveSoundBuffer != -1) {
-        audioEngineSoundBufferSetVolume(gMveSoundBuffer, volume);
+        audioEngineSoundBufferSetVolume(gMveSoundBuffer, gMovieLibVolume);
     }
 }
 
 // 0x4F4920
 void movieLibSetPan(int pan)
 {
-    gMovieLibPan = pan;
+    gMovieLibPan = clampInt(pan, -10000, 10000);
 
     if (gMveSoundBuffer != -1) {
-        audioEngineSoundBufferSetPan(gMveSoundBuffer, pan);
+        audioEngineSoundBufferSetPan(gMveSoundBuffer, gMovieLibPan);
     }
 }
 
 // 0x4F4940
 void _MVE_sfSVGA(int a1, int a2, int a3, int a4, int a5, int a6, int a7, int a8, int a9)
 {
+    if (a1 <= 0 || a1 > 16384 || a2 <= 0 || a2 > 16384) {
+        return;
+    }
     _sf_ScreenWidth = a1;
     _sf_ScreenHeight = a2;
     dword_6B3AD4 = a1;
     dword_6B36B0 = a2;
     dword_6B3D04 = a3;
-    if (dword_51EBD8 & 4)
-        dword_6B3D04 = 2 * a3;
     dword_6B403F = a4;
     dword_6B3CF4 = a6;
     dword_6B400E = a5;
     dword_6B403B = a7;
-    dword_6B3CF0 = a6 + a5;
+    dword_6B3CF0 = static_cast<int>(clampInt(a6, -1000000, 1000000)) + clampInt(a5, -1000000, 1000000);
     dword_6B3D08 = a8;
-    if (a7)
+    if (a7 != 0) {
         dword_6B4012 = a6 / a7;
-    else
+    } else {
         dword_6B4012 = 1;
-    dword_51EE0C = 0;
+    }
     dword_6B3680 = a9;
 }
 
 // 0x4F49F0
 void _MVE_sfCallbacks(MovieShowFrameProc* proc)
 {
-    _sf_ShowFrame = proc;
+    _sf_ShowFrame = proc != NULL ? proc : _do_nothing_2;
 }
 
 // 0x4F4A00
 static void _do_nothing_2(SDL_Surface* a1, int a2, int a3, int a4, int a5, int a6, int a7, int a8, int a9)
 {
+    (void)a1;
+    (void)a2;
+    (void)a3;
+    (void)a4;
+    (void)a5;
+    (void)a6;
+    (void)a7;
+    (void)a8;
+    (void)a9;
 }
 
 // 0x4F4A10
 void movieLibSetPaletteEntriesProc(void (*fn)(unsigned char*, int, int))
 {
     _pal_SetPalette = fn;
-}
-
-// 0x4F4B50
-static int _sub_4F4B5()
-{
-    return 0;
 }
 
 // 0x4F4B90
@@ -643,22 +706,50 @@ void _sub_4F4BB(int a1)
 // 0x4F4BD0
 void _MVE_rmFrameCounts(int* a1, int* a2)
 {
-    *a1 = _rm_FrameCount;
-    *a2 = _rm_FrameDropCount;
+    if (a1 != NULL) {
+        *a1 = _rm_FrameCount;
+    }
+    if (a2 != NULL) {
+        *a2 = _rm_FrameDropCount;
+    }
 }
+
+// ---------------------------------------------------------------------------
+// Movie lifecycle
+// ---------------------------------------------------------------------------
 
 // 0x4F4BF0
 int _MVE_rmPrepMovie(void* handle, int a2, int a3, char a4)
 {
-    _sub_4F4DD();
+    // Preparing a movie ends any previous one and drops its video/sound/sync
+    // state, so a second prep cannot decode into stale surfaces.
+    if (_rm_active) {
+        _MVE_rmEndMovie();
+    }
+    _syncRelease();
+    _MVE_sndReset();
+    _nfRelease();
+    _rm_ctl_abort = false;
+    _rm_p = NULL;
+    _rm_len = 0;
+    gMovieRecordStart = NULL;
+    gMovieRecordEnd = NULL;
+    _rm_FrameCount = 0;
+    _rm_FrameDropCount = 0;
+    memset(_pal_tbl, 0, sizeof(_pal_tbl));
+    memset(_palette_entries1, 0, sizeof(_palette_entries1));
+
+    if (handle == NULL || gMovieLibReadProc == NULL) {
+        return -8;
+    }
+    // Track selects one bit of the 16-bit audio track mask.
+    if (a4 < 0 || a4 > 15) {
+        return -8;
+    }
 
     _rm_dx = a2;
     _rm_dy = a3;
     _rm_track_bit = 1 << a4;
-
-    if (_rm_track_bit == 0) {
-        _rm_track_bit = 1;
-    }
 
     if (!_ioReset(handle)) {
         _MVE_rmEndMovie();
@@ -675,8 +766,6 @@ int _MVE_rmPrepMovie(void* handle, int a2, int a3, char a4)
 
     _rm_active = 1;
     _rm_hold = 0;
-    _rm_FrameCount = 0;
-    _rm_FrameDropCount = 0;
 
     return 0;
 }
@@ -684,32 +773,38 @@ int _MVE_rmPrepMovie(void* handle, int a2, int a3, char a4)
 // 0x4F4C90
 static int _ioReset(void* handle)
 {
-    Mve* mve;
+    if (handle == NULL || gMovieLibReadProc == NULL) {
+        return 0;
+    }
 
     _io_handle = handle;
 
-    mve = (Mve*)_ioRead(sizeof(Mve));
-    if (mve == NULL) {
+    // MVE header: 20-byte signature, then LE16 fields at 20/22/24 and the
+    // first record header (LE32) at 26; 30 bytes in total.
+    unsigned char* header = static_cast<unsigned char*>(_ioRead(30));
+    if (header == NULL) {
         return 0;
     }
 
-    if (strncmp(mve->sig, "Interplay MVE File\x1A\x00", 20) != 0) {
+    if (memcmp(header, "Interplay MVE File\x1A\x00", 20) != 0) {
         return 0;
     }
 
-    if (~mve->field_16 - mve->field_18 != 0xFFFFEDCC) {
+    int field14 = static_cast<int16_t>(loadUInt16LE(header + 20));
+    int field16 = static_cast<int16_t>(loadUInt16LE(header + 22));
+    int field18 = static_cast<int16_t>(loadUInt16LE(header + 24));
+
+    if (field14 != 26 || field16 != 256) {
+        return 0;
+    }
+    // Original checksum: ~field16 - field18 == 0xFFFFEDCC (as signed 32-bit).
+    if ((~field16 - field18) != -4660) {
         return 0;
     }
 
-    if (mve->field_16 != 256) {
-        return 0;
-    }
-
-    if (mve->field_14 != 26) {
-        return 0;
-    }
-
-    _io_next_hdr = mve->field_1A;
+    _io_next_hdr = loadUInt32LE(header + 26);
+    gMovieRecordStart = NULL;
+    gMovieRecordEnd = NULL;
 
     return 1;
 }
@@ -719,133 +814,103 @@ static int _ioReset(void* handle)
 // 0x4F4D00
 static void* _ioRead(int size)
 {
-    void* buf;
+    // Largest legitimate read is a full record: 0xFFFF payload + 4-byte
+    // trailing header. Anything larger is a caller/parser bug.
+    if (size <= 0 || size > 0xFFFF + 4 || gMovieLibReadProc == NULL) {
+        return NULL;
+    }
 
-    buf = _MVE_MemAlloc(&_io_mem_buf, size);
+    void* buf = _MVE_MemAlloc(&_io_mem_buf, static_cast<unsigned int>(size));
     if (buf == NULL) {
         return NULL;
     }
 
-    return gMovieLibReadProc(_io_handle, buf, size) < 1 ? NULL : buf;
+    if (!gMovieLibReadProc(_io_handle, buf, size)) {
+        return NULL;
+    }
+    return buf;
 }
 
 // 0x4F4D40
 static void* _MVE_MemAlloc(STRUCT_6B3690* a1, unsigned int a2)
 {
-    void* ptr;
-
-    if (a1->field_4 >= a2) {
+    if (a1 == NULL || a2 == 0) {
+        return NULL;
+    }
+    if (a1->field_0 != NULL && a1->field_4 >= a2) {
         return a1->field_0;
     }
-
     if (gMovieLibMallocProc == NULL) {
         return NULL;
     }
+    // Keep the original +100 slack, but check the size arithmetic. The slack
+    // is never relied on for bounds: record limits are tracked explicitly.
+    if (a2 > 0xFFFFFFFFu - 100u) {
+        return NULL;
+    }
+    unsigned int allocSize = a2 + 100;
 
-    _MVE_MemFree(a1);
-
-    ptr = gMovieLibMallocProc(a2 + 100);
+    // Allocate before freeing the old buffer so a failure cannot leave a
+    // dangling pointer/capacity pair behind.
+    void* ptr = gMovieLibMallocProc(allocSize);
     if (ptr == NULL) {
         return NULL;
     }
 
-    _MVE_MemInit(a1, a2 + 100, ptr);
-
-    a1->field_8 = 1;
-
+    _MVE_MemInit(a1, allocSize, ptr);
     return a1->field_0;
 }
 
 // 0x4F4DA0
 static unsigned char* _ioNextRecord()
 {
-    unsigned char* buf;
-
-    buf = (unsigned char*)_ioRead((_io_next_hdr & 0xFFFF) + 4);
+    size_t payloadLen = _io_next_hdr & 0xFFFF;
+    unsigned char* buf = static_cast<unsigned char*>(_ioRead(static_cast<int>(payloadLen + 4)));
     if (buf == NULL) {
+        gMovieRecordStart = NULL;
+        gMovieRecordEnd = NULL;
         return NULL;
     }
 
-    _io_next_hdr = loadUInt32LE(buf + (_io_next_hdr & 0xFFFF));
+    _io_next_hdr = loadUInt32LE(buf + payloadLen);
+    gMovieRecordStart = buf;
+    gMovieRecordEnd = buf + payloadLen;
 
     return buf;
-}
-
-// 0x4F4DD0
-static void _sub_4F4DD()
-{
-    if (dword_51EE20) {
-        return;
-    }
-
-    // TODO: Incomplete.
-
-    dword_51EE20 = true;
-}
-
-// 0x4F4E20
-static int _MVE_rmHoldMovie()
-{
-    if (!_rm_hold) {
-        _MVE_sndPause();
-        _rm_hold = 1;
-    }
-    _syncWait();
-    return 0;
 }
 
 // 0x4F4E40
 static int _syncWait()
 {
-    int result;
-
-    result = 0;
-    if (_sync_active) {
-        if (((_sync_time + 1000 * compat_timeGetTime()) & 0x80000000) != 0) {
-            result = 1;
-            while (((_sync_time + 1000 * compat_timeGetTime()) & 0x80000000) != 0)
-                ;
-        }
-        _sync_time += _sync_wait_quanta;
+    if (!_sync_active) {
+        return 0;
     }
-
-    return result;
-}
-
-// 0x4F4EA0
-static void _MVE_sndPause()
-{
-    if (gMveSoundBuffer != -1) {
-        audioEngineSoundBufferStop(gMveSoundBuffer);
+    if (monotonicUs() >= _sync_deadline_us) {
+        _sync_deadline_us += _sync_wait_quanta;
+        return 0;
     }
+    bool reached = waitUntilUs(_sync_deadline_us);
+    if (reached) {
+        _sync_deadline_us += _sync_wait_quanta;
+    }
+    return 1;
 }
 
 // 0x4F4EC0
+//
+// Returns 0 when a frame was displayed, -1 at end-of-stream / abort / when
+// no movie is active, and another negative code for a malformed stream.
+// Every terminal result ends the movie, and a later call returns -1, so a
+// caller that only checks for -1 still terminates.
 int _MVE_rmStepMovie()
 {
-    int v0;
-    unsigned short* v1;
-    unsigned int v5;
-    int v6;
-    int v7;
-    int v8;
-    int v9;
-    int v10;
-    int v11;
-    int v12;
-    int v13;
-    unsigned short* v3;
-    unsigned short* v21;
-    int v18;
-    int v19;
-    int v20;
-    unsigned char* v14;
-
-    v0 = _rm_len;
-    v1 = (unsigned short*)_rm_p;
-
     if (!_rm_active) {
-        return -10;
+        return -1;
+    }
+
+    if (pollControl()) {
+        _MVE_rmEndMovie();
+        return -1;
     }
 
     if (_rm_hold) {
@@ -853,316 +918,347 @@ int _MVE_rmStepMovie()
         _rm_hold = 0;
     }
 
-LABEL_5:
-    v21 = NULL;
-    v3 = NULL;
-    if (!v1) {
-        v6 = -2;
+    // Resume position must lie inside the current record.
+    if (_rm_p == NULL || gMovieRecordStart == NULL || gMovieRecordEnd == NULL
+        || _rm_p < gMovieRecordStart || _rm_p > gMovieRecordEnd
+        || _rm_len < 0 || static_cast<size_t>(_rm_len) > static_cast<size_t>(gMovieRecordEnd - _rm_p)) {
         _MVE_rmEndMovie();
-        return v6;
+        return -2;
     }
 
-    while (1) {
-        v5 = loadUInt32LE((unsigned char*)v1 + v0);
-        v1 = (unsigned short*)((unsigned char*)v1 + v0 + 4);
-        v0 = v5 & 0xFFFF;
+    unsigned char* cursor = _rm_p + _rm_len;
+    unsigned char* codeMap = NULL;
+    unsigned char* codeMapEnd = NULL;
+    unsigned char* savedChunk = NULL;
+    int error = 0;
+    // Bound the work one step can do on a stream that never displays a
+    // frame or ends; legitimate frames use a handful of records.
+    int chunksRemaining = 1000000;
 
-        switch ((v5 >> 16) & 0xFF) {
-        case 0:
+    while (error == 0) {
+        if (--chunksRemaining < 0) {
+            error = -2;
+            break;
+        }
+        if (pollControl()) {
+            _MVE_rmEndMovie();
             return -1;
-        case 1:
-            v0 = 0;
-            v1 = (unsigned short*)_ioNextRecord();
-            goto LABEL_5;
-        case 2:
-            if (!_syncInit(v1[0], v1[2])) {
-                v6 = -3;
+        }
+        if (cursor < gMovieRecordStart || cursor > gMovieRecordEnd
+            || static_cast<size_t>(gMovieRecordEnd - cursor) < 4) {
+            error = -2;
+            break;
+        }
+
+        uint32_t header = loadUInt32LE(cursor);
+        size_t chunkLen = header & 0xFFFF;
+        int chunkType = (header >> 16) & 0xFF;
+        int chunkVersion = (header >> 24) & 0xFF;
+        unsigned char* payload = cursor + 4;
+        if (chunkLen > static_cast<size_t>(gMovieRecordEnd - payload)) {
+            error = -2;
+            break;
+        }
+        unsigned char* payloadEnd = payload + chunkLen;
+        cursor = payloadEnd;
+
+        switch (chunkType) {
+        case 0:
+            // End of stream.
+            _MVE_rmEndMovie();
+            return -1;
+        case 1: {
+            // Next record. Code map / saved chunk do not carry across.
+            unsigned char* record = _ioNextRecord();
+            if (record == NULL) {
+                error = -2;
                 break;
             }
+            cursor = record;
+            codeMap = NULL;
+            codeMapEnd = NULL;
+            savedChunk = NULL;
             continue;
-        case 3:
-            if ((v5 >> 24) < 1) {
-                v7 = 0;
-            } else {
-                v7 = (v1[1] & 0x04) >> 2;
+        }
+        case 2:
+            if (chunkLen < 6 || !_syncInit(chunkField16(payload, 0), chunkField16(payload, 2))) {
+                error = -3;
             }
-            v8 = loadUInt32LE((unsigned char*)v1 + 6);
-            if ((v5 >> 24) == 0) {
-                v8 &= 0xFFFF;
+            continue;
+        case 3: {
+            size_t minLen = chunkVersion >= 1 ? 10 : 8;
+            if (chunkLen < minLen) {
+                error = -4;
+                continue;
             }
+            int flags = chunkField16(payload, 1);
+            int compressed = chunkVersion >= 1 ? ((flags & 0x04) >> 2) : 0;
+            uint32_t bufferSize = chunkVersion >= 1
+                ? loadUInt32LE(payload + 6)
+                : loadUInt16LE(payload + 6);
+            if (bufferSize > 0x7FFFFFFFu
+                || !_MVE_sndConfigure(chunkField16(payload, 0), static_cast<int>(bufferSize),
+                       flags & 0x01, chunkField16(payload, 2), (flags & 0x02) >> 1, compressed)) {
+                error = -4;
+            }
+            continue;
+        }
+        case 4:
+            // Initialize / synchronize audio buffers.
+            _MVE_sndSync();
+            continue;
+        case 5: {
+            size_t minLen = chunkVersion >= 2 ? 8 : (chunkVersion >= 1 ? 6 : 4);
+            if (chunkLen < minLen) {
+                error = -5;
+                continue;
+            }
+            int blocksWide = chunkField16(payload, 0);
+            int blocksHigh = chunkField16(payload, 1);
+            int scale = chunkVersion >= 1 ? chunkField16(payload, 2) : 1;
+            int highColour = chunkVersion >= 2 ? chunkField16(payload, 3) : 0;
 
-            if (_MVE_sndConfigure(v1[0], v8, v1[1] & 0x01, v1[2], (v1[1] & 0x02) >> 1, v7)) {
+            // Reject unsupported formats explicitly instead of asserting or
+            // falling through to the 8-bit decoder with a doubled width.
+            if (highColour != 0 || scale != 1
+                || blocksWide < 1 || blocksWide > 255
+                || blocksHigh < 1 || blocksHigh > 255) {
+                error = -5;
+                continue;
+            }
+            int widthPx = 8 * blocksWide;
+            int heightPx = 8 * blocksHigh;
+            int fitWidth = (4 * widthPx / dword_51EBDC) & ~15;
+            int dx = _rm_dx < 0 ? 0 : _rm_dx;
+            int dy = _rm_dy < 0 ? 0 : _rm_dy;
+            if (_sf_ScreenWidth <= 0 || _sf_ScreenHeight <= 0
+                || fitWidth + dx > _sf_ScreenWidth
+                || heightPx + dy > _sf_ScreenHeight) {
+                error = -6;
+                continue;
+            }
+            if (!_nfConfig(blocksWide, blocksHigh, scale, highColour)) {
+                error = -5;
+            }
+            continue;
+        }
+        case 7: {
+            size_t minLen = chunkVersion >= 1 ? 6 : 4;
+            if (chunkLen < minLen) {
+                error = -6;
+                continue;
+            }
+            int paletteStart = chunkField16(payload, 0);
+            int paletteCount = chunkField16(payload, 1);
+            int fieldFlag = chunkVersion >= 1 ? chunkField16(payload, 2) : 0;
+            if (!paletteRangeValid(paletteStart, paletteCount)) {
+                error = -7;
                 continue;
             }
 
-            v6 = -4;
-            break;
-        case 4:
-            // initialize audio buffers
-            _MVE_sndSync();
-            continue;
-        case 5:
-            v9 = 0;
-            if ((v5 >> 24) >= 2) {
-                v9 = v1[3];
-            }
-
-            v10 = 1;
-            if ((v5 >> 24) >= 1) {
-                v10 = v1[2];
-            }
-
-            if (!_nfConfig(v1[0], v1[1], v10, v9)) {
-                v6 = -5;
-                break;
-            }
-
-            v11 = 4 * _mveBW / dword_51EBDC & 0xFFFFFFF0;
-            if (dword_6B4027) {
-                v11 >>= 1;
-            }
-
-            v12 = _rm_dx;
-            if (v12 < 0) {
-                v12 = 0;
-            }
-
-            if (v11 + v12 > _sf_ScreenWidth) {
-                v6 = -6;
-                break;
-            }
-
-            v13 = _rm_dy;
-            if (v13 < 0) {
-                v13 = 0;
-            }
-
-            if (_mveBH + v13 > _sf_ScreenHeight) {
-                v6 = -6;
-                break;
-            }
-
-            if (dword_6B4027 && !dword_6B3680) {
-                v6 = -6;
-                break;
-            }
-
-            continue;
-        case 7:
             ++_rm_FrameCount;
 
-            v18 = 0;
-            if ((v5 >> 24) >= 1) {
-                v18 = v1[2];
-            }
-
-            v19 = v1[1];
-            if (v19 == 0 || v21 || dword_6B3680) {
-                _SetPalette_1(v1[0], v19);
+            if (paletteCount == 0 || savedChunk != NULL || dword_6B3680) {
+                _SetPalette_1(paletteStart, paletteCount);
             } else {
-                _SetPalette_(v1[0], v19);
+                _SetPalette_(paletteStart, paletteCount);
             }
 
-            if (v21) {
-                _do_nothing_(_rm_dx, _rm_dy, v21);
-            } else if (!_sync_late || v1[1]) {
-                _sfShowFrame(_rm_dx, _rm_dy, v18);
+            if (savedChunk != NULL) {
+                // A saved-position chunk (type 14) suppresses display, as
+                // in the original code.
+            } else if (!_sync_late || paletteCount != 0) {
+                if (!_sfShowFrame(_rm_dx, _rm_dy, fieldFlag)) {
+                    error = -6;
+                    continue;
+                }
             } else {
                 _sync_FrameDropped = 1;
                 ++_rm_FrameDropCount;
             }
 
-            v20 = v1[1];
-            if (v20 && !v21 && !dword_6B3680) {
-                _SetPalette_1(v1[0], v20);
+            if (paletteCount != 0 && savedChunk == NULL && !dword_6B3680) {
+                _SetPalette_1(paletteStart, paletteCount);
             }
 
-            _rm_p = (unsigned char*)v1;
-            _rm_len = v0;
-
+            _rm_p = payload;
+            _rm_len = static_cast<int>(chunkLen);
             return 0;
+        }
         case 8:
-        case 9:
-            // push data to audio buffers?
-            if (v1[1] & _rm_track_bit) {
-                v14 = (unsigned char*)v1 + 6;
-                if ((v5 >> 16) != 8) {
-                    v14 = NULL;
-                }
-                _CallsSndBuff_Loc(v14, v1[2]);
-            }
-            continue;
-        case 10:
-            if (!dword_51EE0C) {
+        case 9: {
+            if (chunkLen < 6) {
+                error = -4;
                 continue;
             }
-
-            // TODO: Probably never reached.
-
+            int trackMask = chunkField16(payload, 1);
+            if (trackMask & _rm_track_bit) {
+                unsigned char* src = chunkType == 8 ? payload + 6 : NULL;
+                size_t srcAvail = chunkType == 8 ? chunkLen - 6 : 0;
+                if (!_CallsSndBuff_Loc(src, srcAvail, chunkField16(payload, 2))) {
+                    error = -4;
+                }
+            }
+            continue;
+        }
+        case 10:
+            // Ignored in the original implementation.
             continue;
         case 11:
-            // some kind of palette rotation
-            _palMakeSynthPalette(v1[0], v1[1], v1[2], v1[3], v1[4], v1[5]);
+            if (chunkLen < 12
+                || !_palMakeSynthPalette(chunkField16(payload, 0), chunkField16(payload, 1),
+                       chunkField16(payload, 2), chunkField16(payload, 3),
+                       chunkField16(payload, 4), chunkField16(payload, 5))) {
+                error = -7;
+            }
             continue;
         case 12:
-            // palette
-            _palLoadPalette((unsigned char*)v1 + 4, v1[0], v1[1]);
+            if (chunkLen < 4
+                || !_palLoadPalette(payload + 4, chunkLen - 4,
+                       chunkField16(payload, 0), chunkField16(payload, 1))) {
+                error = -7;
+            }
             continue;
         case 14:
-            // save current position
-            v21 = v1;
+            savedChunk = payload;
             continue;
         case 15:
-            // save current position
-            v3 = v1;
+            codeMap = payload;
+            codeMapEnd = payloadEnd;
             continue;
-        case 17:
-            // decode video chunk
-            if ((v5 >> 24) < 3) {
-                v6 = -8;
-                break;
+        case 17: {
+            if (chunkVersion < 3 || chunkLen < 14) {
+                error = -8;
+                continue;
+            }
+            int blockX = chunkField16(payload, 2);
+            int blockY = chunkField16(payload, 3);
+            int blockW = chunkField16(payload, 4);
+            int blockH = chunkField16(payload, 5);
+            int swap = chunkField16(payload, 6) & 0x01;
+
+            if (!gMovieConfigured || gMovieSdlSurface1 == NULL || gMovieSdlSurface2 == NULL
+                || codeMap == NULL || dword_6B4027 != 0
+                || blockW < 2 || (blockW & 1) != 0 || blockH < 1
+                || blockX < 0 || blockY < 0
+                || blockX > gMovieBlockWidth - blockW
+                || blockY > gMovieBlockHeight - blockH) {
+                error = -8;
+                continue;
             }
 
-            // swap movie surfaces
-            if (v1[6] & 0x01) {
+            if (swap) {
                 movieSwapSurfaces();
             }
-
-            if (dword_6B4027) {
-                if (dword_51EBD8) {
-                    v6 = -8;
-                    break;
-                }
-
-                // lock
-                if (!movieLockSurfaces()) {
-                    v6 = -12;
-                    break;
-                }
-
-                // TODO: Incomplete.
-                assert(false);
-                // _nfHPkDecomp(v3, v1[7], v1[2], v1[3], v1[4], v1[5]);
-
-                // unlock
-                movieUnlockSurfaces();
-                continue;
-            }
-
-            if ((dword_51EBD8 & 3) == 1) {
-                // lock
-                if (!movieLockSurfaces()) {
-                    v6 = -12;
-                    break;
-                }
-
-                // TODO: Incomplete.
-                assert(false);
-                // _nfPkDecompH(v3, v1[7], v1[2], v1[3], v1[4], v1[5]);
-
-                // unlock
-                movieUnlockSurfaces();
-                continue;
-            }
-
-            if ((dword_51EBD8 & 3) == 2) {
-                // lock
-                if (!movieLockSurfaces()) {
-                    v6 = -12;
-                    break;
-                }
-
-                // TODO: Incomplete.
-                assert(false);
-                // _nfPkDecompH(v3, v1[7], v1[2], v1[3], v1[4], v1[5]);
-
-                // unlock
-                movieUnlockSurfaces();
-                continue;
-            }
-
-            // lock
             if (!movieLockSurfaces()) {
-                v6 = -12;
-                break;
+                error = -12;
+                continue;
             }
-
-            _nfPkDecomp((unsigned char*)v3, (unsigned char*)&v1[7], v1[2], v1[3], v1[4], v1[5]);
-
-            // unlock
+            bool decoded = _nfPkDecomp(codeMap, codeMapEnd, payload + 14, payloadEnd,
+                blockX, blockY, blockW, blockH);
             movieUnlockSurfaces();
+            if (!decoded) {
+                error = -8;
+            }
             continue;
+        }
         default:
-            // unknown chunk
+            // Unknown chunk: skip its (bounds-checked) payload.
             continue;
         }
     }
 
     _MVE_rmEndMovie();
-    return v6;
+    return error != 0 ? error : -2;
 }
+
+// ---------------------------------------------------------------------------
+// Synchronization (64-bit monotonic deadlines, sleeping waits)
+// ---------------------------------------------------------------------------
 
 // 0x4F54F0
 static int _syncInit(int a1, int a2)
 {
-    int v2;
+    if (a1 <= 0 || a2 <= 0) {
+        return 0;
+    }
+    // Frame interval in microseconds; computed in 64-bit so the product of
+    // two file-controlled 16-bit values cannot overflow.
+    int64_t durationUs = static_cast<int64_t>(a1) * a2 + a2 / 2;
+    if (durationUs < 100 || durationUs > 2000000) {
+        return 0;
+    }
 
-    v2 = -((a2 >> 1) + a1 * a2);
-
-    if (_sync_active && _sync_wait_quanta == v2) {
+    if (_sync_active && _sync_wait_quanta == durationUs) {
         return 1;
     }
 
     _syncWait();
+    if (_rm_ctl_abort) {
+        return 0;
+    }
 
-    _sync_wait_quanta = v2;
-
-    _syncReset(v2);
-
+    _sync_wait_quanta = durationUs;
+    _syncReset(durationUs);
     return 1;
 }
 
 // 0x4F5540
-static void _syncReset(int a1)
+static void _syncReset(int64_t durationUs)
 {
     _sync_active = 1;
-    _sync_time = -1000 * compat_timeGetTime() + a1;
+    _sync_deadline_us = monotonicUs() + durationUs;
 }
 
 // 0x4F5570
 static int _MVE_sndConfigure(int a1, int a2, int a3, int a4, int a5, int a6)
 {
+    (void)a1;
+    // a3: stereo, a5: 16-bit samples, a6: compressed. Compressed MVE audio
+    // decodes to 16-bit samples, so that combination is required.
+    if ((a3 != 0 && a3 != 1) || (a5 != 0 && a5 != 1) || (a6 != 0 && a6 != 1)
+        || (a6 != 0 && a5 == 0)
+        || a2 <= 0 || a2 > 16 * 1024 * 1024
+        || a4 < 1000 || a4 > 192000) {
+        return 0;
+    }
+
+    int channels = a3 ? 2 : 1;
+    int bitsPerSample = a5 ? 16 : 8;
+    int frameSize = channels * (bitsPerSample / 8);
+    int64_t bufferBytes = (static_cast<int64_t>(a2) + a2 / 2) & ~static_cast<int64_t>(3);
+    bufferBytes -= bufferBytes % frameSize;
+    if (bufferBytes < frameSize || bufferBytes > 64 * 1024 * 1024) {
+        return 0;
+    }
+
     _MVE_sndReset();
 
+    int buffer = audioEngineCreateSoundBuffer(static_cast<unsigned int>(bufferBytes),
+        bitsPerSample, channels, a4);
+    if (buffer == -1) {
+        _snd_comp = 0;
+        dword_6B36A0 = 0;
+        _snd_buf = 0;
+        gMveBufferBytes = 0;
+        return 0;
+    }
+
+    gMveSoundBuffer = buffer;
     _snd_comp = a3;
     dword_6B36A0 = a5;
     _snd_buf = a6;
-
-    gMveBufferBytes = (a2 + (a2 >> 1)) & 0xFFFFFFFC;
-
+    gMveBufferBytes = static_cast<unsigned int>(bufferBytes);
     dword_6B3AE4 = 0;
     dword_6B3660 = 0;
-
-    gMveSoundBuffer = audioEngineCreateSoundBuffer(gMveBufferBytes, a5 < 1 ? 8 : 16, 2 - (a3 < 1), a4);
-    if (gMveSoundBuffer == -1) {
-        return 0;
-    }
+    dword_6B36A4 = 0;
+    _gSoundTimeBase = 0;
+    memset(dword_6B39E0, 0, sizeof(dword_6B39E0));
 
     audioEngineSoundBufferSetVolume(gMveSoundBuffer, gMovieLibVolume);
     audioEngineSoundBufferSetPan(gMveSoundBuffer, gMovieLibPan);
 
-    dword_6B36A4 = 0;
-
     return 1;
-}
-
-// 0x4F56C0
-static void _MVE_syncSync()
-{
-    if (_sync_active) {
-        while (((_sync_time + 1000 * compat_timeGetTime()) & 0x80000000) != 0) {
-        }
-    }
 }
 
 // 0x4F56F0
@@ -1173,488 +1269,512 @@ static void _MVE_sndReset()
         audioEngineSoundBufferRelease(gMveSoundBuffer);
         gMveSoundBuffer = -1;
     }
+    gMveBufferBytes = 0;
+    dword_6B36A4 = 0;
+    dword_6B3AE4 = 0;
+    dword_6B3660 = 0;
+}
+
+static int64_t ringMod(int64_t value, int64_t modulus)
+{
+    int64_t result = value % modulus;
+    return result < 0 ? result + modulus : result;
 }
 
 // 0x4F5720
 static void _MVE_sndSync()
 {
-    unsigned int dwCurrentPlayCursor;
-    unsigned int dwCurrentWriteCursor;
-    bool v10;
-    unsigned int dwStatus;
-    unsigned int v1;
-    bool v2;
-    int v3;
-    unsigned int v4;
-    bool v5;
-    bool v0;
-    unsigned int v6;
-    int v7;
-    int v8;
-    unsigned int v9;
-
-    v0 = false;
-
-    _sync_late = _syncWaitLevel(_sync_wait_quanta >> 2) > -_sync_wait_quanta >> 1 && !_sync_FrameDropped;
+    _sync_late = _syncWaitLevel(-_sync_wait_quanta / 4) > _sync_wait_quanta / 2
+        && !_sync_FrameDropped;
     _sync_FrameDropped = 0;
 
-    if (gMveSoundBuffer == -1) {
+    if (gMveSoundBuffer == -1 || gMveBufferBytes == 0) {
         return;
     }
+    if (dword_6B3660 < 0 || dword_6B3660 > 59 || dword_6B3AE4 < 0 || dword_6B3AE4 > 59) {
+        dword_6B3660 = 0;
+        dword_6B3AE4 = 0;
+    }
 
-    while (1) {
-        if (!audioEngineSoundBufferGetStatus(gMveSoundBuffer, &dwStatus)) {
+    const int64_t bufferBytes = gMveBufferBytes;
+    bool waited = false;
+    // Never hang waiting for a play cursor that cannot advance (paused or
+    // inactive device): give up after a bounded wait and stop the buffer so
+    // the next sync takes the not-playing path.
+    int64_t timeoutUs = monotonicUs() + 2000000;
+
+    while (true) {
+        if (pollControl()) {
             return;
         }
-
-        if (!audioEngineSoundBufferGetCurrentPosition(gMveSoundBuffer, &dwCurrentPlayCursor, &dwCurrentWriteCursor)) {
-            return;
+        if (monotonicUs() > timeoutUs) {
+            audioEngineSoundBufferStop(gMveSoundBuffer);
+            break;
         }
 
-        dwCurrentWriteCursor = dword_6B36A4;
+        unsigned int status = 0;
+        unsigned int playCursorRaw = 0;
+        unsigned int writeCursorRaw = 0;
+        if (!audioEngineSoundBufferGetStatus(gMveSoundBuffer, &status)
+            || !audioEngineSoundBufferGetCurrentPosition(gMveSoundBuffer, &playCursorRaw, &writeCursorRaw)) {
+            return;
+        }
+        if (playCursorRaw > gMveBufferBytes || dword_6B36A4 >= gMveBufferBytes) {
+            return;
+        }
+        int64_t playCursor = playCursorRaw;
+        int64_t writeCursor = dword_6B36A4;
+        int64_t ringValue = ringMod(dword_6B39E0[dword_6B3660], bufferBytes);
 
-        v1 = (gMveBufferBytes + dword_6B39E0[dword_6B3660] - _gSoundTimeBase)
-            % gMveBufferBytes;
-
-        if (dwCurrentPlayCursor <= dword_6B36A4) {
-            if (v1 < dwCurrentPlayCursor || v1 >= dword_6B36A4) {
-                v2 = false;
-            } else {
-                v2 = true;
-            }
+        int64_t v1 = ringMod(bufferBytes + ringValue - _gSoundTimeBase, bufferBytes);
+        bool v2;
+        if (playCursor <= writeCursor) {
+            v2 = !(v1 < playCursor || v1 >= writeCursor);
         } else {
-            if (v1 < dwCurrentPlayCursor && v1 >= dword_6B36A4) {
-                v2 = false;
-            } else {
-                v2 = true;
-            }
+            v2 = !(v1 < playCursor && v1 >= writeCursor);
         }
 
-        if (!v2 || !(dwStatus & AUDIO_ENGINE_SOUND_BUFFER_STATUS_PLAYING)) {
-            if (v0) {
-                _syncReset(_sync_wait_quanta + (_sync_wait_quanta >> 2));
+        if (!v2 || !(status & AUDIO_ENGINE_SOUND_BUFFER_STATUS_PLAYING)) {
+            if (waited) {
+                _syncReset(_sync_wait_quanta + _sync_wait_quanta / 4);
             }
 
-            v3 = dword_6B39E0[dword_6B3660];
-
-            if (!(dwStatus & AUDIO_ENGINE_SOUND_BUFFER_STATUS_PLAYING)) {
-                v4 = (gMveBufferBytes + v3) % gMveBufferBytes;
-
-                if (dwCurrentWriteCursor >= dwCurrentPlayCursor) {
-                    if (v4 >= dwCurrentPlayCursor && v4 < dwCurrentWriteCursor) {
-                        v5 = true;
-                    } else {
-                        v5 = false;
-                    }
-                } else if (v4 >= dwCurrentPlayCursor || v4 < dwCurrentWriteCursor) {
-                    v5 = true;
+            if (!(status & AUDIO_ENGINE_SOUND_BUFFER_STATUS_PLAYING)) {
+                int64_t v4 = ringMod(bufferBytes + ringValue, bufferBytes);
+                bool v5;
+                if (writeCursor >= playCursor) {
+                    v5 = v4 >= playCursor && v4 < writeCursor;
                 } else {
-                    v5 = false;
+                    v5 = v4 >= playCursor || v4 < writeCursor;
                 }
-
                 if (v5) {
-                    if (!audioEngineSoundBufferSetCurrentPosition(gMveSoundBuffer, v4)) {
+                    if (!audioEngineSoundBufferSetCurrentPosition(gMveSoundBuffer,
+                            static_cast<unsigned int>(v4))) {
                         return;
                     }
-
                     if (!audioEngineSoundBufferPlay(gMveSoundBuffer, 1)) {
                         return;
                     }
                 }
-
                 break;
             }
 
-            v6 = (gMveBufferBytes + _gSoundTimeBase + v3) % gMveBufferBytes;
-            v7 = dwCurrentWriteCursor - dwCurrentPlayCursor;
-
-            if (((dwCurrentWriteCursor - dwCurrentPlayCursor) & 0x80000000) != 0) {
-                v7 += gMveBufferBytes;
+            int64_t v6 = ringMod(bufferBytes + _gSoundTimeBase + ringValue, bufferBytes);
+            int64_t v7 = writeCursor - playCursor;
+            if (v7 < 0) {
+                v7 += bufferBytes;
             }
-
-            v8 = gMveBufferBytes - v7 - 1;
-            // NOTE: Original code uses signed comparison.
-            if ((int)gMveBufferBytes / 2 < v8) {
-                v8 = gMveBufferBytes >> 1;
+            int64_t v8 = bufferBytes - v7 - 1;
+            if (bufferBytes / 2 < v8) {
+                v8 = bufferBytes / 2;
             }
-
-            v9 = (gMveBufferBytes + dwCurrentPlayCursor - v8) % gMveBufferBytes;
-
-            dwCurrentPlayCursor = v9;
-
-            if (dwCurrentWriteCursor >= v9) {
-                if (v6 < dwCurrentPlayCursor || v6 >= dwCurrentWriteCursor) {
-                    v10 = false;
-                } else {
-                    v10 = true;
-                }
+            int64_t v9 = ringMod(bufferBytes + playCursor - v8, bufferBytes);
+            bool v10;
+            if (writeCursor >= v9) {
+                v10 = !(v6 < v9 || v6 >= writeCursor);
             } else {
-                if (v6 >= v9 || v6 < dwCurrentWriteCursor) {
-                    v10 = true;
-                } else {
-                    v10 = false;
-                }
+                v10 = v6 >= v9 || v6 < writeCursor;
             }
-
             if (!v10) {
                 audioEngineSoundBufferStop(gMveSoundBuffer);
             }
-
             break;
         }
-        v0 = true;
+
+        waited = true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
 
     if (dword_6B3660 != dword_6B3AE4) {
-        if (dword_6B3660 == 59) {
-            dword_6B3660 = 0;
-        } else {
-            ++dword_6B3660;
-        }
+        dword_6B3660 = dword_6B3660 == 59 ? 0 : dword_6B3660 + 1;
     }
 }
 
 // 0x4F59B0
-static int _syncWaitLevel(int a1)
+static int _syncWaitLevel(int64_t offsetUs)
 {
-    int v2;
-    int result;
-
     if (!_sync_active) {
         return 0;
     }
-
-    v2 = _sync_time + a1;
-    do {
-        result = v2 + 1000 * compat_timeGetTime();
-    } while (result < 0);
-
-    _sync_time += _sync_wait_quanta;
-
-    return result;
+    int64_t levelUs = _sync_deadline_us + offsetUs;
+    waitUntilUs(levelUs);
+    int64_t result = monotonicUs() - levelUs;
+    _sync_deadline_us += _sync_wait_quanta;
+    if (result < 0) {
+        result = 0;
+    }
+    if (result > 0x7FFFFFFF) {
+        result = 0x7FFFFFFF;
+    }
+    return static_cast<int>(result);
 }
 
-// 0x4F5A00
-static void _CallsSndBuff_Loc(unsigned char* a1, int a2)
-{
-    int v2;
-    int v3;
-    int v5;
-    unsigned int dwCurrentPlayCursor;
-    unsigned int dwCurrentWriteCursor;
-    void* lpvAudioPtr1;
-    unsigned int dwAudioBytes1;
-    void* lpvAudioPtr2;
-    unsigned int dwAudioBytes2;
+// ---------------------------------------------------------------------------
+// Movie audio data
+// ---------------------------------------------------------------------------
 
+// 0x4F5A00
+//
+// Queues `a2` output bytes. `srcAvail` is the number of source bytes actually
+// present in the chunk; a declared length that needs more is malformed.
+// Returns false only for malformed data / inconsistent lock results; audio
+// that cannot be queued right now (no buffer, ring full, lock failure) is
+// dropped, as in the original code.
+static bool _CallsSndBuff_Loc(unsigned char* a1, size_t srcAvail, int a2)
+{
+    if (a2 < 0) {
+        return false;
+    }
     _gSoundTimeBase = a2;
 
-    if (gMveSoundBuffer == -1) {
-        return;
+    size_t needed;
+    if (a1 == NULL) {
+        needed = 0;
+    } else if (!_snd_buf) {
+        needed = static_cast<size_t>(a2);
+    } else if (!_snd_comp) {
+        if (a2 < 2 || (a2 & 1) != 0) {
+            return false;
+        }
+        needed = 2 + static_cast<size_t>(a2 - 2) / 2;
+    } else {
+        if (a2 < 4 || (a2 & 3) != 0) {
+            return false;
+        }
+        needed = 4 + static_cast<size_t>(a2 - 4) / 2;
+    }
+    if (srcAvail < needed) {
+        return false;
+    }
+    if (a2 == 0) {
+        return true;
     }
 
-    v5 = 60;
-    if (dword_6B3660) {
-        v5 = dword_6B3660;
+    int frameSize = (dword_6B36A0 ? 2 : 1) * (_snd_comp ? 2 : 1);
+    if (a2 % frameSize != 0) {
+        return false;
+    }
+    if (gMveSoundBuffer == -1 || gMveBufferBytes == 0) {
+        return true;
+    }
+    if (static_cast<unsigned int>(a2) > gMveBufferBytes) {
+        return false;
+    }
+    if (dword_6B3660 < 0 || dword_6B3660 > 59 || dword_6B3AE4 < 0 || dword_6B3AE4 > 59) {
+        dword_6B3660 = 0;
+        dword_6B3AE4 = 0;
     }
 
-    if (dword_6B3AE4 - v5 == -1) {
-        return;
+    int ringLimit = dword_6B3660 != 0 ? dword_6B3660 : 60;
+    if (dword_6B3AE4 - ringLimit == -1) {
+        return true;
     }
 
-    if (!audioEngineSoundBufferGetCurrentPosition(gMveSoundBuffer, &dwCurrentPlayCursor, &dwCurrentWriteCursor)) {
-        return;
+    // Decode into a bounce buffer first: a circular-buffer wrap can leave a
+    // first segment smaller than the compressed header, and the destination
+    // segments may be unaligned. Neither matters when copying out of here.
+    std::vector<unsigned char> bounce(static_cast<size_t>(a2));
+    if (!_MVE_sndAdd(bounce.data(), a1, srcAvail, a2)) {
+        return false;
     }
 
-    dwCurrentWriteCursor = dword_6B36A4;
-
-    if (!audioEngineSoundBufferLock(gMveSoundBuffer, dword_6B36A4, a2, &lpvAudioPtr1, &dwAudioBytes1, &lpvAudioPtr2, &dwAudioBytes2, 0)) {
-        return;
+    unsigned int playCursor = 0;
+    unsigned int writeCursorRaw = 0;
+    if (!audioEngineSoundBufferGetCurrentPosition(gMveSoundBuffer, &playCursor, &writeCursorRaw)) {
+        return true;
     }
-
-    v2 = 0;
-    v3 = 1;
-    if (dwAudioBytes1 != 0) {
-        v2 = _MVE_sndAdd((unsigned char*)lpvAudioPtr1, &a1, dwAudioBytes1, 0, 1);
-        v3 = 0;
-        dword_6B36A4 += dwAudioBytes1;
-    }
-
-    if (dwAudioBytes2 != 0) {
-        _MVE_sndAdd((unsigned char*)lpvAudioPtr2, &a1, dwAudioBytes2, v2, v3);
-        dword_6B36A4 = dwAudioBytes2;
-    }
-
-    if (dword_6B36A4 == gMveBufferBytes) {
+    if (dword_6B36A4 >= gMveBufferBytes) {
         dword_6B36A4 = 0;
     }
+    unsigned int writeCursor = dword_6B36A4;
 
-    audioEngineSoundBufferUnlock(gMveSoundBuffer, lpvAudioPtr1, dwAudioBytes1, lpvAudioPtr2, dwAudioBytes2);
-
-    dword_6B39E0[dword_6B3AE4] = dwCurrentWriteCursor;
-
-    if (dword_6B3AE4 == 59) {
-        dword_6B3AE4 = 0;
-    } else {
-        ++dword_6B3AE4;
+    void* audioPtr1 = NULL;
+    void* audioPtr2 = NULL;
+    unsigned int audioBytes1 = 0;
+    unsigned int audioBytes2 = 0;
+    if (!audioEngineSoundBufferLock(gMveSoundBuffer, writeCursor,
+            static_cast<unsigned int>(a2), &audioPtr1, &audioBytes1,
+            &audioPtr2, &audioBytes2, 0)) {
+        return true;
     }
+
+    bool segmentsValid = audioBytes1 <= static_cast<unsigned int>(a2)
+        && audioBytes2 == static_cast<unsigned int>(a2) - audioBytes1
+        && (audioBytes1 == 0 || audioPtr1 != NULL)
+        && (audioBytes2 == 0 || audioPtr2 != NULL);
+    if (segmentsValid) {
+        if (audioBytes1 != 0) {
+            memcpy(audioPtr1, bounce.data(), audioBytes1);
+        }
+        if (audioBytes2 != 0) {
+            memcpy(audioPtr2, bounce.data() + audioBytes1, audioBytes2);
+        }
+    }
+    audioEngineSoundBufferUnlock(gMveSoundBuffer, audioPtr1, audioBytes1, audioPtr2, audioBytes2);
+    if (!segmentsValid) {
+        return false;
+    }
+
+    dword_6B36A4 = static_cast<unsigned int>(
+        (static_cast<uint64_t>(writeCursor) + static_cast<unsigned int>(a2)) % gMveBufferBytes);
+    dword_6B39E0[dword_6B3AE4] = static_cast<int>(writeCursor);
+    dword_6B3AE4 = dword_6B3AE4 == 59 ? 0 : dword_6B3AE4 + 1;
+    return true;
 }
 
 // 0x4F5B70
-static int _MVE_sndAdd(unsigned char* dest, unsigned char** src_ptr, int a3, int a4, int a5)
+static bool _MVE_sndAdd(unsigned char* dest, unsigned char* src, size_t srcAvail, int outBytes)
 {
-    unsigned char* src;
-    int v9;
-    unsigned short* v10;
-    int v11;
-    int result;
-
-    int v12;
-    unsigned short* v13;
-    int v14;
-
-    src = *src_ptr;
-
-    if (*src_ptr == NULL) {
-        memset(dest, dword_6B36A0 < 1 ? 0x80 : 0, a3);
-        *src_ptr = NULL;
-        return a4;
+    if (dest == NULL || outBytes < 0) {
+        return false;
+    }
+    if (outBytes == 0) {
+        return true;
+    }
+    if (src == NULL) {
+        memset(dest, dword_6B36A0 < 1 ? 0x80 : 0, static_cast<size_t>(outBytes));
+        return true;
     }
 
     if (!_snd_buf) {
-        memcpy(dest, src_ptr, a3);
-        *src_ptr += a3;
-        return a4;
+        if (srcAvail < static_cast<size_t>(outBytes)) {
+            return false;
+        }
+        memcpy(dest, src, static_cast<size_t>(outBytes));
+        return true;
     }
 
     if (!_snd_comp) {
-        if (a5) {
-            v9 = *(unsigned short*)src;
-            src += 2;
-
-            *(unsigned short*)dest = v9;
-            v10 = (unsigned short*)(dest + 2);
-            v11 = a3 - 2;
-        } else {
-            v9 = a4;
-            v10 = (unsigned short*)dest;
-            v11 = a3;
+        if (outBytes < 2 || (outBytes & 1) != 0
+            || srcAvail < 2 + static_cast<size_t>(outBytes - 2) / 2) {
+            return false;
         }
-
-        result = _MVE_sndDecompM16(v10, src, v11 >> 1, v9);
-        *src_ptr = src + (v11 >> 1);
-        return result;
+        uint16_t initial = loadUInt16LE(src);
+        storeUInt16LE(dest, initial);
+        _MVE_sndDecompM16(dest + 2, src + 2, (outBytes - 2) / 2, initial);
+        return true;
     }
 
-    if (a5) {
-        v12 = loadUInt32LE(src);
-        src += 4;
-
-        *(unsigned int*)dest = v12;
-        v13 = (unsigned short*)(dest + 4);
-        v14 = a3 - 4;
-    } else {
-        v13 = (unsigned short*)dest;
-        v14 = a3;
-        v12 = a4;
+    if (outBytes < 4 || (outBytes & 3) != 0
+        || srcAvail < 4 + static_cast<size_t>(outBytes - 4) / 2) {
+        return false;
     }
-
-    result = _MVE_sndDecompS16(v13, src, v14 >> 2, v12);
-    *src_ptr = src + (v14 >> 1);
-
-    return result;
+    uint32_t initial = loadUInt32LE(src);
+    storeUInt32LE(dest, initial);
+    _MVE_sndDecompS16(dest + 4, src + 4, (outBytes - 4) / 4, static_cast<int>(initial));
+    return true;
 }
 
 // 0x4F5CA0
 static void _MVE_sndResume()
 {
+    if (gMveSoundBuffer != -1) {
+        audioEngineSoundBufferPlay(gMveSoundBuffer, 1);
+    }
 }
 
+// ---------------------------------------------------------------------------
+// Video configuration and surfaces
+// ---------------------------------------------------------------------------
+
 // 0x4F5CB0
+//
+// Transactional: the new surfaces are built first and only replace the old
+// ones on success, so a failure cannot leave a half-installed configuration.
+// High-colour (a4) and scaled (a3 != 1) formats have no decoder and are
+// rejected explicitly.
 static int _nfConfig(int a1, int a2, int a3, int a4)
 {
-    if (gMovieSdlSurface1 != NULL) {
-        SDL_FreeSurface(gMovieSdlSurface1);
-        gMovieSdlSurface1 = NULL;
+    if (a4 != 0 || a3 != 1 || a1 < 1 || a1 > 255 || a2 < 1 || a2 > 255) {
+        return 0;
     }
-
-    if (gMovieSdlSurface2 != NULL) {
-        SDL_FreeSurface(gMovieSdlSurface2);
-        gMovieSdlSurface2 = NULL;
+    int width = 8 * a1;
+    int height = 8 * a2;
+    size_t frameBytes = static_cast<size_t>(width) * static_cast<size_t>(height);
+    if (frameBytes > 16 * 1024 * 1024) {
+        return 0;
     }
+    // Motion-copy offsets reach about +/-128 rows; pad both sides of the
+    // frame by that much (plus a block) at the actual stride. The memory is
+    // zeroed so copies that reference outside the frame are deterministic.
+    size_t padding = static_cast<size_t>(128) * static_cast<size_t>(width) + 256;
+    size_t allocBytes = frameBytes + 2 * padding;
 
-    if (gMovieFrameMemory1 != NULL) {
-        free(gMovieFrameMemory1);
-        gMovieFrameMemory1 = NULL;
+    unsigned char* memory1 = static_cast<unsigned char*>(calloc(1, allocBytes));
+    if (memory1 == NULL) {
+        return 0;
     }
-
-    if (gMovieFrameMemory2 != NULL) {
-        free(gMovieFrameMemory2);
-        gMovieFrameMemory2 = NULL;
+    SDL_Surface* surface1 = SDL_CreateRGBSurfaceFrom(memory1 + padding,
+        width, height, 8, width, 0, 0, 0, 0);
+    if (surface1 == NULL) {
+        free(memory1);
+        return 0;
     }
-
-    byte_6B400D = a1;
-    byte_6B400C = a2;
-    byte_6B4016 = a3;
-    _mveBW = 8 * a1;
-    _mveBH = 8 * a2 * a3;
-
-    if (dword_51EBD8) {
-        _mveBH >>= 1;
+    unsigned char* memory2 = static_cast<unsigned char*>(calloc(1, allocBytes));
+    if (memory2 == NULL) {
+        SDL_FreeSurface(surface1);
+        free(memory1);
+        return 0;
     }
-
-    int depth;
-    int rmask;
-    int gmask;
-    int bmask;
-    if (a4) {
-        depth = 16;
-        rmask = 0x7C00;
-        gmask = 0x3E0;
-        bmask = 0x1F;
-    } else {
-        depth = 8;
-        rmask = 0;
-        gmask = 0;
-        bmask = 0;
-    }
-
-    const int pitch = _mveBW * (a4 ? 2 : 1);
-    const size_t frameBytes = static_cast<size_t>(pitch) * _mveBH + 2 * gMovieFramePadding;
-
-    gMovieFrameMemory1 = (unsigned char*)malloc(frameBytes);
-    if (gMovieFrameMemory1 == NULL) {
+    SDL_Surface* surface2 = SDL_CreateRGBSurfaceFrom(memory2 + padding,
+        width, height, 8, width, 0, 0, 0, 0);
+    if (surface2 == NULL) {
+        SDL_FreeSurface(surface1);
+        free(memory1);
+        free(memory2);
         return 0;
     }
 
-    gMovieSdlSurface1 = SDL_CreateRGBSurfaceFrom(gMovieFrameMemory1 + gMovieFramePadding, _mveBW, _mveBH, depth, pitch, rmask, gmask, bmask, 0);
-    if (gMovieSdlSurface1 == NULL) {
-        return 0;
-    }
+    _nfRelease();
 
-    gMovieFrameMemory2 = (unsigned char*)malloc(frameBytes);
-    if (gMovieFrameMemory2 == NULL) {
-        return 0;
-    }
+    gMovieFrameMemory1 = memory1;
+    gMovieFrameMemory2 = memory2;
+    gMovieSdlSurface1 = surface1;
+    gMovieSdlSurface2 = surface2;
+    gMovieFramePadding = padding;
+    gMovieFrameBytes = frameBytes;
+    gMovieBlockWidth = a1;
+    gMovieBlockHeight = a2;
+    gMovieConfigured = true;
 
-    gMovieSdlSurface2 = SDL_CreateRGBSurfaceFrom(gMovieFrameMemory2 + gMovieFramePadding, _mveBW, _mveBH, depth, pitch, rmask, gmask, bmask, 0);
-    if (gMovieSdlSurface2 == NULL) {
-        return 0;
-    }
-
-    dword_6B4027 = a4;
-    dword_6B402B = a3 * _mveBW - 8;
-
-    if (a4) {
-        _mveBW *= 2;
-        dword_6B402B *= 2;
-    }
-
-    dword_6B3D00 = 8 * a3 * _mveBW;
-    dword_6B3CEC = 7 * a3 * _mveBW;
+    byte_6B400D = static_cast<unsigned char>(a1);
+    byte_6B400C = static_cast<unsigned char>(a2);
+    byte_6B4016 = static_cast<unsigned char>(a3);
+    _mveBW = width;
+    _mveBH = height;
+    dword_6B4027 = 0;
+    dword_6B402B = width - 8;
+    dword_6B3D00 = 8 * width;
+    dword_6B3CEC = 7 * width;
+    dword_6B401B = 0;
+    dword_6B401F = 0;
+    dword_6B4017 = width;
+    dword_6B4023 = height;
+    gMovieDirectDrawSurfaceBuffer1 = NULL;
+    gMovieDirectDrawSurfaceBuffer2 = NULL;
 
     _nfPkConfig();
-
     return 1;
 }
 
 // 0x4F5E60
+//
+// All-or-nothing: both surfaces must exist and lock, and the locked pixels
+// must be the frame memory we allocated (expected pitch/dimensions), or
+// nothing is left locked.
 static bool movieLockSurfaces()
 {
-    if (gMovieSdlSurface1 != NULL && gMovieSdlSurface2 != NULL) {
-        if (SDL_LockSurface(gMovieSdlSurface1) != 0) {
-            return false;
-        }
-
-        gMovieDirectDrawSurfaceBuffer1 = (unsigned char*)gMovieSdlSurface1->pixels;
-
-        if (SDL_LockSurface(gMovieSdlSurface2) != 0) {
-            return false;
-        }
-
-        gMovieDirectDrawSurfaceBuffer2 = (unsigned char*)gMovieSdlSurface2->pixels;
+    if (gMovieSurfacesLocked) {
+        return true;
+    }
+    if (!gMovieConfigured || gMovieSdlSurface1 == NULL || gMovieSdlSurface2 == NULL
+        || gMovieFrameMemory1 == NULL || gMovieFrameMemory2 == NULL) {
+        return false;
+    }
+    if (SDL_LockSurface(gMovieSdlSurface1) != 0) {
+        return false;
+    }
+    if (SDL_LockSurface(gMovieSdlSurface2) != 0) {
+        SDL_UnlockSurface(gMovieSdlSurface1);
+        return false;
     }
 
+    unsigned char* buffer1 = static_cast<unsigned char*>(gMovieSdlSurface1->pixels);
+    unsigned char* buffer2 = static_cast<unsigned char*>(gMovieSdlSurface2->pixels);
+    bool valid = buffer1 != NULL && buffer2 != NULL
+        && gMovieSdlSurface1->pitch == _mveBW && gMovieSdlSurface2->pitch == _mveBW
+        && gMovieSdlSurface1->w == _mveBW && gMovieSdlSurface2->w == _mveBW
+        && gMovieSdlSurface1->h == _mveBH && gMovieSdlSurface2->h == _mveBH
+        && (buffer1 == gMovieFrameMemory1 + gMovieFramePadding
+            || buffer1 == gMovieFrameMemory2 + gMovieFramePadding)
+        && (buffer2 == gMovieFrameMemory1 + gMovieFramePadding
+            || buffer2 == gMovieFrameMemory2 + gMovieFramePadding)
+        && buffer1 != buffer2;
+    if (!valid) {
+        SDL_UnlockSurface(gMovieSdlSurface2);
+        SDL_UnlockSurface(gMovieSdlSurface1);
+        return false;
+    }
+
+    gMovieDirectDrawSurfaceBuffer1 = buffer1;
+    gMovieDirectDrawSurfaceBuffer2 = buffer2;
+    gMovieSurfacesLocked = true;
     return true;
 }
 
 // 0x4F5EF0
 static void movieUnlockSurfaces()
 {
-    SDL_UnlockSurface(gMovieSdlSurface1);
-    SDL_UnlockSurface(gMovieSdlSurface2);
+    if (!gMovieSurfacesLocked) {
+        return;
+    }
+    gMovieSurfacesLocked = false;
+    if (gMovieSdlSurface2 != NULL) {
+        SDL_UnlockSurface(gMovieSdlSurface2);
+    }
+    if (gMovieSdlSurface1 != NULL) {
+        SDL_UnlockSurface(gMovieSdlSurface1);
+    }
+    gMovieDirectDrawSurfaceBuffer1 = NULL;
+    gMovieDirectDrawSurfaceBuffer2 = NULL;
 }
 
 // 0x4F5F20
 static void movieSwapSurfaces()
 {
-    SDL_Surface* tmp = gMovieSdlSurface2;
+    if (gMovieSurfacesLocked) {
+        return;
+    }
+    SDL_Surface* tmpSurface = gMovieSdlSurface2;
     gMovieSdlSurface2 = gMovieSdlSurface1;
-    gMovieSdlSurface1 = tmp;
+    gMovieSdlSurface1 = tmpSurface;
+    unsigned char* tmpMemory = gMovieFrameMemory2;
+    gMovieFrameMemory2 = gMovieFrameMemory1;
+    gMovieFrameMemory1 = tmpMemory;
 }
 
 // 0x4F5F40
-static void _sfShowFrame(int a1, int a2, int a3)
+static bool _sfShowFrame(int a1, int a2, int a3)
 {
-    int v3;
-    int v4;
-    int v5;
-    int v6;
-    int v7;
+    // Field display (a3) was never implemented; report it as unsupported
+    // instead of silently dropping every frame.
+    if (a3 != 0 || !gMovieConfigured || gMovieSdlSurface1 == NULL
+        || _mveBW <= 0 || _mveBH <= 0
+        || (dword_51EBDC != 3 && dword_51EBDC != 4)) {
+        return false;
+    }
 
-    v4 = ((4 * _mveBW / dword_51EBDC - 12) & 0xFFFFFFF0) + 12;
-
+    int64_t rawWidth = 4LL * _mveBW / dword_51EBDC - 12;
+    int v4 = rawWidth <= 0 ? _mveBW : static_cast<int>((rawWidth & ~static_cast<int64_t>(15)) + 12);
     dword_6B3CF8 = _mveBW - dword_51EBDC * (v4 >> 2);
 
-    v3 = a1;
+    int v3 = a1;
     if (a1 < 0) {
-        if (dword_6B4027) {
-            v3 = (_sf_ScreenWidth - (v4 >> 1)) >> 1;
-        } else {
-            v3 = (_sf_ScreenWidth - v4) >> 1;
-        }
+        v3 = (_sf_ScreenWidth - v4) >> 1;
     }
 
-    if (dword_6B4027) {
-        v3 *= 2;
+    int v5 = a2;
+    if (a2 < 0) {
+        v5 = (_sf_ScreenHeight - _mveBH) >> 1;
     }
 
-    v5 = a2;
-    if (a2 >= 0) {
-        v6 = _mveBH;
+    int v7 = v3 & ~3;
+    if (dword_51EBDC == 4) {
+        _sf_ShowFrame(gMovieSdlSurface1, _mveBW, _mveBH, dword_6B401B, dword_6B401F, dword_6B4017, dword_6B4023, v7, v5);
     } else {
-        v6 = _mveBH;
-        if (dword_51EBD8 & 4) {
-            v5 = (_sf_ScreenHeight - 2 * _mveBH) >> 1;
-        } else {
-            v5 = (_sf_ScreenHeight - _mveBH) >> 1;
-        }
+        _sf_ShowFrame(gMovieSdlSurface1, _mveBW, _mveBH, 0, dword_6B401F, v4, dword_6B4023, v7, v5);
     }
-
-    v7 = v3 & 0xFFFFFFFC;
-    if (dword_51EBD8 & 4) {
-        v5 >>= 1;
-    }
-
-    if (a3) {
-        // TODO: Incomplete.
-        // _mve_ShowFrameField(off_6B4033, _mveBW, v6, dword_6B401B, dword_6B401F, dword_6B4017, dword_6B4023, v7, v5, a3);
-    } else if (dword_51EBDC == 4) {
-        _sf_ShowFrame(gMovieSdlSurface1, _mveBW, v6, dword_6B401B, dword_6B401F, dword_6B4017, dword_6B4023, v7, v5);
-    } else {
-        _sf_ShowFrame(gMovieSdlSurface1, _mveBW, v6, 0, dword_6B401F, ((4 * _mveBW / dword_51EBDC - 12) & 0xFFFFFFF0) + 12, dword_6B4023, v7, v5);
-    }
+    return true;
 }
 
-// 0x4F6080
-static void _do_nothing_(int a1, int a2, unsigned short* a3)
-{
-}
+// ---------------------------------------------------------------------------
+// Palette
+// ---------------------------------------------------------------------------
 
 // 0x4F6090
 static void _SetPalette_1(int a1, int a2)
 {
-    if (!dword_6B4027) {
+    if (!dword_6B4027 && _pal_SetPalette != NULL && paletteRangeValid(a1, a2)) {
         _pal_SetPalette(_pal_tbl, a1, a2);
     }
 }
@@ -1662,55 +1782,80 @@ static void _SetPalette_1(int a1, int a2)
 // 0x4F60C0
 static void _SetPalette_(int a1, int a2)
 {
-    if (!dword_6B4027) {
+    if (!dword_6B4027 && _pal_SetPalette != NULL && paletteRangeValid(a1, a2)) {
         _pal_SetPalette(_palette_entries1, a1, a2);
     }
 }
 
 // 0x4F60F0
-static void _palMakeSynthPalette(int a1, int a2, int a3, int a4, int a5, int a6)
+//
+// Two gradients. Only the final step of each outer loop is observable (every
+// step rewrites the same entries), so this computes that directly; a step
+// count of 1 yields 0 instead of dividing by zero.
+static bool _palMakeSynthPalette(int a1, int a2, int a3, int a4, int a5, int a6)
 {
-    int i;
-    int j;
-
-    for (i = 0; i < a2; i++) {
-        for (j = 0; j < a3; j++) {
-            _pal_tbl[3 * a1 + 3 * j] = (63 * i) / (a2 - 1);
-            _pal_tbl[3 * a1 + 3 * j + 1] = 0;
-            _pal_tbl[3 * a1 + 3 * j + 2] = 5 * ((63 * j) / (a3 - 1)) / 8;
-        }
+    if (a2 < 1 || a5 < 1
+        || !paletteRangeValid(a1, a3) || a3 < 1
+        || !paletteRangeValid(a4, a6) || a6 < 1) {
+        return false;
     }
 
-    for (i = 0; i < a5; i++) {
-        for (j = 0; j < a6; j++) {
-            _pal_tbl[3 * a4 + 3 * j] = 0;
-            _pal_tbl[3 * a4 + 3 * j + 1] = (63 * i) / (a5 - 1);
-            _pal_tbl[3 * a1 + 3 * j + 2] = 5 * ((63 * j) / (a6 - 1)) / 8;
-        }
+    int red = a2 > 1 ? 63 : 0;
+    for (int j = 0; j < a3; j++) {
+        int blue = a3 > 1 ? 5 * ((63 * j) / (a3 - 1)) / 8 : 0;
+        _pal_tbl[3 * a1 + 3 * j] = static_cast<unsigned char>(red);
+        _pal_tbl[3 * a1 + 3 * j + 1] = 0;
+        _pal_tbl[3 * a1 + 3 * j + 2] = static_cast<unsigned char>(blue);
     }
+
+    int green = a5 > 1 ? 63 : 0;
+    for (int j = 0; j < a6; j++) {
+        int blue = a6 > 1 ? 5 * ((63 * j) / (a6 - 1)) / 8 : 0;
+        _pal_tbl[3 * a4 + 3 * j] = 0;
+        _pal_tbl[3 * a4 + 3 * j + 1] = static_cast<unsigned char>(green);
+        // The original code wrote this blue component at a1 instead of a4.
+        _pal_tbl[3 * a4 + 3 * j + 2] = static_cast<unsigned char>(blue);
+    }
+    return true;
 }
 
 // 0x4F6210
-static void _palLoadPalette(unsigned char* palette, int a2, int a3)
+static bool _palLoadPalette(unsigned char* palette, size_t paletteAvail, int a2, int a3)
 {
-    memcpy(_pal_tbl + 3 * a2, palette, 3 * a3);
+    if (palette == NULL || !paletteRangeValid(a2, a3)
+        || paletteAvail < static_cast<size_t>(3 * a3)) {
+        return false;
+    }
+    memcpy(_pal_tbl + 3 * a2, palette, static_cast<size_t>(3 * a3));
+    return true;
 }
+
+// ---------------------------------------------------------------------------
+// Teardown
+// ---------------------------------------------------------------------------
 
 // 0x4F6240
 void _MVE_rmEndMovie()
 {
-    if (_rm_active) {
+    if (_rm_active && !_rm_ctl_abort) {
         _syncWait();
-        _syncRelease();
-        _MVE_sndReset();
-        _rm_active = 0;
     }
+    _syncRelease();
+    _MVE_sndReset();
+    _rm_active = 0;
+    _rm_hold = 0;
+    _rm_p = NULL;
+    _rm_len = 0;
+    gMovieRecordStart = NULL;
+    gMovieRecordEnd = NULL;
 }
 
 // 0x4F6270
 static void _syncRelease()
 {
     _sync_active = 0;
+    _sync_late = 0;
+    _sync_FrameDropped = 0;
 }
 
 // 0x4F6350
@@ -1718,7 +1863,6 @@ void _MVE_ReleaseMem()
 {
     _MVE_rmEndMovie();
     _ioRelease();
-    _MVE_sndRelease();
     _nfRelease();
 }
 
@@ -1726,182 +1870,99 @@ void _MVE_ReleaseMem()
 static void _ioRelease()
 {
     _MVE_MemFree(&_io_mem_buf);
-}
-
-// 0x4F6380
-static void _MVE_sndRelease()
-{
+    _io_handle = NULL;
+    gMovieRecordStart = NULL;
+    gMovieRecordEnd = NULL;
+    _rm_p = NULL;
+    _rm_len = 0;
 }
 
 // 0x4F6390
 static void _nfRelease()
 {
+    movieUnlockSurfaces();
     if (gMovieSdlSurface1 != NULL) {
         SDL_FreeSurface(gMovieSdlSurface1);
         gMovieSdlSurface1 = NULL;
     }
-
     if (gMovieSdlSurface2 != NULL) {
         SDL_FreeSurface(gMovieSdlSurface2);
         gMovieSdlSurface2 = NULL;
     }
-
     if (gMovieFrameMemory1 != NULL) {
         free(gMovieFrameMemory1);
         gMovieFrameMemory1 = NULL;
     }
-
     if (gMovieFrameMemory2 != NULL) {
         free(gMovieFrameMemory2);
         gMovieFrameMemory2 = NULL;
     }
+    gMovieDirectDrawSurfaceBuffer1 = NULL;
+    gMovieDirectDrawSurfaceBuffer2 = NULL;
+    gMovieConfigured = false;
+    gMovieBlockWidth = 0;
+    gMovieBlockHeight = 0;
+    gMovieFrameBytes = 0;
+    gMovieFramePadding = 0;
+    _mveBW = 0;
+    _mveBH = 0;
+    dword_6B4027 = 0;
 }
 
-// 0x4F6550
-static void _frLoad(STRUCT_4F6930* a1)
-{
-    gMovieLibReadProc = a1->readProc;
-    _io_mem_buf.field_0 = a1->field_8.field_0;
-    _io_mem_buf.field_4 = a1->field_8.field_4;
-    _io_mem_buf.field_8 = a1->field_8.field_8;
-    _io_handle = a1->fileHandle;
-    _io_next_hdr = a1->field_18;
-    gMovieSdlSurface1 = a1->field_24;
-    gMovieSdlSurface2 = a1->field_28;
-    dword_6B3AE8 = a1->field_2C;
-    gMovieDirectDrawSurfaceBuffer1 = a1->field_30;
-    gMovieDirectDrawSurfaceBuffer2 = a1->field_34;
-    byte_6B400D = a1->field_38;
-    byte_6B400C = a1->field_39;
-    byte_6B4016 = a1->field_3A;
-    dword_6B4027 = a1->field_3C;
-    _mveBW = a1->field_40;
-    _mveBH = a1->field_44;
-    dword_6B402B = a1->field_48;
-    dword_6B3D00 = a1->field_4C;
-    dword_6B3CEC = a1->field_50;
-}
-
-// 0x4F6610
-static void _frSave(STRUCT_4F6930* a1)
-{
-    STRUCT_6B3690* ptr;
-
-    ptr = &(a1->field_8);
-    a1->readProc = gMovieLibReadProc;
-    ptr->field_0 = _io_mem_buf.field_0;
-    ptr->field_4 = _io_mem_buf.field_4;
-    ptr->field_8 = _io_mem_buf.field_8;
-    a1->fileHandle = _io_handle;
-    a1->field_18 = _io_next_hdr;
-    a1->field_24 = gMovieSdlSurface1;
-    a1->field_28 = gMovieSdlSurface2;
-    a1->field_2C = dword_6B3AE8;
-    a1->field_30 = gMovieDirectDrawSurfaceBuffer1;
-    a1->field_34 = gMovieDirectDrawSurfaceBuffer2;
-    a1->field_38 = byte_6B400D;
-    a1->field_39 = byte_6B400C;
-    a1->field_3A = byte_6B4016;
-    a1->field_3C = dword_6B4027;
-    a1->field_40 = _mveBW;
-    a1->field_44 = _mveBH;
-    a1->field_48 = dword_6B402B;
-    a1->field_4C = dword_6B3D00;
-    a1->field_50 = dword_6B3CEC;
-}
-
-// 0x4F6930
-static void _MVE_frClose(STRUCT_4F6930* a1)
-{
-    STRUCT_4F6930 v1;
-
-    _frSave(&v1);
-    _frLoad(a1);
-    _ioRelease();
-    _nfRelease();
-    _frLoad(&v1);
-
-    if (gMovieLibFreeProc != NULL) {
-        gMovieLibFreeProc(a1);
-    }
-}
+// ---------------------------------------------------------------------------
+// Compressed audio decompression (destinations are byte buffers; sample
+// stores go through LE helpers so alignment never matters)
+// ---------------------------------------------------------------------------
 
 // 0x4F697C
-static int _MVE_sndDecompM16(unsigned short* a1, unsigned char* a2, int a3, int a4)
+static int _MVE_sndDecompM16(unsigned char* a1, const unsigned char* a2, int a3, int a4)
 {
-    int i;
-    int v8;
-    unsigned short result;
-
-    result = a4;
-
-    v8 = 0;
-    for (i = 0; i < a3; i++) {
-        v8 = *a2++;
-        result += word_51EBE0[v8];
-        *a1++ = result;
+    uint16_t result = static_cast<uint16_t>(a4);
+    for (int i = 0; i < a3; i++) {
+        result = static_cast<uint16_t>(result + word_51EBE0[a2[i]]);
+        storeUInt16LE(a1 + 2 * i, result);
     }
-
     return result;
 }
 
 // 0x4F69AD
-static int _MVE_sndDecompS16(unsigned short* a1, unsigned char* a2, int a3, int a4)
+static int _MVE_sndDecompS16(unsigned char* a1, const unsigned char* a2, int a3, int a4)
 {
-    int i;
-    unsigned short v4;
-    unsigned short v5;
-    unsigned short v9;
-
-    v4 = a4 & 0xFFFF;
-    v5 = (a4 >> 16) & 0xFFFF;
-
-    v9 = 0;
-    for (i = 0; i < a3; i++) {
-        v9 = *a2++;
-        v4 = (word_51EBE0[v9] + v4) & 0xFFFF;
-        *a1++ = v4;
-
-        v9 = *a2++;
-        v5 = (word_51EBE0[v9] + v5) & 0xFFFF;
-        *a1++ = v5;
+    uint16_t left = static_cast<uint16_t>(a4 & 0xFFFF);
+    uint16_t right = static_cast<uint16_t>((a4 >> 16) & 0xFFFF);
+    for (int i = 0; i < a3; i++) {
+        left = static_cast<uint16_t>(left + word_51EBE0[a2[2 * i]]);
+        storeUInt16LE(a1 + 4 * i, left);
+        right = static_cast<uint16_t>(right + word_51EBE0[a2[2 * i + 1]]);
+        storeUInt16LE(a1 + 4 * i + 2, right);
     }
-
-    return (v5 << 16) | v4;
+    return static_cast<int>((static_cast<uint32_t>(right) << 16) | left);
 }
 
 // 0x4F731D
 static void _nfPkConfig()
 {
-    int* ptr;
-    int v1;
-    int v2;
-    int v3;
-    int v4;
-    int v5;
-
-    ptr = dword_51F018;
-    v1 = _mveBW;
-    v2 = 0;
-
-    v3 = 128;
-    do {
+    int* ptr = dword_51F018;
+    int v2 = 0;
+    for (int i = 0; i < 128; i++) {
         *ptr++ = v2;
-        v2 += v1;
-        --v3;
-    } while (v3);
-
-    v4 = -128 * v1;
-    v5 = 128;
-    do {
+        v2 += _mveBW;
+    }
+    int v4 = -128 * _mveBW;
+    for (int i = 0; i < 128; i++) {
         *ptr++ = v4;
-        v4 += v1;
-        --v5;
-    } while (v5);
+        v4 += _mveBW;
+    }
 }
 
 // 0x4F7359
-static void _nfPkDecomp(unsigned char* a1, unsigned char* a2, int a3, int a4, int a5, int a6)
+//
+// a1/a1End bound the code map, a2/a2End bound the video data. Every block
+// checks its destination rectangle against the configured frame and the
+// data bytes its opcode consumes before touching either, so a truncated or
+// inconsistent stream fails cleanly (false) instead of running off the end
+// of a buffer. Partially decoded frames are discarded by ending the movie.
+static bool _nfPkDecomp(unsigned char* a1, unsigned char* a1End, unsigned char* a2, unsigned char* a2End, int a3, int a4, int a5, int a6)
 {
     int v49;
     unsigned char* dest;
@@ -1909,40 +1970,112 @@ static void _nfPkDecomp(unsigned char* a1, unsigned char* a2, int a3, int a4, in
     int v7;
     int i;
     int j;
-    ptrdiff_t v10;
     int byte;
     unsigned int value1;
     unsigned int value2;
     int var_10;
-    unsigned char map1[512];
-    unsigned int map2[256];
+    unsigned char map1[512] = {};
+    unsigned int map2[256] = {};
     int var_8;
-    unsigned int* src_ptr;
     unsigned int* dest_ptr;
     unsigned int nibbles[2];
 
+    if (a1 == NULL || a1End == NULL || a1End < a1
+        || a2 == NULL || a2End == NULL || a2End < a2
+        || !gMovieConfigured || !gMovieSurfacesLocked
+        || gMovieDirectDrawSurfaceBuffer1 == NULL
+        || gMovieDirectDrawSurfaceBuffer2 == NULL
+        || byte_6B4016 != 1
+        || a5 < 2 || (a5 & 1) != 0 || a6 < 1
+        || a3 < 0 || a4 < 0
+        || a3 > gMovieBlockWidth - a5
+        || a4 > gMovieBlockHeight - a6) {
+        return false;
+    }
+
     dword_6B401B = 8 * a3;
     dword_6B4017 = 8 * a5;
-    dword_6B401F = 8 * a4 * byte_6B4016;
-    dword_6B4023 = 8 * a6 * byte_6B4016;
+    dword_6B401F = 8 * a4;
+    dword_6B4023 = 8 * a6;
 
     var_8 = dword_6B3D00 - dword_6B4017;
-    dest = gMovieDirectDrawSurfaceBuffer1;
-
     var_10 = dword_6B3CEC - 8;
-
-    if (a3 || a4) {
-        dest = gMovieDirectDrawSurfaceBuffer1 + dword_6B401B + _mveBW * dword_6B401F;
-    }
+    dest = gMovieDirectDrawSurfaceBuffer1 + dword_6B401B + _mveBW * dword_6B401F;
 
     while (a6--) {
         v49 = a5 >> 1;
         while (v49--) {
+            if (a1 >= a1End) {
+                return false;
+            }
             v8 = *a1++;
             nibbles[0] = v8 & 0xF;
             nibbles[1] = v8 >> 4;
             for (j = 0; j < 2; j++) {
                 v7 = nibbles[j];
+
+                // The whole 8x8 block must lie inside the frame. This also
+                // bounds the skip opcode and any geometry inconsistency.
+                {
+                    ptrdiff_t destOffset = dest - gMovieDirectDrawSurfaceBuffer1;
+                    if (destOffset < 0
+                        || static_cast<size_t>(destOffset) >= gMovieFrameBytes
+                        || (destOffset & 3) != 0
+                        || destOffset % _mveBW + 8 > _mveBW
+                        || destOffset / _mveBW + 8 > _mveBH) {
+                        return false;
+                    }
+                }
+
+                // Data bytes this opcode consumes. Discriminator bytes are
+                // checked before they are read.
+                {
+                    size_t avail = static_cast<size_t>(a2End - a2);
+                    size_t need = 0;
+                    switch (v7) {
+                    case 2:
+                    case 3:
+                    case 4:
+                    case 14:
+                        need = 1;
+                        break;
+                    case 5:
+                    case 15:
+                        need = 2;
+                        break;
+                    case 7:
+                        if (avail < 2) return false;
+                        need = a2[0] > a2[1] ? 4 : 10;
+                        break;
+                    case 8:
+                        if (avail < 2) return false;
+                        need = a2[0] > a2[1] ? 12 : 16;
+                        break;
+                    case 9:
+                        if (avail < 4) return false;
+                        need = a2[0] > a2[1] ? 12 : (a2[2] > a2[3] ? 8 : 20);
+                        break;
+                    case 10:
+                        if (avail < 2) return false;
+                        need = a2[0] > a2[1] ? 24 : 32;
+                        break;
+                    case 11:
+                        need = 64;
+                        break;
+                    case 12:
+                        need = 16;
+                        break;
+                    case 13:
+                        need = 4;
+                        break;
+                    default:
+                        need = 0;
+                        break;
+                    }
+                    if (avail < need) {
+                        return false;
+                    }
+                }
 
                 switch (v7) {
                 case 1:
@@ -1952,44 +2085,71 @@ static void _nfPkDecomp(unsigned char* a1, unsigned char* a2, int a3, int a4, in
                 case 2:
                 case 3:
                 case 4:
-                case 5:
+                case 5: {
+                    // Motion copy: source is the same block position in
+                    // the current (opcodes 2/3) or previous (0/4/5) frame,
+                    // displaced by the decoded offset. Form the source
+                    // pointer in its own allocation and bounds-check every
+                    // row against that allocation including its padding.
+                    bool copyFromPrev = false;
+                    int motionOffset = 0;
                     switch (v7) {
                     case 0:
-                        v10 = gMovieDirectDrawSurfaceBuffer2 - gMovieDirectDrawSurfaceBuffer1;
+                        copyFromPrev = true;
                         break;
                     case 2:
-                    case 3:
-                        if (1) {
-                            byte = *a2++;
-                            uint16_t offset = word_51F618[byte];
-                            if (v7 == 3) {
-                                offset = ((-(offset & 0xFF)) & 0xFF) | ((-(offset >> 8) & 0xFF) << 8);
-                            }
-                            v10 = getOffset(offset);
+                    case 3: {
+                        byte = *a2++;
+                        uint16_t offset = word_51F618[byte];
+                        if (v7 == 3) {
+                            // Negate each byte (as the original code did).
+                            offset = static_cast<uint16_t>(((256 - (offset & 0xFF)) & 0xFF)
+                                | (((256 - (offset >> 8)) & 0xFF) << 8));
                         }
+                        motionOffset = getOffset(offset);
                         break;
+                    }
                     case 4:
-                    case 5:
-                        if (1) {
-                            uint16_t offset;
-                            if (v7 == 4) {
-                                byte = *a2++;
-                                offset = word_51F418[byte];
-                            } else {
-                                offset = loadUInt16LE(a2);
-                                a2 += 2;
-                            }
-
-                            v10 = getOffset(offset) + (gMovieDirectDrawSurfaceBuffer2 - gMovieDirectDrawSurfaceBuffer1);
+                    case 5: {
+                        uint16_t offset;
+                        if (v7 == 4) {
+                            byte = *a2++;
+                            offset = word_51F418[byte];
+                        } else {
+                            offset = loadUInt16LE(a2);
+                            a2 += 2;
                         }
+                        copyFromPrev = true;
+                        motionOffset = getOffset(offset);
+                        break;
+                    }
+                    default:
                         break;
                     }
 
                     value2 = _mveBW;
 
-                    for (i = 0; i < 8; ++i) {
-                        memcpy(dest, dest + v10, 8);
-                        dest += value2;
+                    {
+                        unsigned char* srcBase = copyFromPrev
+                            ? gMovieDirectDrawSurfaceBuffer2
+                            : gMovieDirectDrawSurfaceBuffer1;
+                        int64_t srcOffset = static_cast<int64_t>(dest - gMovieDirectDrawSurfaceBuffer1)
+                            + motionOffset;
+                        int64_t lowBound = -static_cast<int64_t>(gMovieFramePadding);
+                        int64_t highBound = static_cast<int64_t>(gMovieFrameBytes + gMovieFramePadding);
+                        for (i = 0; i < 8; ++i) {
+                            int64_t rowOffset = srcOffset + static_cast<int64_t>(i) * _mveBW;
+                            if (rowOffset < lowBound || rowOffset + 8 > highBound) {
+                                return false;
+                            }
+                            // Forward byte copy, matching the original
+                            // overlapping-copy behaviour without memcpy UB.
+                            unsigned char* srcRow = srcBase + rowOffset;
+                            for (int k = 0; k < 8; k++) {
+                                dest[k] = srcRow[k];
+                            }
+                            dest += value2;
+                        }
                     }
 
                     dest -= value2;
@@ -1997,21 +2157,26 @@ static void _nfPkDecomp(unsigned char* a1, unsigned char* a2, int a3, int a4, in
                     dest -= var_10;
 
                     break;
-                case 6:
-                    nibbles[0] += 2;
-                    while (nibbles[0]--) {
+                }
+                case 6: {
+                    // Skip multiple block pairs. Preserve the original
+                    // dest/counter movement, but refuse to skip past the
+                    // remaining rows of the decode rectangle.
+                    unsigned int skipPairs = nibbles[0] + 2;
+                    while (skipPairs-- != 0) {
+                        if (v49 < 0 || a6 < 0 || (v49 == 0 && a6 == 0)) {
+                            return false;
+                        }
                         dest += 16;
-
-                        if (v49--) {
+                        if (v49-- != 0) {
                             continue;
                         }
-
                         dest += var_8;
-
                         a6--;
                         v49 = (a5 >> 1) - 1;
                     }
                     break;
+                }
                 case 7:
                     if (a2[0] > a2[1]) {
                         // 7/1
@@ -2827,6 +2992,7 @@ static void _nfPkDecomp(unsigned char* a1, unsigned char* a2, int a3, int a4, in
 
         dest += var_8;
     }
+    return true;
 }
 
 constexpr uint16_t loadUInt16LE(const uint8_t* b)

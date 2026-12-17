@@ -1,6 +1,7 @@
 #include "int/intlib.h"
 
 #include <stdio.h>
+#include <string.h>
 
 #include "int/datafile.h"
 #include "int/dialog.h"
@@ -150,17 +151,49 @@ static IntLibProgramDeleteCallback** callbacks;
 // 0x59C6F4
 static int sayStartingPosition;
 
+static int scaleCoordX(int value)
+{
+    long long scaled = ((long long)value * windowGetXres() + 639) / 640;
+    if (scaled < -8192) return -8192;
+    if (scaled > 16384) return 16384;
+    return (int)scaled;
+}
+
+static int scaleCoordY(int value)
+{
+    long long scaled = ((long long)value * windowGetYres() + 479) / 480;
+    if (scaled < -8192) return -8192;
+    if (scaled > 16384) return 16384;
+    return (int)scaled;
+}
+
+static Sound* soundFromHandle(int value, int* indexPtr)
+{
+    if ((value & 0xA0000000) != 0xA0000000) {
+        return NULL;
+    }
+    int index = value & ~0xA0000000;
+    if (index < 0 || index >= INT_LIB_SOUNDS_CAPACITY) {
+        return NULL;
+    }
+    if (indexPtr != NULL) {
+        *indexPtr = index;
+    }
+    return interpretSounds[index];
+}
+
 // 0x456CC0
 static void op_fillwin3x3(Program* program)
 {
     char* fileName = programStackPopString(program);
     char* mangledFileName = interpretMangleName(fileName);
 
-    int imageWidth;
-    int imageHeight;
+    int imageWidth = 0;
+    int imageHeight = 0;
     unsigned char* imageData = loadDataFile(mangledFileName, &imageWidth, &imageHeight);
     if (imageData == NULL) {
         interpretError("cannot load 3x3 file '%s'", mangledFileName);
+        return;
     }
 
     selectWindowID(program->windowId);
@@ -241,7 +274,7 @@ static void op_selectfilelist(Program* program)
             200,
             colorTable[0x7FFF] | 0x10000);
 
-        if (selectedIndex != -1) {
+        if (selectedIndex >= 0 && selectedIndex < fileListLength) {
             programStackPushString(program, fileList[selectedIndex]);
         } else {
             programStackPushInteger(program, 0);
@@ -259,9 +292,7 @@ static void op_selectfilelist(Program* program)
 static void op_tokenize(Program* program)
 {
     int ch = programStackPopInteger(program);
-
     ProgramValue prevValue = programStackPopValue(program);
-
     char* prev = NULL;
     if ((prevValue.opcode & VALUE_TYPE_MASK) == VALUE_TYPE_INT) {
         if (prevValue.integerValue != 0) {
@@ -272,52 +303,50 @@ static void op_tokenize(Program* program)
     } else {
         interpretError("Error, invalid arg 2 to tokenize. (string)");
     }
-
     char* string = programStackPopString(program);
-    char* temp = NULL;
-
-    if (prev != NULL) {
-        char* start = strstr(string, prev);
-        if (start != NULL) {
-            start += strlen(prev);
-            while (*start != ch && *start != '\0') {
-                start++;
-            }
-        }
-
-        if (*start == ch) {
-            int length = 0;
-            char* end = start + 1;
-            while (*end != ch && *end != '\0') {
-                end++;
-                length++;
-            }
-
-            temp = (char*)mycalloc(1, length + 1, __FILE__, __LINE__); // "..\\int\\INTLIB.C, 230
-            strncpy(temp, start, length);
-            programStackPushString(program, temp);
-        } else {
+    if (string == NULL || ch < 0 || ch > 255) {
+        programStackPushInteger(program, 0);
+        return;
+    }
+    const char* start = string;
+    if (prev != NULL && prev[0] != '\0') {
+        const char* found = strstr(string, prev);
+        if (found == NULL) {
+            // Was: dereferenced NULL start.
             programStackPushInteger(program, 0);
+            return;
         }
-    } else {
-        int length = 0;
-        char* end = string;
-        while (*end != ch && *end != '\0') {
-            end++;
-            length++;
+        start = found + strlen(prev);
+        while (*start != ch && *start != '\0') {
+            start++;
         }
-
-        if (string != NULL) {
-            temp = (char*)mycalloc(1, length + 1, __FILE__, __LINE__); // "..\\int\\INTLIB.C", 248
-            strncpy(temp, string, length);
-            programStackPushString(program, temp);
-        } else {
+        if (*start != ch) {
             programStackPushInteger(program, 0);
+            return;
         }
     }
-
-    if (temp != NULL) {
-        myfree(temp, __FILE__, __LINE__); // "..\\int\\INTLIB.C" , 260
+    const char* end = start;
+    if (prev != NULL && prev[0] != '\0') {
+        end = start + 1;
+        while (*end != ch && *end != '\0') {
+            end++;
+        }
+        // Preserve original token contents (delimiter plus following
+        // text up to, not including, the next delimiter/end).
+        int length = (int)(end - start);
+        char* temp = (char*)mycalloc(1, length + 1, __FILE__, __LINE__);
+        memcpy(temp, start, length);
+        programStackPushString(program, temp);
+        myfree(temp, __FILE__, __LINE__);
+    } else {
+        while (*end != ch && *end != '\0') {
+            end++;
+        }
+        int length = (int)(end - start);
+        char* temp = (char*)mycalloc(1, length + 1, __FILE__, __LINE__);
+        memcpy(temp, start, length);
+        programStackPushString(program, temp);
+        myfree(temp, __FILE__, __LINE__);
     }
 }
 
@@ -327,14 +356,14 @@ static void op_printrect(Program* program)
     selectWindowID(program->windowId);
 
     int v1 = programStackPopInteger(program);
-    if (v1 > 2) {
+    if (v1 < 0 || v1 > 2) {
         interpretError("Invalid arg 3 given to printrect, expecting int");
     }
 
     int v2 = programStackPopInteger(program);
 
     ProgramValue value = programStackPopValue(program);
-    char string[80];
+    char string[80] = "";
     switch (value.opcode & VALUE_TYPE_MASK) {
     case VALUE_TYPE_STRING:
         snprintf(string, sizeof(string), "%s", interpretGetString(program, value.opcode, value.integerValue));
@@ -399,13 +428,22 @@ static void interpretFadePaletteBK(unsigned char* oldPalette, unsigned char* new
     int index;
     unsigned char palette[256 * 3];
 
+    if (oldPalette == NULL || newPalette == NULL) {
+        return;
+    }
+    if (!(duration > 0.0f)) {
+        duration = 0.0f;
+    }
+    if (duration > 60000.0f) {
+        duration = 60000.0f;
+    }
     time = get_time();
     previousTime = time;
     steps = (int)duration;
     step = 0;
     delta = 0;
 
-    if (duration != 0.0) {
+    if (steps > 0) {
         while (step < steps) {
             if (delta != 0) {
                 for (index = 0; index < 768; index++) {
@@ -546,21 +584,25 @@ static void op_playmovie(Program* program)
 
     char* movieFileName = programStackPopString(program);
 
+    if (movieFileName == NULL || movieFileName[0] == '\0'
+        || strlen(movieFileName) >= sizeof(name) - 4) {
+        interpretError("Error playing movie: name too long");
+        return;
+    }
     strcpy(name, movieFileName);
-
     if (strrchr(name, '.') == NULL) {
         strcat(name, ".mve");
     }
 
     selectWindowID(program->windowId);
 
-    program->flags |= PROGRAM_IS_WAITING;
-    program->checkWaitFunc = checkMovie;
-
     char* mangledFileName = interpretMangleName(name);
     if (!windowPlayMovie(mangledFileName)) {
         interpretError("Error playing movie");
+        return;
     }
+    program->flags |= PROGRAM_IS_WAITING;
+    program->checkWaitFunc = checkMovie;
 }
 
 // 0x45799C
@@ -575,21 +617,25 @@ static void op_playmovierect(Program* program)
     int x = programStackPopInteger(program);
     char* movieFileName = programStackPopString(program);
 
+    if (movieFileName == NULL || movieFileName[0] == '\0'
+        || strlen(movieFileName) >= sizeof(name) - 4) {
+        interpretError("Error playing movie: name too long");
+        return;
+    }
     strcpy(name, movieFileName);
-
     if (strrchr(name, '.') == NULL) {
         strcat(name, ".mve");
     }
 
     selectWindowID(program->windowId);
 
-    program->checkWaitFunc = checkMovie;
-    program->flags |= PROGRAM_IS_WAITING;
-
     char* mangledFileName = interpretMangleName(name);
     if (!windowPlayMovieRect(mangledFileName, x, y, width, height)) {
         interpretError("Error playing movie");
+        return;
     }
+    program->checkWaitFunc = checkMovie;
+    program->flags |= PROGRAM_IS_WAITING;
 }
 
 // 0x457ADC
@@ -606,7 +652,13 @@ static void op_deleteregion(Program* program)
 
     selectWindowID(program->windowId);
 
-    const char* regionName = value.integerValue != -1 ? interpretGetString(program, value.opcode, value.integerValue) : NULL;
+    const char* regionName = NULL;
+    if ((value.opcode & VALUE_TYPE_MASK) == VALUE_TYPE_STRING) {
+        regionName = interpretGetString(program, value.opcode, value.integerValue);
+    } else if (!((value.opcode & VALUE_TYPE_MASK) == VALUE_TYPE_INT && value.integerValue == -1)) {
+        interpretError("Invalid type given to deleteregion");
+        return;
+    }
     windowDeleteRegion(regionName);
 }
 
@@ -633,8 +685,9 @@ static void op_addregion(Program* program)
 {
     int args = programStackPopInteger(program);
 
-    if (args < 2) {
+    if (args < 2 || args > 100000) {
         interpretError("addregion call without enough points!");
+        return;
     }
 
     selectWindowID(program->windowId);
@@ -645,8 +698,8 @@ static void op_addregion(Program* program)
         int y = programStackPopInteger(program);
         int x = programStackPopInteger(program);
 
-        y = (y * windowGetYres() + 479) / 480;
-        x = (x * windowGetXres() + 639) / 640;
+        y = scaleCoordY(y);
+        x = scaleCoordX(x);
         args -= 2;
 
         windowAddRegionPoint(x, y, true);
@@ -686,7 +739,7 @@ static void op_addregionrightproc(Program* program)
     const char* regionName = programStackPopString(program);
     selectWindowID(program->windowId);
 
-    if (!windowAddRegionRightProc(regionName, program, v2, v1)) {
+    if (!windowAddButtonRightProc(regionName, program, v2, v1)) {
         interpretError("ErrorError setting right button procedures to region %s\n", regionName);
     }
 }
@@ -700,10 +753,10 @@ static void op_createwin(Program* program)
     int x = programStackPopInteger(program);
     char* windowName = programStackPopString(program);
 
-    x = (x * windowGetXres() + 639) / 640;
-    y = (y * windowGetYres() + 479) / 480;
-    width = (width * windowGetXres() + 639) / 640;
-    height = (height * windowGetYres() + 479) / 480;
+    x = scaleCoordX(x);
+    y = scaleCoordY(y);
+    width = scaleCoordX(width);
+    height = scaleCoordY(height);
 
     if (createWindow(windowName, x, y, width, height, colorTable[0], 0) == -1) {
         interpretError("Couldn't create window.");
@@ -719,10 +772,10 @@ static void op_resizewin(Program* program)
     int x = programStackPopInteger(program);
     char* windowName = programStackPopString(program);
 
-    x = (x * windowGetXres() + 639) / 640;
-    y = (y * windowGetYres() + 479) / 480;
-    width = (width * windowGetXres() + 639) / 640;
-    height = (height * windowGetYres() + 479) / 480;
+    x = scaleCoordX(x);
+    y = scaleCoordY(y);
+    width = scaleCoordX(width);
+    height = scaleCoordY(height);
 
     if (resizeWindow(windowName, x, y, width, height) == -1) {
         interpretError("Couldn't resize window.");
@@ -738,10 +791,10 @@ static void op_scalewin(Program* program)
     int x = programStackPopInteger(program);
     char* windowName = programStackPopString(program);
 
-    x = (x * windowGetXres() + 639) / 640;
-    y = (y * windowGetYres() + 479) / 480;
-    width = (width * windowGetXres() + 639) / 640;
-    height = (height * windowGetYres() + 479) / 480;
+    x = scaleCoordX(x);
+    y = scaleCoordY(y);
+    width = scaleCoordX(width);
+    height = scaleCoordY(height);
 
     if (scaleWindow(windowName, x, y, width, height) == -1) {
         interpretError("Couldn't scale window.");
@@ -814,7 +867,7 @@ static void op_saygotoreply(Program* program)
     }
 
     if (dialogGotoReply(string) != 0) {
-        interpretError("Error during goto, couldn't find reply target %s", string);
+        interpretError("Error during goto, couldn't find reply target %s", string != NULL ? string : "");
     }
 }
 
@@ -883,6 +936,7 @@ static void op_sayreply(Program* program)
 // 0x4585DC
 static int checkDialog(Program* program)
 {
+    if (program == NULL) return 0;
     program->flags |= PROGRAM_FLAG_0x40;
     return dialogGetDialogDepth() != -1;
 }
@@ -924,7 +978,7 @@ int getTimeOut()
 // 0x458680
 void setTimeOut(int value)
 {
-    TimeOut = value;
+    TimeOut = value < 0 ? 0 : (value > 3600000 ? 3600000 : value);
 }
 
 // 0x458688
@@ -937,7 +991,7 @@ static void op_saymessagetimeout(Program* program)
         interpretError("sayMsgTimeout:  invalid var type passed.");
     }
 
-    TimeOut = value.integerValue;
+    setTimeOut(value.integerValue);
 }
 
 // 0x4586C4
@@ -1016,10 +1070,10 @@ static void op_addbutton(Program* program)
 
     selectWindowID(program->windowId);
 
-    height = (height * windowGetYres() + 479) / 480;
-    width = (width * windowGetXres() + 639) / 640;
-    y = (y * windowGetYres() + 479) / 480;
-    x = (x * windowGetXres() + 639) / 640;
+    height = scaleCoordY(height);
+    width = scaleCoordX(width);
+    y = scaleCoordY(y);
+    x = scaleCoordX(x);
 
     windowAddButton(buttonName, x, y, width, height, 0);
 }
@@ -1042,21 +1096,25 @@ static void op_addbuttongfx(Program* program)
     ProgramValue v2 = programStackPopValue(program);
     ProgramValue v3 = programStackPopValue(program);
     char* buttonName = programStackPopString(program);
-
-    if (((v3.opcode & VALUE_TYPE_MASK) == VALUE_TYPE_STRING || ((v3.opcode & VALUE_TYPE_MASK) == VALUE_TYPE_INT && v3.integerValue == 0))
-        || ((v2.opcode & VALUE_TYPE_MASK) == VALUE_TYPE_STRING || ((v2.opcode & VALUE_TYPE_MASK) == VALUE_TYPE_INT && v2.integerValue == 0))
-        || ((v1.opcode & VALUE_TYPE_MASK) == VALUE_TYPE_STRING || ((v1.opcode & VALUE_TYPE_MASK) == VALUE_TYPE_INT && v1.integerValue == 0))) {
-        char* pressedFileName = interpretMangleName(interpretGetString(program, v3.opcode, v3.integerValue));
-        char* normalFileName = interpretMangleName(interpretGetString(program, v2.opcode, v2.integerValue));
-        char* hoverFileName = interpretMangleName(interpretGetString(program, v1.opcode, v1.integerValue));
-
-        selectWindowID(program->windowId);
-
-        if (!windowAddButtonGfx(buttonName, pressedFileName, normalFileName, hoverFileName)) {
-            interpretError("Error setting graphics to button %s\n", buttonName);
+    ProgramValue values[3] = { v3, v2, v1 };
+    char* fileNames[3] = { NULL, NULL, NULL };
+    for (int i = 0; i < 3; i++) {
+        if ((values[i].opcode & VALUE_TYPE_MASK) == VALUE_TYPE_STRING) {
+            fileNames[i] = interpretMangleName(
+                interpretGetString(program, values[i].opcode, values[i].integerValue));
+        } else if ((values[i].opcode & VALUE_TYPE_MASK) == VALUE_TYPE_INT
+            && values[i].integerValue == 0) {
+            fileNames[i] = NULL;
+        } else {
+            // Was: || between args, so one valid arg let invalid ones
+            // through to interpretGetString.
+            interpretError("Invalid filename given to addbuttongfx");
+            return;
         }
-    } else {
-        interpretError("Invalid filename given to addbuttongfx");
+    }
+    selectWindowID(program->windowId);
+    if (!windowAddButtonGfx(buttonName, fileNames[0], fileNames[1], fileNames[2])) {
+        interpretError("Error setting graphics to button %s\n", buttonName);
     }
 }
 
@@ -1083,7 +1141,7 @@ static void op_addbuttonrightproc(Program* program)
     const char* regionName = programStackPopString(program);
     selectWindowID(program->windowId);
 
-    if (!windowAddRegionRightProc(regionName, program, v2, v1)) {
+    if (!windowAddButtonRightProc(regionName, program, v2, v1)) {
         interpretError("Error setting right button procedures to button %s\n", regionName);
     }
 }
@@ -1139,7 +1197,9 @@ static void op_fillwin(Program* program)
         if ((r.opcode & VALUE_TYPE_MASK) == VALUE_TYPE_INT) {
             if (r.integerValue == 1) {
                 r.floatValue = 1.0;
-            } else if (r.integerValue != 0) {
+            } else if (r.integerValue == 0) {
+                r.floatValue = 0.0;
+            } else {
                 interpretError("Invalid red value given to fillwin");
             }
         }
@@ -1149,7 +1209,9 @@ static void op_fillwin(Program* program)
         if ((g.opcode & VALUE_TYPE_MASK) == VALUE_TYPE_INT) {
             if (g.integerValue == 1) {
                 g.floatValue = 1.0;
-            } else if (g.integerValue != 0) {
+            } else if (g.integerValue == 0) {
+                g.floatValue = 0.0;
+            } else {
                 interpretError("Invalid green value given to fillwin");
             }
         }
@@ -1159,7 +1221,9 @@ static void op_fillwin(Program* program)
         if ((b.opcode & VALUE_TYPE_MASK) == VALUE_TYPE_INT) {
             if (b.integerValue == 1) {
                 b.floatValue = 1.0;
-            } else if (b.integerValue != 0) {
+            } else if (b.integerValue == 0) {
+                b.floatValue = 0.0;
+            } else {
                 interpretError("Invalid blue value given to fillwin");
             }
         }
@@ -1185,7 +1249,9 @@ static void op_fillrect(Program* program)
         if ((r.opcode & VALUE_TYPE_MASK) == VALUE_TYPE_INT) {
             if (r.integerValue == 1) {
                 r.floatValue = 1.0;
-            } else if (r.integerValue != 0) {
+            } else if (r.integerValue == 0) {
+                r.floatValue = 0.0;
+            } else {
                 interpretError("Invalid red value given to fillrect");
             }
         }
@@ -1195,7 +1261,9 @@ static void op_fillrect(Program* program)
         if ((g.opcode & VALUE_TYPE_MASK) == VALUE_TYPE_INT) {
             if (g.integerValue == 1) {
                 g.floatValue = 1.0;
-            } else if (g.integerValue != 0) {
+            } else if (g.integerValue == 0) {
+                g.floatValue = 0.0;
+            } else {
                 interpretError("Invalid green value given to fillrect");
             }
         }
@@ -1205,7 +1273,9 @@ static void op_fillrect(Program* program)
         if ((b.opcode & VALUE_TYPE_MASK) == VALUE_TYPE_INT) {
             if (b.integerValue == 1) {
                 b.floatValue = 1.0;
-            } else if (b.integerValue != 0) {
+            } else if (b.integerValue == 0) {
+                b.floatValue = 0.0;
+            } else {
                 interpretError("Invalid blue value given to fillrect");
             }
         }
@@ -1255,6 +1325,7 @@ static void op_displaygfx(Program* program)
     int x = programStackPopInteger(program);
     char* fileName = programStackPopString(program);
 
+    selectWindowID(program->windowId);
     char* mangledFileName = interpretMangleName(fileName);
     windowDisplay(mangledFileName, x, y, width, height);
 }
@@ -1264,7 +1335,7 @@ static void op_loadpalettetable(Program* program)
 {
     char* path = programStackPopString(program);
     if (!loadColorTable(path)) {
-        interpretError(colorError());
+        interpretError("%s", colorError());
     }
 }
 
@@ -1305,15 +1376,14 @@ static void op_addkey(Program* program)
     int key = programStackPopInteger(program);
 
     if (key == -1) {
-        anyKeyOffset = proc;
+        anyKeyOffset = proc < 0 ? 0 : proc;
         anyKeyProg = program;
+    } else if (key < 0 || key >= INT_LIB_KEY_HANDLERS_CAPACITY) {
+        interpretError("Key out of range");
+        return;
     } else {
-        if (key > INT_LIB_KEY_HANDLERS_CAPACITY - 1) {
-            interpretError("Key out of range");
-        }
-
         inputProc[key].program = program;
-        inputProc[key].proc = proc;
+        inputProc[key].proc = proc < 0 ? 0 : proc;
     }
 }
 
@@ -1325,11 +1395,10 @@ static void op_deletekey(Program* program)
     if (key == -1) {
         anyKeyOffset = 0;
         anyKeyProg = NULL;
+    } else if (key < 0 || key >= INT_LIB_KEY_HANDLERS_CAPACITY) {
+        interpretError("Key out of range");
+        return;
     } else {
-        if (key > INT_LIB_KEY_HANDLERS_CAPACITY - 1) {
-            interpretError("Key out of range");
-        }
-
         inputProc[key].program = NULL;
         inputProc[key].proc = 0;
     }
@@ -1349,7 +1418,10 @@ static void op_refreshmouse(Program* program)
 static void op_setfont(Program* program)
 {
     int data = programStackPopInteger(program);
-
+    if (data < 0 || data > 10000) {
+        interpretError("Error setting font");
+        return;
+    }
     if (!windowSetFont(data)) {
         interpretError("Error setting font");
     }
@@ -1381,6 +1453,9 @@ static void op_settextcolor(Program* program)
             && value[arg].integerValue != 0) {
             interpretError("Invalid type given to settextcolor");
         }
+        if ((value[arg].opcode & VALUE_TYPE_MASK) == VALUE_TYPE_INT) {
+            value[arg].floatValue = value[arg].integerValue == 1 ? 1.0f : 0.0f;
+        }
     }
 
     float r = value[2].floatValue;
@@ -1407,6 +1482,9 @@ static void op_sayoptioncolor(Program* program)
             && (value[arg].opcode & VALUE_TYPE_MASK) == VALUE_TYPE_INT
             && value[arg].integerValue != 0) {
             interpretError("Invalid type given to sayoptioncolor");
+        }
+        if ((value[arg].opcode & VALUE_TYPE_MASK) == VALUE_TYPE_INT) {
+            value[arg].floatValue = value[arg].integerValue == 1 ? 1.0f : 0.0f;
         }
     }
 
@@ -1435,6 +1513,9 @@ static void op_sayreplycolor(Program* program)
             && value[arg].integerValue != 0) {
             interpretError("Invalid type given to sayreplycolor");
         }
+        if ((value[arg].opcode & VALUE_TYPE_MASK) == VALUE_TYPE_INT) {
+            value[arg].floatValue = value[arg].integerValue == 1 ? 1.0f : 0.0f;
+        }
     }
 
     float r = value[2].floatValue;
@@ -1462,6 +1543,9 @@ static void op_sethighlightcolor(Program* program)
             && value[arg].integerValue != 0) {
             interpretError("Invalid type given to sayreplycolor");
         }
+        if ((value[arg].opcode & VALUE_TYPE_MASK) == VALUE_TYPE_INT) {
+            value[arg].floatValue = value[arg].integerValue == 1 ? 1.0f : 0.0f;
+        }
     }
 
     float r = value[2].floatValue;
@@ -1482,7 +1566,7 @@ static void op_sayreplywindow(Program* program)
     int y = programStackPopInteger(program);
     int x = programStackPopInteger(program);
 
-    char* v1;
+    char* v1 = NULL;
     if ((v2.opcode & VALUE_TYPE_MASK) == VALUE_TYPE_STRING) {
         v1 = interpretGetString(program, v2.opcode, v2.integerValue);
         v1 = interpretMangleName(v1);
@@ -1493,7 +1577,9 @@ static void op_sayreplywindow(Program* program)
         interpretError("Invalid arg 5 given to sayreplywindow");
     }
 
-    if (dialogSetReplyWindow(x, y, width, height, v1) != 0) {
+    int rc = dialogSetReplyWindow(x, y, width, height, v1);
+    myfree(v1, __FILE__, __LINE__);
+    if (rc != 0) {
         interpretError("Error setting reply window");
     }
 }
@@ -1527,7 +1613,7 @@ static void op_sayoptionwindow(Program* program)
     int y = programStackPopInteger(program);
     int x = programStackPopInteger(program);
 
-    char* v1;
+    char* v1 = NULL;
     if ((v2.opcode & VALUE_TYPE_MASK) == VALUE_TYPE_STRING) {
         v1 = interpretGetString(program, v2.opcode, v2.integerValue);
         v1 = interpretMangleName(v1);
@@ -1538,7 +1624,9 @@ static void op_sayoptionwindow(Program* program)
         interpretError("Invalid arg 5 given to sayoptionwindow");
     }
 
-    if (dialogSetOptionWindow(x, y, width, height, v1) != 0) {
+    int rc = dialogSetOptionWindow(x, y, width, height, v1);
+    myfree(v1, __FILE__, __LINE__);
+    if (rc != 0) {
         interpretError("Error setting option window");
     }
 }
@@ -1620,7 +1708,12 @@ static void op_sayscrollup(Program* program)
         v4 = mystrdup(v4, __FILE__, __LINE__); // "..\\int\\INTLIB.C", 1617
     }
 
-    if (dialogSetScrollUp(x, y, v1, v2, v3, v4, v5) != 0) {
+    int rc = dialogSetScrollUp(x, y, v1, v2, v3, v4, v5);
+    myfree(v1, __FILE__, __LINE__);
+    myfree(v2, __FILE__, __LINE__);
+    myfree(v3, __FILE__, __LINE__);
+    myfree(v4, __FILE__, __LINE__);
+    if (rc != 0) {
         interpretError("Error setting scroll up");
     }
 }
@@ -1693,7 +1786,12 @@ static void op_sayscrolldown(Program* program)
         v4 = mystrdup(v4, __FILE__, __LINE__); // "..\\int\\INTLIB.C", 1658
     }
 
-    if (dialogSetScrollDown(x, y, v1, v2, v3, v4, v5) != 0) {
+    int rc = dialogSetScrollDown(x, y, v1, v2, v3, v4, v5);
+    myfree(v1, __FILE__, __LINE__);
+    myfree(v2, __FILE__, __LINE__);
+    myfree(v3, __FILE__, __LINE__);
+    myfree(v4, __FILE__, __LINE__);
+    if (rc != 0) {
         interpretError("Error setting scroll down");
     }
 }
@@ -1719,7 +1817,7 @@ static void op_sayrestart(Program* program)
 // 0x45A4A4
 static void soundCallbackInterpret(void* userData, int a2)
 {
-    if (a2 == 1) {
+    if (a2 == 1 && userData != NULL) {
         Sound** sound = (Sound**)userData;
         *sound = NULL;
     }
@@ -1732,12 +1830,11 @@ static int soundDeleteInterpret(int value)
         return 1;
     }
 
-    if ((value & 0xA0000000) == 0) {
+    int index = -1;
+    Sound* sound = soundFromHandle(value, &index);
+    if (index < 0) {
         return 0;
     }
-
-    int index = value & ~0xA0000000;
-    Sound* sound = interpretSounds[index];
     if (sound == NULL) {
         return 0;
     }
@@ -1770,6 +1867,9 @@ void soundCloseInterpret()
 // 0x45A550
 int soundStartInterpret(char* fileName, int mode)
 {
+    if (fileName == NULL || fileName[0] == '\0') {
+        return -1;
+    }
     int v3 = 1;
     int v5 = 0;
 
@@ -1896,12 +1996,11 @@ static int soundPauseInterpret(int value)
         return 1;
     }
 
-    if ((value & 0xA0000000) == 0) {
+    int index = -1;
+    Sound* sound = soundFromHandle(value, &index);
+    if (index < 0) {
         return 0;
     }
-
-    int index = value & ~0xA0000000;
-    Sound* sound = interpretSounds[index];
     if (sound == NULL) {
         return 0;
     }
@@ -1922,12 +2021,11 @@ static int soundRewindInterpret(int value)
         return 1;
     }
 
-    if ((value & 0xA0000000) == 0) {
+    int index = -1;
+    Sound* sound = soundFromHandle(value, &index);
+    if (index < 0) {
         return 0;
     }
-
-    int index = value & ~0xA0000000;
-    Sound* sound = interpretSounds[index];
     if (sound == NULL) {
         return 0;
     }
@@ -1948,12 +2046,11 @@ static int soundUnpauseInterpret(int value)
         return 1;
     }
 
-    if ((value & 0xA0000000) == 0) {
+    int index = -1;
+    Sound* sound = soundFromHandle(value, &index);
+    if (index < 0) {
         return 0;
     }
-
-    int index = value & ~0xA0000000;
-    Sound* sound = interpretSounds[index];
     if (sound == NULL) {
         return 0;
     }
@@ -2042,6 +2139,12 @@ void updateIntLib()
 // 0x45ACFC
 void intlibClose()
 {
+    anyKeyProg = NULL;
+    anyKeyOffset = 0;
+    for (int index = 0; index < INT_LIB_KEY_HANDLERS_CAPACITY; index++) {
+        inputProc[index].program = NULL;
+        inputProc[index].proc = 0;
+    }
     dialogClose();
     intExtraClose();
 
@@ -2051,10 +2154,10 @@ void intlibClose()
     nevs_close();
 
     if (callbacks != NULL) {
-        myfree(callbacks, __FILE__, __LINE__); // "..\\int\\INTLIB.C", 1976
+        myfree(callbacks, __FILE__, __LINE__);
         callbacks = NULL;
-        numCallbacks = 0;
     }
+    numCallbacks = 0;
 }
 
 // 0x45AD60
@@ -2086,6 +2189,8 @@ static bool intLibDoInput(int key)
 // 0x45ADCC
 void initIntlib()
 {
+    interpretRegisterWaitFunc(checkMovie);
+    interpretRegisterWaitFunc(checkDialog);
     windowAddInputFunc(intLibDoInput);
 
     interpretAddFunc(0x806A, op_fillwin3x3);
@@ -2180,8 +2285,14 @@ void initIntlib()
 // 0x45B2C8
 void interpretRegisterProgramDeleteCallback(IntLibProgramDeleteCallback* callback)
 {
+    if (callback == NULL || numCallbacks >= 1024) {
+        return;
+    }
     int index;
     for (index = 0; index < numCallbacks; index++) {
+        if (callbacks[index] == callback) {
+            return;
+        }
         if (callbacks[index] == NULL) {
             break;
         }
@@ -2202,15 +2313,23 @@ void interpretRegisterProgramDeleteCallback(IntLibProgramDeleteCallback* callbac
 // 0x45B39C
 void removeProgramReferences(Program* program)
 {
+    if (program == NULL) {
+        return;
+    }
+    if (program == anyKeyProg) {
+        anyKeyProg = NULL;
+        anyKeyOffset = 0;
+    }
     for (int index = 0; index < INT_LIB_KEY_HANDLERS_CAPACITY; index++) {
         if (program == inputProc[index].program) {
             inputProc[index].program = NULL;
+            inputProc[index].proc = 0;
         }
     }
 
     intExtraRemoveProgramReferences(program);
 
-    for (int index = 0; index < numCallbacks; index++) {
+    for (int index = 0; callbacks != NULL && index < numCallbacks; index++) {
         IntLibProgramDeleteCallback* callback = callbacks[index];
         if (callback != NULL) {
             callback(program);

@@ -1,4 +1,5 @@
 #include "game/select.h"
+#include "game/safe_text.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -772,7 +773,7 @@ static bool select_display_stats()
 
     // NAME
     str = object_name(obj_dude);
-    strcpy(text, str);
+    bounded_copy(text, sizeof(text), str);
 
     length = text_width(text);
     text_to_buf(select_window_buffer + CS_WINDOW_WIDTH * y + CS_WINDOW_NAME_MID_X - (length / 2), text, 160, CS_WINDOW_WIDTH, colorTable[992]);
@@ -904,7 +905,7 @@ static bool select_display_stats()
     messageListItem.num = 16;
     text[0] = '\0';
     if (message_search(&misc_message_file, &messageListItem)) {
-        strcpy(text, messageListItem.text);
+        bounded_copy(text, sizeof(text), messageListItem.text);
     }
 
     length = text_width(text);
@@ -920,7 +921,7 @@ static bool select_display_stats()
     y += vh;
 
     str = stat_name(STAT_ARMOR_CLASS);
-    strcpy(text, str);
+    bounded_copy(text, sizeof(text), str);
 
     length = text_width(text);
     text_to_buf(select_window_buffer + CS_WINDOW_WIDTH * y + CS_WINDOW_SECONDARY_STAT_MID_X - length, text, length, CS_WINDOW_WIDTH, colorTable[992]);
@@ -937,7 +938,7 @@ static bool select_display_stats()
     messageListItem.num = 15;
     text[0] = '\0';
     if (message_search(&misc_message_file, &messageListItem)) {
-        strcpy(text, messageListItem.text);
+        bounded_copy(text, sizeof(text), messageListItem.text);
     }
 
     length = text_width(text);
@@ -953,7 +954,7 @@ static bool select_display_stats()
     y += vh;
 
     str = stat_name(STAT_MELEE_DAMAGE);
-    strcpy(text, str);
+    bounded_copy(text, sizeof(text), str);
 
     length = text_width(text);
     text_to_buf(select_window_buffer + CS_WINDOW_WIDTH * y + CS_WINDOW_SECONDARY_STAT_MID_X - length, text, length, CS_WINDOW_WIDTH, colorTable[992]);
@@ -974,7 +975,7 @@ static bool select_display_stats()
         y += vh;
 
         str = skill_name(skills[index]);
-        strcpy(text, str);
+        bounded_copy(text, sizeof(text), str);
 
         length = text_width(text);
         text_to_buf(select_window_buffer + CS_WINDOW_WIDTH * y + CS_WINDOW_SECONDARY_STAT_MID_X - length, text, length, CS_WINDOW_WIDTH, colorTable[992]);
@@ -994,7 +995,7 @@ static bool select_display_stats()
         y += vh;
 
         str = trait_name(traits[index]);
-        strcpy(text, str);
+        bounded_copy(text, sizeof(text), str);
 
         length = text_width(text);
         text_to_buf(select_window_buffer + CS_WINDOW_WIDTH * y + CS_WINDOW_SECONDARY_STAT_MID_X - length, text, length, CS_WINDOW_WIDTH, colorTable[992]);

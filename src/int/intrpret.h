@@ -175,6 +175,15 @@ typedef struct Program {
     bool exited;
     ProgramStack* stackValues;
     ProgramStack* returnStackValues;
+    // Bounds for the loaded .int image and its tables (audit Scope B
+    // C2/C4/C6). Appended at the end so the legacy layout of the fields
+    // above (including the doEvents() head-save hack) is unchanged.
+    // identifiersSize/staticStringsSize are payload sizes, excluding the
+    // leading 4-byte size word of each table.
+    int dataSize;
+    int procedureCount;
+    int identifiersSize;
+    int staticStringsSize;
 } Program;
 
 typedef char*(InterpretMangleFunc)(char* fileName);
@@ -183,6 +192,9 @@ typedef unsigned int(InterpretTimerFunc)();
 typedef void(OpcodeHandler)(Program* program);
 
 void interpretSetTimeFunc(InterpretTimerFunc* timerFunc, int timerTick);
+// Register a native wait callback so script-restored checkWaitFunc values
+// can be validated against an allowlist (audit Scope B C1).
+void interpretRegisterWaitFunc(InterpretCheckWaitFunc* func);
 char* interpretMangleName(char* fileName);
 void interpretOutputFunc(InterpretOutputFunc* func);
 int interpretOutput(const char* format, ...);

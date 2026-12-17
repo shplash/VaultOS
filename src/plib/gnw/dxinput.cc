@@ -55,6 +55,7 @@ bool dxinput_unacquire_mouse()
 // 0x4E053C
 bool dxinput_get_mouse_state(MouseData* mouseState)
 {
+    if (mouseState == NULL) return false;
     // CE: This function is sometimes called outside loops calling `get_input`
     // and subsequently `GNW95_process_message`, so mouse events might not be
     // handled by SDL yet.
@@ -97,7 +98,7 @@ bool dxinput_flush_keyboard_buffer()
 // 0x4E0650
 bool dxinput_read_keyboard_buffer(KeyboardData* keyboardData)
 {
-    return true;
+    return keyboardData != NULL;
 }
 
 // 0x4E070C
@@ -127,9 +128,17 @@ void handleMouseEvent(SDL_Event* event)
     // Mouse movement and buttons are accumulated in SDL itself and will be
     // processed later in `mouseDeviceGetData` via `SDL_GetRelativeMouseState`.
 
+    if (event == NULL) return;
     if (event->type == SDL_MOUSEWHEEL) {
-        gMouseWheelDeltaX += event->wheel.x;
-        gMouseWheelDeltaY += event->wheel.y;
+        // Saturate instead of overflowing on an event flood.
+        long long x = (long long)gMouseWheelDeltaX + event->wheel.x;
+        long long y = (long long)gMouseWheelDeltaY + event->wheel.y;
+        if (x > 100000) x = 100000;
+        if (x < -100000) x = -100000;
+        if (y > 100000) y = 100000;
+        if (y < -100000) y = -100000;
+        gMouseWheelDeltaX = (int)x;
+        gMouseWheelDeltaY = (int)y;
     }
 }
 

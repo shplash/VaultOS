@@ -22,7 +22,15 @@ static ButtonGroup btn_grp[BUTTON_GROUP_LIST_CAPACITY];
 static Button* button_create(int win, int x, int y, int width, int height, int mouseEnterEventCode, int mouseExitEventCode, int mouseDownEventCode, int mouseUpEventCode, int flags, unsigned char* up, unsigned char* dn, unsigned char* hover);
 static bool button_under_mouse(Button* button, Rect* rect);
 static int button_check_group(Button* button);
-static void button_draw(Button* button, Window* window, unsigned char* data, bool draw, Rect* bound, bool sound);
+static bool button_draw(Button* button, Window* window, unsigned char* data, bool draw, Rect* bound, bool sound);
+
+// A callback may delete its own button and/or window (win_debug does).
+// Anything needed after invoking one is captured beforehand and the
+// button/window are re-found by id before being touched again.
+static bool button_still_exists(int btn, Button* button)
+{
+    return button != NULL && GNW_find_button(btn, NULL) == button;
+}
 
 // 0x4C4320
 int win_register_button(int win, int x, int y, int width, int height, int mouseEnterEventCode, int mouseExitEventCode, int mouseDownEventCode, int mouseUpEventCode, unsigned char* up, unsigned char* dn, unsigned char* hover, int flags)
@@ -60,18 +68,23 @@ int win_register_text_button(int win, int x, int y, int mouseEnterEventCode, int
         return -1;
     }
 
-    if (w == NULL) {
+    if (w == NULL || title == NULL) {
         return -1;
     }
 
-    int buttonWidth = text_width(title) + 16;
-    int buttonHeight = text_height() + 7;
-    unsigned char* normal = (unsigned char*)mem_malloc(buttonWidth * buttonHeight);
+    int titleWidth = text_width(title);
+    int titleHeight = text_height();
+    if (titleWidth < 0 || titleWidth > 4096 || titleHeight <= 0 || titleHeight > 256) {
+        return -1;
+    }
+    int buttonWidth = titleWidth + 16;
+    int buttonHeight = titleHeight + 7;
+    unsigned char* normal = (unsigned char*)mem_malloc((size_t)buttonWidth * (size_t)buttonHeight);
     if (normal == NULL) {
         return -1;
     }
 
-    unsigned char* pressed = (unsigned char*)mem_malloc(buttonWidth * buttonHeight);
+    unsigned char* pressed = (unsigned char*)mem_malloc((size_t)buttonWidth * (size_t)buttonHeight);
     if (pressed == NULL) {
         mem_free(normal);
         return -1;
@@ -80,48 +93,48 @@ int win_register_text_button(int win, int x, int y, int mouseEnterEventCode, int
     if (w->color == 256 && GNW_texture != NULL) {
         // TODO: Incomplete.
     } else {
-        buf_fill(normal, buttonWidth, buttonHeight, buttonWidth, w->color);
-        buf_fill(pressed, buttonWidth, buttonHeight, buttonWidth, w->color);
+        buf_fill(normal, buttonWidth, buttonHeight, buttonWidth, w->color & 0xFF);
+        buf_fill(pressed, buttonWidth, buttonHeight, buttonWidth, w->color & 0xFF);
     }
 
     lighten_buf(normal, buttonWidth, buttonHeight, buttonWidth);
 
-    text_to_buf(normal + buttonWidth * 3 + 8, title, buttonWidth, buttonWidth, colorTable[GNW_wcolor[3]]);
+    text_to_buf(normal + buttonWidth * 3 + 8, title, titleWidth, buttonWidth, colorTable[GNW_wcolor[3] & 0x7FFF]);
     draw_shaded_box(normal,
         buttonWidth,
         2,
         2,
         buttonWidth - 3,
         buttonHeight - 3,
-        colorTable[GNW_wcolor[1]],
-        colorTable[GNW_wcolor[2]]);
+        colorTable[GNW_wcolor[1] & 0x7FFF],
+        colorTable[GNW_wcolor[2] & 0x7FFF]);
     draw_shaded_box(normal,
         buttonWidth,
         1,
         1,
         buttonWidth - 2,
         buttonHeight - 2,
-        colorTable[GNW_wcolor[1]],
-        colorTable[GNW_wcolor[2]]);
+        colorTable[GNW_wcolor[1] & 0x7FFF],
+        colorTable[GNW_wcolor[2] & 0x7FFF]);
     draw_box(normal, buttonWidth, 0, 0, buttonWidth - 1, buttonHeight - 1, colorTable[0]);
 
-    text_to_buf(pressed + buttonWidth * 4 + 9, title, buttonWidth, buttonWidth, colorTable[GNW_wcolor[3]]);
+    text_to_buf(pressed + buttonWidth * 4 + 9, title, titleWidth, buttonWidth, colorTable[GNW_wcolor[3] & 0x7FFF]);
     draw_shaded_box(pressed,
         buttonWidth,
         2,
         2,
         buttonWidth - 3,
         buttonHeight - 3,
-        colorTable[GNW_wcolor[2]],
-        colorTable[GNW_wcolor[1]]);
+        colorTable[GNW_wcolor[2] & 0x7FFF],
+        colorTable[GNW_wcolor[1] & 0x7FFF]);
     draw_shaded_box(pressed,
         buttonWidth,
         1,
         1,
         buttonWidth - 2,
         buttonHeight - 2,
-        colorTable[GNW_wcolor[2]],
-        colorTable[GNW_wcolor[1]]);
+        colorTable[GNW_wcolor[2] & 0x7FFF],
+        colorTable[GNW_wcolor[1] & 0x7FFF]);
     draw_box(pressed, buttonWidth, 0, 0, buttonWidth - 1, buttonHeight - 1, colorTable[0]);
 
     Button* button = button_create(win,
@@ -294,6 +307,10 @@ static Button* button_create(int win, int x, int y, int width, int height, int m
     if (w == NULL) {
         return NULL;
     }
+    if (width <= 0 || height <= 0 || width > 4096 || height > 4096
+        || x < -10000 || x > 10000 || y < -10000 || y > 10000) {
+        return NULL;
+    }
 
     Button* button = (Button*)mem_malloc(sizeof(*button));
     if (button == NULL) {
@@ -380,6 +397,9 @@ int GNW_check_buttons(Window* w, int* keyCodePtr)
     Button* clickedButton;
     Button* button;
 
+    if (w == NULL || keyCodePtr == NULL) {
+        return -1;
+    }
     if ((w->flags & WINDOW_HIDDEN) != 0) {
         return -1;
     }
@@ -425,9 +445,12 @@ int GNW_check_buttons(Window* w, int* keyCodePtr)
                 last_button_winID = w->id;
 
                 if (!(hoveredButton->flags & BUTTON_FLAG_DISABLED)) {
-                    if (hoveredButton->mouseExitProc != NULL) {
-                        hoveredButton->mouseExitProc(hoveredButton->id, *keyCodePtr);
-                        if (!(hoveredButton->flags & BUTTON_FLAG_0x40)) {
+                    ButtonCallback* proc = hoveredButton->mouseExitProc;
+                    if (proc != NULL) {
+                        int btnId = hoveredButton->id;
+                        int flags = hoveredButton->flags;
+                        proc(btnId, *keyCodePtr);
+                        if (!(flags & BUTTON_FLAG_0x40)) {
                             *keyCodePtr = -1;
                         }
                     }
@@ -452,9 +475,12 @@ int GNW_check_buttons(Window* w, int* keyCodePtr)
                 last_button_winID = w->id;
 
                 if (!(clickedButton->flags & BUTTON_FLAG_DISABLED)) {
-                    if (clickedButton->mouseEnterProc != NULL) {
-                        clickedButton->mouseEnterProc(clickedButton->id, *keyCodePtr);
-                        if (!(clickedButton->flags & BUTTON_FLAG_0x40)) {
+                    ButtonCallback* proc = clickedButton->mouseEnterProc;
+                    if (proc != NULL) {
+                        int btnId = clickedButton->id;
+                        int flags = clickedButton->flags;
+                        proc(btnId, *keyCodePtr);
+                        if (!(flags & BUTTON_FLAG_0x40)) {
                             *keyCodePtr = -1;
                         }
                     }
@@ -485,9 +511,12 @@ int GNW_check_buttons(Window* w, int* keyCodePtr)
                     v26->hoveredButton = NULL;
 
                     if (!(v28->flags & BUTTON_FLAG_DISABLED)) {
-                        if (v28->mouseExitProc != NULL) {
-                            v28->mouseExitProc(v28->id, *keyCodePtr);
-                            if (!(v28->flags & BUTTON_FLAG_0x40)) {
+                        ButtonCallback* proc = v28->mouseExitProc;
+                        if (proc != NULL) {
+                            int btnId = v28->id;
+                            int flags = v28->flags;
+                            proc(btnId, *keyCodePtr);
+                            if (!(flags & BUTTON_FLAG_0x40)) {
                                 *keyCodePtr = -1;
                             }
                         }
@@ -522,7 +551,7 @@ int GNW_check_buttons(Window* w, int* keyCodePtr)
                                 if ((button->flags & BUTTON_FLAG_0x02) != 0) {
                                     if ((button->flags & BUTTON_FLAG_CHECKED) != 0) {
                                         if (!(button->flags & BUTTON_FLAG_0x04)) {
-                                            if (button->buttonGroup != NULL) {
+                                            if (button->buttonGroup != NULL && button->buttonGroup->currChecked > 0) {
                                                 button->buttonGroup->currChecked--;
                                             }
 
@@ -581,7 +610,7 @@ int GNW_check_buttons(Window* w, int* keyCodePtr)
                                 if (!(v49->flags & BUTTON_FLAG_0x02)) {
                                     if (v49->flags & BUTTON_FLAG_CHECKED) {
                                         if (!(v49->flags & BUTTON_FLAG_0x04)) {
-                                            if (v49->buttonGroup != NULL) {
+                                            if (v49->buttonGroup != NULL && v49->buttonGroup->currChecked > 0) {
                                                 v49->buttonGroup->currChecked--;
                                             }
 
@@ -615,7 +644,7 @@ int GNW_check_buttons(Window* w, int* keyCodePtr)
                                 }
                             } else {
                                 if (v49->flags & BUTTON_FLAG_CHECKED) {
-                                    if (v49->buttonGroup != NULL) {
+                                    if (v49->buttonGroup != NULL && v49->buttonGroup->currChecked > 0) {
                                         v49->buttonGroup->currChecked--;
                                     }
                                 }
@@ -653,29 +682,43 @@ int GNW_check_buttons(Window* w, int* keyCodePtr)
             button = button->next;
         }
 
+        int winId = w->id;
+        int btnId = button != NULL ? button->id : -1;
+        int btnFlags = button != NULL ? button->flags : 0;
         if (button != NULL) {
-            if ((button->flags & BUTTON_FLAG_0x10) != 0
+            if ((btnFlags & BUTTON_FLAG_0x10) != 0
                 && (mouseEvent & MOUSE_EVENT_ANY_BUTTON_DOWN) != 0
                 && (mouseEvent & MOUSE_EVENT_ANY_BUTTON_REPEAT) == 0) {
-                win_drag(w->id);
-                button_draw(button, w, button->normalImage, true, NULL, true);
+                win_drag(winId);
+                // Dragging processes input; the button/window may be gone.
+                Window* w2 = NULL;
+                Button* b2 = GNW_find_button(btnId, &w2);
+                if (b2 != button || w2 == NULL) {
+                    return 0;
+                }
+                button_draw(button, w2, button->normalImage, true, NULL, true);
+                if (!button_still_exists(btnId, button)) {
+                    return 0;
+                }
+                btnFlags = button->flags;
             }
         } else if ((w->flags & WINDOW_FLAG_0x80) != 0) {
             v25 |= mouseEvent << 8;
             if ((mouseEvent & MOUSE_EVENT_ANY_BUTTON_DOWN) != 0
                 && (mouseEvent & MOUSE_EVENT_ANY_BUTTON_REPEAT) == 0) {
-                win_drag(w->id);
+                win_drag(winId);
+                if (GNW_find(winId) == NULL) {
+                    return 0;
+                }
             }
         }
 
-        last_button_winID = w->id;
+        last_button_winID = winId;
 
-        if (button != NULL) {
-            if (cb != NULL) {
-                cb(button->id, *keyCodePtr);
-                if (!(button->flags & BUTTON_FLAG_0x40)) {
-                    *keyCodePtr = -1;
-                }
+        if (button != NULL && cb != NULL) {
+            cb(btnId, *keyCodePtr);
+            if (!(btnFlags & BUTTON_FLAG_0x40)) {
+                *keyCodePtr = -1;
             }
         }
 
@@ -697,13 +740,15 @@ int GNW_check_buttons(Window* w, int* keyCodePtr)
         w->hoveredButton = NULL;
     }
 
-    if (*keyCodePtr != -1) {
+    if (*keyCodePtr != -1 && hoveredButton != NULL) {
         last_button_winID = w->id;
-
         if ((hoveredButton->flags & BUTTON_FLAG_DISABLED) == 0) {
-            if (hoveredButton->mouseExitProc != NULL) {
-                hoveredButton->mouseExitProc(hoveredButton->id, *keyCodePtr);
-                if (!(hoveredButton->flags & BUTTON_FLAG_0x40)) {
+            ButtonCallback* proc = hoveredButton->mouseExitProc;
+            if (proc != NULL) {
+                int btnId = hoveredButton->id;
+                int flags = hoveredButton->flags;
+                proc(btnId, *keyCodePtr);
+                if (!(flags & BUTTON_FLAG_0x40)) {
                     *keyCodePtr = -1;
                 }
             }
@@ -713,8 +758,9 @@ int GNW_check_buttons(Window* w, int* keyCodePtr)
 
     if (hoveredButton != NULL) {
         if ((hoveredButton->flags & BUTTON_FLAG_DISABLED) == 0) {
-            if (hoveredButton->mouseExitProc != NULL) {
-                hoveredButton->mouseExitProc(hoveredButton->id, *keyCodePtr);
+            ButtonCallback* proc = hoveredButton->mouseExitProc;
+            if (proc != NULL) {
+                proc(hoveredButton->id, *keyCodePtr);
             }
         }
     }
@@ -722,28 +768,32 @@ int GNW_check_buttons(Window* w, int* keyCodePtr)
     return -1;
 }
 
+
 // 0x4C52CC
 static bool button_under_mouse(Button* button, Rect* rect)
 {
+    if (button == NULL || rect == NULL) {
+        return false;
+    }
     if (!mouse_click_in(rect->ulx, rect->uly, rect->lrx, rect->lry)) {
         return false;
     }
-
     if (button->mask == NULL) {
         return true;
     }
-
     int x;
     int y;
     mouse_get_position(&x, &y);
     x -= rect->ulx;
     y -= rect->uly;
-
-    int width = button->rect.lrx - button->rect.ulx + 1;
-    return button->mask[width * y + x] != 0;
+    long long width = (long long)button->rect.lrx - button->rect.ulx + 1;
+    long long height = (long long)button->rect.lry - button->rect.uly + 1;
+    if (width <= 0 || height <= 0 || x < 0 || y < 0 || x >= width || y >= height) {
+        return false;
+    }
+    return button->mask[(size_t)width * (size_t)y + (size_t)x] != 0;
 }
 
-// 0x4C5334
 int win_button_winID(int btn)
 {
     if (!GNW_win_init_flag) {
@@ -802,62 +852,69 @@ int win_delete_button(int btn)
     return 0;
 }
 
+
 // 0x4C542C
 void GNW_delete_button(Button* button)
 {
+    if (button == NULL) {
+        return;
+    }
     if ((button->flags & BUTTON_FLAG_GRAPHIC) == 0) {
-        if (button->normalImage != NULL) {
-            mem_free(button->normalImage);
-        }
-
-        if (button->pressedImage != NULL) {
-            mem_free(button->pressedImage);
-        }
-
-        if (button->hoverImage != NULL) {
-            mem_free(button->hoverImage);
-        }
-
-        if (button->disabledNormalImage != NULL) {
-            mem_free(button->disabledNormalImage);
-        }
-
-        if (button->disabledPressedImage != NULL) {
-            mem_free(button->disabledPressedImage);
-        }
-
-        if (button->disabledHoverImage != NULL) {
-            mem_free(button->disabledHoverImage);
+        // The same owned image may be aliased across states; free each
+        // distinct pointer once.
+        unsigned char* images[6] = {
+            button->normalImage, button->pressedImage, button->hoverImage,
+            button->disabledNormalImage, button->disabledPressedImage,
+            button->disabledHoverImage,
+        };
+        for (int index = 0; index < 6; index++) {
+            if (images[index] == NULL) continue;
+            bool duplicate = false;
+            for (int prev = 0; prev < index; prev++) {
+                if (images[prev] == images[index]) duplicate = true;
+            }
+            if (!duplicate) {
+                mem_free(images[index]);
+            }
         }
     }
 
     ButtonGroup* buttonGroup = button->buttonGroup;
     if (buttonGroup != NULL) {
-        for (int index = 0; index < buttonGroup->buttonsLength; index++) {
+        if ((button->flags & BUTTON_FLAG_CHECKED) != 0
+            && buttonGroup->currChecked > 0) {
+            buttonGroup->currChecked--;
+        }
+        int length = buttonGroup->buttonsLength;
+        if (length < 0) length = 0;
+        if (length > BUTTON_GROUP_BUTTON_LIST_CAPACITY) {
+            length = BUTTON_GROUP_BUTTON_LIST_CAPACITY;
+        }
+        for (int index = 0; index < length; index++) {
             if (button == buttonGroup->buttons[index]) {
-                for (; index < buttonGroup->buttonsLength - 1; index++) {
+                for (; index < length - 1; index++) {
                     buttonGroup->buttons[index] = buttonGroup->buttons[index + 1];
                 }
-
-                buttonGroup->buttonsLength--;
-
+                buttonGroup->buttons[length - 1] = NULL;
+                buttonGroup->buttonsLength = length - 1;
                 break;
             }
         }
+        button->buttonGroup = NULL;
     }
 
     mem_free(button);
 }
 
-// 0x4C54E8
 void win_delete_button_win(int btn, int inputEvent)
 {
     Button* button;
     Window* w;
 
     button = GNW_find_button(btn, &w);
-    if (button != NULL) {
-        win_delete(w->id);
+    if (button != NULL && w != NULL) {
+        int winId = w->id;
+        win_delete(winId);
         GNW_add_input_buffer(inputEvent);
     }
 }
@@ -868,7 +925,7 @@ int button_new_id()
     int btn;
 
     btn = 1;
-    while (GNW_find_button(btn, NULL) != NULL) {
+    while (btn < 1000000 && GNW_find_button(btn, NULL) != NULL) {
         btn++;
     }
 
@@ -949,7 +1006,7 @@ int win_set_button_rest_state(int btn, bool checked, int flags)
                     button_draw(button, w, button->normalImage, true, NULL, false);
                 }
 
-                if (button->buttonGroup != NULL) {
+                if (button->buttonGroup != NULL && button->buttonGroup->currChecked > 0) {
                     button->buttonGroup->currChecked--;
                 }
 
@@ -981,121 +1038,178 @@ int win_set_button_rest_state(int btn, bool checked, int flags)
     return 0;
 }
 
+
 // 0x4C56E4
 int win_group_check_buttons(int buttonCount, int* btns, int maxChecked, RadioButtonCallback* func)
 {
-    if (!GNW_win_init_flag) {
+    if (!GNW_win_init_flag || btns == NULL) {
         return -1;
     }
-
-    if (buttonCount >= BUTTON_GROUP_BUTTON_LIST_CAPACITY) {
+    if (buttonCount <= 0 || buttonCount >= BUTTON_GROUP_BUTTON_LIST_CAPACITY) {
         return -1;
+    }
+    if (maxChecked < 0 || maxChecked > buttonCount) {
+        return -1;
+    }
+    // Resolve and validate everything before mutating any group/button, so
+    // a bad id cannot leave a half-registered group behind.
+    Button* resolved[BUTTON_GROUP_BUTTON_LIST_CAPACITY];
+    for (int buttonIndex = 0; buttonIndex < buttonCount; buttonIndex++) {
+        Button* button = GNW_find_button(btns[buttonIndex], NULL);
+        if (button == NULL || button->buttonGroup != NULL) {
+            return -1;
+        }
+        for (int prev = 0; prev < buttonIndex; prev++) {
+            if (resolved[prev] == button) {
+                return -1;
+            }
+        }
+        resolved[buttonIndex] = button;
     }
 
     for (int groupIndex = 0; groupIndex < BUTTON_GROUP_LIST_CAPACITY; groupIndex++) {
         ButtonGroup* buttonGroup = &(btn_grp[groupIndex]);
         if (buttonGroup->buttonsLength == 0) {
             buttonGroup->currChecked = 0;
-
             for (int buttonIndex = 0; buttonIndex < buttonCount; buttonIndex++) {
-                Button* button = GNW_find_button(btns[buttonIndex], NULL);
-                if (button == NULL) {
-                    return -1;
-                }
-
+                Button* button = resolved[buttonIndex];
                 buttonGroup->buttons[buttonIndex] = button;
-
                 button->buttonGroup = buttonGroup;
-
                 if ((button->flags & BUTTON_FLAG_CHECKED) != 0) {
                     buttonGroup->currChecked++;
                 }
             }
-
             buttonGroup->buttonsLength = buttonCount;
             buttonGroup->maxChecked = maxChecked;
             buttonGroup->func = func;
             return 0;
         }
     }
-
     return -1;
 }
+
 
 // 0x4C57A4
 int win_group_radio_buttons(int buttonCount, int* btns)
 {
-    if (!GNW_win_init_flag) {
+    if (!GNW_win_init_flag || btns == NULL || buttonCount <= 0) {
         return -1;
     }
-
     if (win_group_check_buttons(buttonCount, btns, 1, NULL) == -1) {
         return -1;
     }
-
     Button* button = GNW_find_button(btns[0], NULL);
-    ButtonGroup* buttonGroup = button->buttonGroup;
-
-    for (int index = 0; index < buttonGroup->buttonsLength; index++) {
-        Button* v1 = buttonGroup->buttons[index];
-        v1->flags |= BUTTON_FLAG_RADIO;
+    if (button == NULL || button->buttonGroup == NULL) {
+        return -1;
     }
-
+    ButtonGroup* buttonGroup = button->buttonGroup;
+    int length = buttonGroup->buttonsLength;
+    if (length < 0) length = 0;
+    if (length > BUTTON_GROUP_BUTTON_LIST_CAPACITY) {
+        length = BUTTON_GROUP_BUTTON_LIST_CAPACITY;
+    }
+    for (int index = 0; index < length; index++) {
+        Button* v1 = buttonGroup->buttons[index];
+        if (v1 != NULL) {
+            v1->flags |= BUTTON_FLAG_RADIO;
+        }
+    }
     return 0;
 }
+
 
 // 0x4C57FC
 static int button_check_group(Button* button)
 {
-    if (button->buttonGroup == NULL) {
+    if (button == NULL || button->buttonGroup == NULL) {
         return 0;
     }
+    ButtonGroup* group = button->buttonGroup;
+    int btnId = button->id;
 
     if ((button->flags & BUTTON_FLAG_RADIO) != 0) {
-        if (button->buttonGroup->currChecked > 0) {
-            for (int index = 0; index < button->buttonGroup->buttonsLength; index++) {
-                Button* otherButton = button->buttonGroup->buttons[index];
+        if (group->currChecked > 0) {
+            int length = group->buttonsLength;
+            if (length < 0) length = 0;
+            if (length > BUTTON_GROUP_BUTTON_LIST_CAPACITY) {
+                length = BUTTON_GROUP_BUTTON_LIST_CAPACITY;
+            }
+            for (int index = 0; index < length; index++) {
+                // Re-read through the group each time: a callback below
+                // may have deleted buttons (shrinking the group).
+                if (index >= group->buttonsLength) break;
+                Button* otherButton = group->buttons[index];
+                if (otherButton == NULL || otherButton == button) continue;
                 if ((otherButton->flags & BUTTON_FLAG_CHECKED) != 0) {
                     otherButton->flags &= ~BUTTON_FLAG_CHECKED;
-
-                    Window* w;
+                    Window* w = NULL;
                     GNW_find_button(otherButton->id, &w);
-                    button_draw(otherButton, w, otherButton->normalImage, true, NULL, true);
-
-                    if (otherButton->leftMouseUpProc != NULL) {
-                        otherButton->leftMouseUpProc(otherButton->id, otherButton->leftMouseUpEventCode);
+                    if (w != NULL) {
+                        button_draw(otherButton, w, otherButton->normalImage, true, NULL, true);
+                    }
+                    if (!button_still_exists(btnId, button)) {
+                        return -1;
+                    }
+                    if (button_still_exists(otherButton->id, otherButton)
+                        && otherButton->leftMouseUpProc != NULL) {
+                        ButtonCallback* proc = otherButton->leftMouseUpProc;
+                        int otherId = otherButton->id;
+                        int eventCode = otherButton->leftMouseUpEventCode;
+                        proc(otherId, eventCode);
+                        if (!button_still_exists(btnId, button)) {
+                            return -1;
+                        }
                     }
                 }
             }
         }
-
         if ((button->flags & BUTTON_FLAG_CHECKED) == 0) {
-            button->buttonGroup->currChecked++;
+            group->currChecked++;
         }
-
         return 0;
     }
 
-    if (button->buttonGroup->currChecked < button->buttonGroup->maxChecked) {
+    if (group->currChecked < group->maxChecked) {
         if ((button->flags & BUTTON_FLAG_CHECKED) == 0) {
-            button->buttonGroup->currChecked++;
+            group->currChecked++;
         }
-
         return 0;
     }
 
-    if (button->buttonGroup->func != NULL) {
-        button->buttonGroup->func(button->id);
+    if (group->func != NULL) {
+        RadioButtonCallback* func = group->func;
+        func(btnId);
     }
-
     return -1;
 }
 
+
 // 0x4C58C0
-static void button_draw(Button* button, Window* w, unsigned char* data, bool draw, Rect* bound, bool sound)
+// Returns false if a sound callback deleted the button or its window.
+static bool button_draw(Button* button, Window* w, unsigned char* data, bool draw, Rect* bound, bool sound)
 {
+    if (button == NULL || w == NULL || w->buffer == NULL) {
+        return false;
+    }
+    int btnId = button->id;
+    int winId = w->id;
     unsigned char* previousImage = NULL;
+    unsigned char* pressedImage = button->pressedImage;
+    unsigned char* normalImage = button->normalImage;
+    ButtonCallback* pressSoundFunc = button->pressSoundFunc;
+    ButtonCallback* releaseSoundFunc = button->releaseSoundFunc;
+    int downEventCode = button->lefMouseDownEventCode;
+    int upEventCode = button->leftMouseUpEventCode;
+
     if (data != NULL) {
+        long long buttonWidth = (long long)button->rect.lrx - button->rect.ulx + 1;
+        long long buttonHeight = (long long)button->rect.lry - button->rect.uly + 1;
+        if (buttonWidth <= 0 || buttonHeight <= 0
+            || buttonWidth > 4096 || buttonHeight > 4096
+            || w->width <= 0 || w->height <= 0) {
+            return true;
+        }
+
         Rect v2;
         rectCopy(&v2, &(button->rect));
         rectOffset(&v2, w->rect.ulx, w->rect.uly);
@@ -1103,19 +1217,30 @@ static void button_draw(Button* button, Window* w, unsigned char* data, bool dra
         Rect v3;
         if (bound != NULL) {
             if (rect_inside_bound(&v2, bound, &v2) == -1) {
-                return;
+                return true;
             }
-
             rectCopy(&v3, &v2);
             rectOffset(&v3, -w->rect.ulx, -w->rect.uly);
         } else {
             rectCopy(&v3, &(button->rect));
         }
+        // Clip to the window buffer.
+        if (v3.ulx < 0) v3.ulx = 0;
+        if (v3.uly < 0) v3.uly = 0;
+        if (v3.lrx >= w->width) v3.lrx = w->width - 1;
+        if (v3.lry >= w->height) v3.lry = w->height - 1;
+        if (v3.lrx < v3.ulx || v3.lry < v3.uly) {
+            return true;
+        }
+        // Keep the refresh rect in sync with the clipped draw rect.
+        v2.ulx = w->rect.ulx + v3.ulx;
+        v2.uly = w->rect.uly + v3.uly;
+        v2.lrx = w->rect.ulx + v3.lrx;
+        v2.lry = w->rect.uly + v3.lry;
 
         if (data == button->normalImage && (button->flags & BUTTON_FLAG_CHECKED)) {
             data = button->pressedImage;
         }
-
         if (button->flags & BUTTON_FLAG_DISABLED) {
             if (data == button->normalImage) {
                 data = button->disabledNormalImage;
@@ -1134,61 +1259,57 @@ static void button_draw(Button* button, Window* w, unsigned char* data, bool dra
             }
         }
 
-        if (data) {
+        if (data != NULL) {
+            int width = (int)buttonWidth;
+            int drawWidth = v3.lrx - v3.ulx + 1;
+            int drawHeight = v3.lry - v3.uly + 1;
+            unsigned char* src = data
+                + (size_t)(v3.uly - button->rect.uly) * (size_t)width
+                + (v3.ulx - button->rect.ulx);
+            unsigned char* dest = w->buffer
+                + (size_t)v3.uly * (size_t)w->width + v3.ulx;
             if (!draw) {
-                int width = button->rect.lrx - button->rect.ulx + 1;
                 if ((button->flags & BUTTON_FLAG_TRANSPARENT) != 0) {
-                    trans_buf_to_buf(
-                        data + (v3.uly - button->rect.uly) * width + v3.ulx - button->rect.ulx,
-                        v3.lrx - v3.ulx + 1,
-                        v3.lry - v3.uly + 1,
-                        width,
-                        w->buffer + w->width * v3.uly + v3.ulx,
-                        w->width);
+                    trans_buf_to_buf(src, drawWidth, drawHeight, width, dest, w->width);
                 } else {
-                    buf_to_buf(
-                        data + (v3.uly - button->rect.uly) * width + v3.ulx - button->rect.ulx,
-                        v3.lrx - v3.ulx + 1,
-                        v3.lry - v3.uly + 1,
-                        width,
-                        w->buffer + w->width * v3.uly + v3.ulx,
-                        w->width);
+                    buf_to_buf(src, drawWidth, drawHeight, width, dest, w->width);
                 }
             }
-
             previousImage = button->currentImage;
             button->currentImage = data;
-
             if (draw) {
                 GNW_win_refresh(w, &v2, 0);
             }
         }
     }
 
-    if (sound) {
-        if (previousImage != data) {
-            if (data == button->pressedImage && button->pressSoundFunc != NULL) {
-                button->pressSoundFunc(button->id, button->lefMouseDownEventCode);
-            } else if (data == button->normalImage && button->releaseSoundFunc != NULL) {
-                button->releaseSoundFunc(button->id, button->leftMouseUpEventCode);
-            }
+    if (sound && previousImage != data) {
+        if (data == pressedImage && pressSoundFunc != NULL) {
+            pressSoundFunc(btnId, downEventCode);
+        } else if (data == normalImage && releaseSoundFunc != NULL) {
+            releaseSoundFunc(btnId, upEventCode);
         }
     }
+    return button_still_exists(btnId, button) && GNW_find(winId) == w;
 }
+
 
 // 0x4C5B10
 void GNW_button_refresh(Window* w, Rect* rect)
 {
+    if (w == NULL || rect == NULL) {
+        return;
+    }
     Button* button = w->buttonListHead;
     if (button != NULL) {
         while (button->next != NULL) {
             button = button->next;
         }
     }
-
     while (button != NULL) {
+        Button* prev = button->prev;
         button_draw(button, w, button->currentImage, false, rect, false);
-        button = button->prev;
+        button = prev;
     }
 }
 
@@ -1198,39 +1319,52 @@ int win_button_press_and_release(int btn)
     if (!GNW_win_init_flag) {
         return -1;
     }
-
-    Window* w;
+    Window* w = NULL;
     Button* button = GNW_find_button(btn, &w);
-    if (button == NULL) {
+    if (button == NULL || w == NULL) {
         return -1;
     }
 
+    // Capture everything before any callback: the down callback may
+    // delete this button and its whole window (win_debug does).
+    int flags = button->flags;
+    int downEventCode = button->lefMouseDownEventCode;
+    int upEventCode = button->leftMouseUpEventCode;
+    ButtonCallback* downProc = button->leftMouseDownProc;
+    ButtonCallback* upProc = button->leftMouseUpProc;
+
     button_draw(button, w, button->pressedImage, true, NULL, true);
-
-    if (button->leftMouseDownProc != NULL) {
-        button->leftMouseDownProc(btn, button->lefMouseDownEventCode);
-
-        if ((button->flags & BUTTON_FLAG_0x40) != 0) {
-            GNW_add_input_buffer(button->lefMouseDownEventCode);
-        }
-    } else {
-        if (button->lefMouseDownEventCode != -1) {
-            GNW_add_input_buffer(button->lefMouseDownEventCode);
-        }
+    if (!button_still_exists(btn, button)) {
+        return 0;
     }
 
+    if (downProc != NULL) {
+        downProc(btn, downEventCode);
+        if ((flags & BUTTON_FLAG_0x40) != 0) {
+            GNW_add_input_buffer(downEventCode);
+        }
+    } else if (downEventCode != -1) {
+        GNW_add_input_buffer(downEventCode);
+    }
+
+    // Re-find before drawing/invoking the up callback.
+    w = NULL;
+    button = GNW_find_button(btn, &w);
+    if (button == NULL || w == NULL) {
+        return 0;
+    }
     button_draw(button, w, button->normalImage, true, NULL, true);
+    if (!button_still_exists(btn, button)) {
+        return 0;
+    }
 
-    if (button->leftMouseUpProc != NULL) {
-        button->leftMouseUpProc(btn, button->leftMouseUpEventCode);
-
-        if ((button->flags & BUTTON_FLAG_0x40) != 0) {
-            GNW_add_input_buffer(button->leftMouseUpEventCode);
+    if (upProc != NULL) {
+        upProc(btn, upEventCode);
+        if ((flags & BUTTON_FLAG_0x40) != 0) {
+            GNW_add_input_buffer(upEventCode);
         }
-    } else {
-        if (button->leftMouseUpEventCode != -1) {
-            GNW_add_input_buffer(button->leftMouseUpEventCode);
-        }
+    } else if (upEventCode != -1) {
+        GNW_add_input_buffer(upEventCode);
     }
 
     return 0;

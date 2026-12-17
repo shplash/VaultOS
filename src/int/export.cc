@@ -39,6 +39,9 @@ static ExternalVariable varHashTable[1013];
 // 0x439A10
 static unsigned int hashName(const char* identifier)
 {
+    if (identifier == NULL) {
+        identifier = "";
+    }
     unsigned int v1 = 0;
     const char* pch = identifier;
     while (*pch != '\0') {
@@ -171,23 +174,32 @@ static ExternalVariable* findEmptyVar(const char* identifier)
 // 0x439D7C
 int exportStoreVariable(Program* program, const char* name, ProgramValue& programValue)
 {
+    if (name == NULL) {
+        return 1;
+    }
     ExternalVariable* exportedVariable = findVar(name);
     if (exportedVariable == NULL) {
         return 1;
     }
 
-    if ((exportedVariable->value.opcode & VALUE_TYPE_MASK) == VALUE_TYPE_STRING) {
-        myfree(exportedVariable->stringValue, __FILE__, __LINE__); // "..\\int\\EXPORT.C", 169
+    if ((exportedVariable->value.opcode & VALUE_TYPE_MASK) == VALUE_TYPE_STRING
+        && exportedVariable->stringValue != NULL) {
+        myfree(exportedVariable->stringValue, __FILE__, __LINE__);
+        exportedVariable->stringValue = NULL;
     }
 
     if ((programValue.opcode & VALUE_TYPE_MASK) == VALUE_TYPE_STRING) {
-        if (program != NULL) {
-            const char* stringValue = interpretGetString(program, programValue.opcode, programValue.integerValue);
-            exportedVariable->value.opcode = VALUE_TYPE_DYNAMIC_STRING;
-
-            exportedVariable->stringValue = (char*)mymalloc(strlen(stringValue) + 1, __FILE__, __LINE__); // "..\\int\\EXPORT.C", 175
-            strcpy(exportedVariable->stringValue, stringValue);
+        const char* stringValue = program != NULL
+            ? interpretGetString(program, programValue.opcode, programValue.integerValue)
+            : "";
+        if (stringValue == NULL) {
+            stringValue = "";
         }
+        exportedVariable->value.opcode = VALUE_TYPE_DYNAMIC_STRING;
+        exportedVariable->value.pointerValue = NULL;
+        exportedVariable->value.integerValue = 0;
+        exportedVariable->stringValue = (char*)mymalloc(strlen(stringValue) + 1, __FILE__, __LINE__);
+        strcpy(exportedVariable->stringValue, stringValue);
     } else {
         exportedVariable->value = programValue;
     }
@@ -198,6 +210,9 @@ int exportStoreVariable(Program* program, const char* name, ProgramValue& progra
 // 0x439ED4
 int exportFetchVariable(Program* program, const char* name, ProgramValue& value)
 {
+    if (name == NULL || program == NULL) {
+        return 1;
+    }
     ExternalVariable* exportedVariable = findVar(name);
     if (exportedVariable == NULL) {
         return 1;
@@ -205,7 +220,7 @@ int exportFetchVariable(Program* program, const char* name, ProgramValue& value)
 
     if ((exportedVariable->value.opcode & VALUE_TYPE_MASK) == VALUE_TYPE_STRING) {
         value.opcode = exportedVariable->value.opcode;
-        value.integerValue = interpretAddString(program, exportedVariable->stringValue);
+        value.integerValue = interpretAddString(program, exportedVariable->stringValue != NULL ? exportedVariable->stringValue : (char*)"");
     } else {
         value = exportedVariable->value;
     }
@@ -216,16 +231,22 @@ int exportFetchVariable(Program* program, const char* name, ProgramValue& value)
 // 0x439FB8
 int exportExportVariable(Program* program, const char* identifier)
 {
+    if (program == NULL || program->name == NULL || identifier == NULL) {
+        return 1;
+    }
     const char* programName = program->name;
     ExternalVariable* exportedVariable = findVar(identifier);
 
     if (exportedVariable != NULL) {
-        if (compat_stricmp(exportedVariable->programName, programName) != 0) {
+        if (exportedVariable->programName == NULL
+            || compat_stricmp(exportedVariable->programName, programName) != 0) {
             return 1;
         }
 
-        if ((exportedVariable->value.opcode & VALUE_TYPE_MASK) == VALUE_TYPE_STRING) {
-            myfree(exportedVariable->stringValue, __FILE__, __LINE__); // "..\\int\\EXPORT.C", 234
+        if ((exportedVariable->value.opcode & VALUE_TYPE_MASK) == VALUE_TYPE_STRING
+            && exportedVariable->stringValue != NULL) {
+            myfree(exportedVariable->stringValue, __FILE__, __LINE__);
+            exportedVariable->stringValue = NULL;
         }
     } else {
         exportedVariable = findEmptyVar(identifier);
@@ -234,12 +255,15 @@ int exportExportVariable(Program* program, const char* identifier)
         }
 
         strncpy(exportedVariable->name, identifier, 31);
+        exportedVariable->name[31] = '\0';
+        exportedVariable->stringValue = NULL;
 
         exportedVariable->programName = (char*)mymalloc(strlen(programName) + 1, __FILE__, __LINE__); // // "..\\int\\EXPORT.C", 243
         strcpy(exportedVariable->programName, programName);
     }
 
     exportedVariable->value.opcode = VALUE_TYPE_INT;
+    exportedVariable->value.pointerValue = NULL;
     exportedVariable->value.integerValue = 0;
 
     return 0;
@@ -269,19 +293,35 @@ void exportClose()
     for (int index = 0; index < 1013; index++) {
         ExternalVariable* exportedVariable = &(varHashTable[index]);
 
-        if (exportedVariable->name[0] != '\0') {
-            myfree(exportedVariable->programName, __FILE__, __LINE__); // ..\\int\\EXPORT.C, 274
+        if (exportedVariable->programName != NULL) {
+            myfree(exportedVariable->programName, __FILE__, __LINE__);
+            exportedVariable->programName = NULL;
         }
 
-        if (exportedVariable->value.opcode == VALUE_TYPE_DYNAMIC_STRING) {
-            myfree(exportedVariable->stringValue, __FILE__, __LINE__); // ..\\int\\EXPORT.C, 276
+        if (exportedVariable->stringValue != NULL) {
+            myfree(exportedVariable->stringValue, __FILE__, __LINE__);
+            exportedVariable->stringValue = NULL;
         }
+
+        exportedVariable->name[0] = '\0';
+        exportedVariable->value.opcode = 0;
+        exportedVariable->value.pointerValue = NULL;
+        exportedVariable->value.integerValue = 0;
+
+        ExternalProcedure* externalProcedure = &(procHashTable[index]);
+        externalProcedure->name[0] = '\0';
+        externalProcedure->program = NULL;
+        externalProcedure->argumentCount = 0;
+        externalProcedure->address = 0;
     }
 }
 
 // 0x43A08C
 Program* exportFindProcedure(const char* identifier, int* addressPtr, int* argumentCountPtr)
 {
+    if (identifier == NULL || addressPtr == NULL || argumentCountPtr == NULL) {
+        return NULL;
+    }
     ExternalProcedure* externalProcedure = findProc(identifier);
     if (externalProcedure == NULL) {
         return NULL;
@@ -300,6 +340,10 @@ Program* exportFindProcedure(const char* identifier, int* addressPtr, int* argum
 // 0x43A0B0
 int exportExportProcedure(Program* program, const char* identifier, int address, int argumentCount)
 {
+    if (program == NULL || identifier == NULL || argumentCount < 0 || argumentCount > 1024
+        || address < 0 || address > program->dataSize - 2) {
+        return 1;
+    }
     ExternalProcedure* externalProcedure = findProc(identifier);
     if (externalProcedure != NULL) {
         if (program != externalProcedure->program) {
@@ -312,6 +356,7 @@ int exportExportProcedure(Program* program, const char* identifier, int address,
         }
 
         strncpy(externalProcedure->name, identifier, 31);
+        externalProcedure->name[31] = '\0';
     }
 
     externalProcedure->argumentCount = argumentCount;
@@ -329,7 +374,8 @@ void exportClearAllVariables()
         if (exportedVariable->name[0] != '\0') {
             if ((exportedVariable->value.opcode & VALUE_TYPE_MASK) == VALUE_TYPE_STRING) {
                 if (exportedVariable->stringValue != NULL) {
-                    myfree(exportedVariable->stringValue, __FILE__, __LINE__); // "..\\int\\EXPORT.C", 387
+                    myfree(exportedVariable->stringValue, __FILE__, __LINE__);
+                    exportedVariable->stringValue = NULL;
                 }
             }
 
@@ -340,6 +386,8 @@ void exportClearAllVariables()
 
             exportedVariable->name[0] = '\0';
             exportedVariable->value.opcode = 0;
+            exportedVariable->value.pointerValue = NULL;
+            exportedVariable->value.integerValue = 0;
         }
     }
 }

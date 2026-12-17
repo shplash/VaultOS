@@ -80,6 +80,10 @@ int queue_load(DB_FILE* stream)
         return -1;
     }
 
+    if (count < 0 || count > 100000) {
+        return -1;
+    }
+
     queue = NULL;
 
     QueueListNode** nextPtr = &queue;
@@ -123,6 +127,12 @@ int queue_load(DB_FILE* stream)
                 }
                 obj = obj_find_next();
             }
+        }
+
+        if (queueListNode->type < 0 || queueListNode->type >= EVENT_TYPE_COUNT) {
+            mem_free(queueListNode);
+            rc = -1;
+            break;
         }
 
         queueListNode->owner = obj;

@@ -36,4 +36,11 @@ bool launcher_disc_open(const char* path, LauncherDiscImage* image,
 bool launcher_disc_extract(const LauncherDiscImage& image, const LauncherDiscFile& file,
     const char* destination, LauncherDiscProgress progress, void* context, std::string* error);
 
+// As above, but every folder created between `root` and the destination is
+// checked: a symlinked folder below the root is refused rather than written
+// through, so an extraction cannot leave the tree it was given.
+bool launcher_disc_extract_under(const LauncherDiscImage& image, const LauncherDiscFile& file,
+    const char* destination, const char* root, LauncherDiscProgress progress, void* context,
+    std::string* error);
+
 #endif /* FALLOUT_LAUNCHER_LAUNCHER_DISC_H_ */

@@ -1,4 +1,5 @@
 #include "game/scripts.h"
+#include "game/safe_text.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -539,10 +540,10 @@ Program* loadProgram(const char* name)
 {
     char path[COMPAT_MAX_PATH];
 
-    strcpy(path, cd_path_base);
-    strcat(path, script_path_base);
-    strcat(path, name);
-    strcat(path, ".int");
+    bounded_copy(path, sizeof(path), cd_path_base);
+    bounded_append(path, sizeof(path), script_path_base);
+    bounded_append(path, sizeof(path), name);
+    bounded_append(path, sizeof(path), ".int");
 
     return allocateProgram(path);
 }
@@ -618,7 +619,7 @@ static void script_chk_critters()
                 scriptListExtent = scriptListExtent->next;
             }
 
-            if (scriptListExtent != NULL) {
+            if (scriptListExtent != NULL && scriptIndex < scriptListExtent->length) {
                 Script* script = &(scriptListExtent->scripts[scriptIndex]);
                 exec_script_proc(script->scr_id, proc);
             }
@@ -1089,14 +1090,19 @@ int scripts_request_steal_container(Object* a1, Object* a2)
 // 0x4928D0
 void script_make_path(char* path)
 {
-    strcpy(path, cd_path_base);
-    strcat(path, script_path_base);
+    // All callers pass a COMPAT_MAX_PATH buffer.
+    bounded_copy(path, COMPAT_MAX_PATH, cd_path_base);
+    bounded_append(path, COMPAT_MAX_PATH, script_path_base);
 }
 
 // 0x492924
 int exec_script_proc(int sid, int action)
 {
     if (!script_engine_running) {
+        return -1;
+    }
+
+    if (action < 0 || action >= SCRIPT_PROC_COUNT) {
         return -1;
     }
 
@@ -1209,7 +1215,7 @@ int scr_find_str_run_info(int scr_script_idx, int* run_info_flags, int sid)
     }
 
     script_make_path(path);
-    strcat(path, "scripts.lst");
+    bounded_append(path, sizeof(path), "scripts.lst");
 
     stream = db_fopen(path, "rt");
     if (stream == NULL) {
@@ -1238,7 +1244,13 @@ int scr_find_str_run_info(int scr_script_idx, int* run_info_flags, int sid)
                 sep = strstr(sep, "local_vars=");
                 if (sep != NULL) {
                     if (scr_ptr(sid, &script) != -1) {
-                        script->scr_num_local_vars = atoi(sep + 11);
+                        long localVars = strtol(sep + 11, NULL, 10);
+                        if (localVars < 0) {
+                            localVars = 0;
+                        } else if (localVars > 10000) {
+                            localVars = 10000;
+                        }
+                        script->scr_num_local_vars = (int)localVars;
                     } else {
                         rc = -1;
                     }
@@ -1271,7 +1283,7 @@ static int scr_index_to_name(int scr_script_idx, char* name, size_t size)
     }
 
     script_make_path(path);
-    strcat(path, "scripts.lst");
+    bounded_append(path, sizeof(path), "scripts.lst");
 
     stream = db_fopen(path, "rt");
     if (stream == NULL) {
@@ -1614,7 +1626,7 @@ static int scr_header_load()
     num_script_indexes = 0;
 
     script_make_path(path);
-    strcat(path, "scripts.lst");
+    bounded_append(path, sizeof(path), "scripts.lst");
 
     stream = db_fopen(path, "rt");
     if (stream == NULL) {
@@ -1846,6 +1858,18 @@ static int scr_read_ScriptSubNode(Script* scr, DB_FILE* stream)
         scr->scr_num_local_vars = 0;
     }
 
+    // Save-controlled local-var offset/count are later used as
+    // map_local_vars[offset .. offset+count) in memmove/memcpy.
+    // Reject impossible values here; the exact bound against
+    // num_map_local_vars is checked again at each use site.
+    if (scr->scr_num_local_vars < 0 || scr->scr_num_local_vars > 10000
+        || scr->scr_local_var_offset < -1 || scr->scr_local_var_offset > 1000000) {
+        return -1;
+    }
+    if (scr->scr_num_local_vars == 0) {
+        scr->scr_local_var_offset = -1;
+    }
+
     return 0;
 }
 
@@ -1860,6 +1884,10 @@ static int scr_read_ScriptNode(ScriptListExtent* scriptExtent, DB_FILE* stream)
     }
 
     if (db_freadInt(stream, &(scriptExtent->length)) != 0) {
+        return -1;
+    }
+
+    if (scriptExtent->length < 0 || scriptExtent->length > SCRIPT_LIST_EXTENT_SIZE) {
         return -1;
     }
 
@@ -1879,6 +1907,10 @@ int scr_load(DB_FILE* stream)
 
         int scriptsCount = 0;
         if (db_freadInt(stream, &scriptsCount) == -1) {
+            return -1;
+        }
+
+        if (scriptsCount < 0 || scriptsCount > 65536) {
             return -1;
         }
 
@@ -1951,7 +1983,14 @@ int scr_load(DB_FILE* stream)
 // 0x493FD8
 int scr_ptr(int sid, Script** scriptPtr)
 {
+    if (scriptPtr == NULL) {
+        return -1;
+    }
     *scriptPtr = NULL;
+
+    if (SID_TYPE(sid) < 0 || SID_TYPE(sid) >= SCRIPT_TYPE_COUNT) {
+        return -1;
+    }
 
     if (sid == -1) {
         return -1;
@@ -1999,6 +2038,10 @@ static int scr_new_id(int scriptType)
 // 0x4940D0
 int scr_new(int* sidPtr, int scriptType)
 {
+    if (sidPtr == NULL || scriptType < 0 || scriptType >= SCRIPT_TYPE_COUNT) {
+        return -1;
+    }
+
     ScriptList* scriptList = &(scriptlists[scriptType]);
     ScriptListExtent* scriptListExtent = scriptList->tail;
     if (scriptList->head != NULL) {
@@ -2075,6 +2118,16 @@ int scr_remove_local_vars(Script* script)
 
     if (script->scr_num_local_vars != 0) {
         int oldMapLocalVarsCount = num_map_local_vars;
+        if (script->scr_num_local_vars < 0
+            || script->scr_local_var_offset < 0
+            || script->scr_local_var_offset > oldMapLocalVarsCount
+            || script->scr_num_local_vars > oldMapLocalVarsCount - script->scr_local_var_offset
+            || map_local_vars == NULL) {
+            // Corrupt offset/count: do not memmove/realloc based on it.
+            script->scr_num_local_vars = 0;
+            script->scr_local_var_offset = -1;
+            return -1;
+        }
         if (oldMapLocalVarsCount > 0 && script->scr_local_var_offset >= 0) {
             num_map_local_vars -= script->scr_num_local_vars;
 
@@ -2111,7 +2164,7 @@ int scr_remove_local_vars(Script* script)
 // 0x494384
 int scr_remove(int sid)
 {
-    if (sid == -1) {
+    if (sid == -1 || SID_TYPE(sid) < 0 || SID_TYPE(sid) >= SCRIPT_TYPE_COUNT) {
         return -1;
     }
 
@@ -2620,9 +2673,22 @@ int scr_get_local_var(int sid, int variable, ProgramValue& value)
         scr_find_str_run_info(script->scr_script_idx, &(script->run_info_flags), sid);
     }
 
+    if (variable < 0 || variable >= script->scr_num_local_vars) {
+        value.opcode = VALUE_TYPE_INT;
+        value.integerValue = -1;
+        return -1;
+    }
+
     if (script->scr_num_local_vars > 0) {
         if (script->scr_local_var_offset == -1) {
             script->scr_local_var_offset = map_malloc_local_var(script->scr_num_local_vars);
+        }
+        if (script->scr_local_var_offset < 0
+            || script->scr_local_var_offset > num_map_local_vars
+            || variable >= num_map_local_vars - script->scr_local_var_offset) {
+            value.opcode = VALUE_TYPE_INT;
+            value.integerValue = -1;
+            return -1;
         }
 
         if (map_get_local_var(script->scr_local_var_offset + variable, value) == -1) {
@@ -2653,8 +2719,17 @@ int scr_set_local_var(int sid, int variable, ProgramValue& value)
         return -1;
     }
 
+    if (variable < 0 || variable >= script->scr_num_local_vars) {
+        return -1;
+    }
+
     if (script->scr_local_var_offset == -1) {
         script->scr_local_var_offset = map_malloc_local_var(script->scr_num_local_vars);
+    }
+    if (script->scr_local_var_offset < 0
+        || script->scr_local_var_offset > num_map_local_vars
+        || variable >= num_map_local_vars - script->scr_local_var_offset) {
+        return -1;
     }
 
     map_set_local_var(script->scr_local_var_offset + variable, value);

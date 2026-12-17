@@ -1,4 +1,5 @@
 #include "game/skilldex.h"
+#include "game/safe_text.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -313,7 +314,7 @@ static int skilldex_start()
     int nameY = ((ginfo[SKILLDEX_FRM_BUTTON_OFF].height - lineHeight) / 2) + 1;
     for (int index = 0; index < SKILLDEX_SKILL_COUNT; index++) {
         char name[MESSAGE_LIST_ITEM_FIELD_MAX_SIZE];
-        strcpy(name, getmsg(&skldxmsg, &mesg, 102 + index));
+        bounded_copy(name, sizeof(name), getmsg(&skldxmsg, &mesg, 102 + index));
 
         int nameX = ((ginfo[SKILLDEX_FRM_BUTTON_OFF].width - text_width(name)) / 2) + 1;
         if (nameX < 0) {

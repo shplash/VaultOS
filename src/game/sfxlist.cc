@@ -1,4 +1,5 @@
 #include "game/sfxlist.h"
+#include "game/safe_text.h"
 
 #include <limits.h>
 #include <stdio.h>
@@ -151,13 +152,14 @@ int sfxl_name(int tag, char** pathPtr)
 
     char* name = sfxl_list[index].name;
 
-    char* path = (char*)mem_malloc(strlen(sfxl_effect_path) + strlen(name) + 1);
+    size_t pathSize = strlen(sfxl_effect_path) + strlen(name) + 1;
+    char* path = (char*)mem_malloc(pathSize);
     if (path == NULL) {
         return SFXL_ERR;
     }
 
-    strcpy(path, sfxl_effect_path);
-    strcat(path, name);
+    bounded_copy(path, pathSize, sfxl_effect_path);
+    bounded_append(path, pathSize, name);
 
     *pathPtr = path;
 
@@ -272,13 +274,14 @@ static int sfxl_get_names()
         return SFXL_ERR;
     }
 
-    char* pattern = (char*)mem_malloc(strlen(sfxl_effect_path) + strlen(extension) + 1);
+    size_t patternSize = strlen(sfxl_effect_path) + strlen(extension) + 1;
+    char* pattern = (char*)mem_malloc(patternSize);
     if (pattern == NULL) {
         return SFXL_ERR;
     }
 
-    strcpy(pattern, sfxl_effect_path);
-    strcat(pattern, extension);
+    bounded_copy(pattern, patternSize, sfxl_effect_path);
+    bounded_append(pattern, patternSize, extension);
 
     char** fileNameList;
     sfxl_files_total = db_get_file_list(pattern, &fileNameList, NULL, 0);
@@ -338,13 +341,13 @@ static int sfxl_get_sizes()
         return SFXL_ERR;
     }
 
-    strcpy(path, sfxl_effect_path);
+    bounded_copy(path, sfxl_effect_path_len + 13, sfxl_effect_path);
 
     char* fileName = path + sfxl_effect_path_len;
 
     for (int index = 0; index < sfxl_files_total; index++) {
         SoundEffectsListEntry* entry = &(sfxl_list[index]);
-        strcpy(fileName, entry->name);
+        bounded_copy(fileName, 13, entry->name);
 
         if (db_dir_entry(path, &de) != 0) {
             mem_free(path);
@@ -370,12 +373,14 @@ static int sfxl_get_sizes()
                     return 1;
                 }
 
-                int channels;
-                int sampleRate;
-                int sampleCount;
+                int channels = 0;
+                int sampleRate = 0;
+                int sampleCount = 0;
                 AudioDecoder* ad = Create_AudioDecoder(sfxl_ad_reader, stream, &channels, &sampleRate, &sampleCount);
-                entry->dataSize = 2 * sampleCount;
-                AudioDecoder_Close(ad);
+                entry->dataSize = ad != NULL && sampleCount > 0 ? 2 * sampleCount : de.length;
+                if (ad != NULL) {
+                    AudioDecoder_Close(ad);
+                }
                 db_fclose(stream);
             }
             break;

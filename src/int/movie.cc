@@ -208,6 +208,7 @@ static DB_FILE* alphaHandle;
 
 // 0x637418
 static unsigned char* alphaBuf;
+static unsigned long alphaBufSize;
 
 static SDL_Surface* gMovieSdlSurface = NULL;
 
@@ -235,7 +236,9 @@ void movieSetFunc(MovieStartFunc* startFunc, MovieEndFunc* endFunc)
 // 0x47840C
 static void* movieMalloc(size_t size)
 {
-    return mymalloc(size, __FILE__, __LINE__); // "..\\int\\MOVIE.C", 209
+    if (size == 0) size = 1;
+    if (size > 256u * 1024 * 1024) return NULL;
+    return mymalloc(size, __FILE__, __LINE__);
 }
 
 // 0x478424
@@ -247,20 +250,24 @@ static void movieFree(void* ptr)
 // 0x47843C
 static bool movieRead(void* handle, void* buf, int count)
 {
-    return db_fread(buf, 1, count, reinterpret_cast<DB_FILE*>(handle)) == count;
+    if (handle == NULL || buf == NULL || count < 0) return false;
+    if (count == 0) return true;
+    return db_fread(buf, 1, count, reinterpret_cast<DB_FILE*>(handle)) == (size_t)count;
 }
 
 static void movieScaleFrame(unsigned char* dest, int destWidth, int destHeight, int destPitch, const unsigned char* src, int srcWidth, int srcHeight, int srcPitch)
 {
-    if (dest == NULL || src == NULL || destWidth <= 0 || destHeight <= 0 || srcWidth <= 0 || srcHeight <= 0) {
+    if (dest == NULL || src == NULL || destWidth <= 0 || destHeight <= 0
+        || srcWidth <= 0 || srcHeight <= 0
+        || destWidth > 16384 || destHeight > 16384 || srcWidth > 16384 || srcHeight > 16384
+        || destPitch < destWidth || srcPitch < srcWidth) {
         return;
     }
-
     for (int y = 0; y < destHeight; y++) {
-        const unsigned char* srcRow = src + (y * srcHeight / destHeight) * srcPitch;
-        unsigned char* destRow = dest + y * destPitch;
+        const unsigned char* srcRow = src + (size_t)((long long)y * srcHeight / destHeight) * srcPitch;
+        unsigned char* destRow = dest + (size_t)y * destPitch;
         for (int x = 0; x < destWidth; x++) {
-            destRow[x] = srcRow[x * srcWidth / destWidth];
+            destRow[x] = srcRow[(long long)x * srcWidth / destWidth];
         }
     }
 }
@@ -271,7 +278,11 @@ static void movie_MVE_ShowFrame(SDL_Surface* surface, int srcWidth, int srcHeigh
     // The screen surfaces are rebuilt when the window changes size, and on iOS
     // that can land between two movie frames. A frame with nothing to draw into
     // is dropped rather than blitted through a NULL surface.
-    if (surface == NULL || gSdlSurface == NULL || gSdlTextureSurface == NULL) {
+    if (surface == NULL || gSdlSurface == NULL || gSdlTextureSurface == NULL
+        || surface->pixels == NULL || gSdlSurface->pixels == NULL
+        || srcWidth <= 0 || srcHeight <= 0 || srcWidth > 16384 || srcHeight > 16384
+        || srcX < 0 || srcY < 0 || srcX + srcWidth > surface->w
+        || srcY + srcHeight > surface->h || surface->pitch < srcWidth) {
         return;
     }
 
@@ -283,6 +294,9 @@ static void movie_MVE_ShowFrame(SDL_Surface* surface, int srcWidth, int srcHeigh
 
     const int winWidth = winRect.lrx - winRect.ulx + 1;
     const int winHeight = winRect.lry - winRect.uly + 1;
+    if (winWidth <= 0 || winHeight <= 0 || winWidth > 16384 || winHeight > 16384) {
+        return;
+    }
 
     SDL_Rect destRect;
 
@@ -390,7 +404,15 @@ static void movie_MVE_ShowFrame(SDL_Surface* surface, int srcWidth, int srcHeigh
 
     const bool needsScale = destRect.w != srcRect.w || destRect.h != srcRect.h;
 
-    if (scaleToWindow && indexedFrames && needsScale) {
+    const bool destInBounds = destRect.x >= 0 && destRect.y >= 0
+        && destRect.w > 0 && destRect.h > 0
+        && destRect.x + destRect.w <= gSdlSurface->w
+        && destRect.y + destRect.h <= gSdlSurface->h
+        && gSdlSurface->pitch >= gSdlSurface->w;
+    if (destRect.w <= 0 || destRect.h <= 0) {
+        return;
+    }
+    if (scaleToWindow && indexedFrames && needsScale && destInBounds) {
         // Scale indexed pixels ourselves. SDL_BlitScaled leaves some 8-bit
         // movie frames blank, and the engine's drawScaled helper has a broken
         // upscaling path (it can repeat the first source pixel across a row).
@@ -407,10 +429,9 @@ static void movie_MVE_ShowFrame(SDL_Surface* surface, int srcWidth, int srcHeigh
         } else {
             SDL_BlitScaled(surface, &srcRect, gSdlSurface, &destRect);
         }
-    } else if (scaleToWindow) {
-        // At native size, retain the original direct blit. Only use the local
-        // scaler when the frame actually needs to grow or shrink.
-        SDL_BlitSurface(surface, &srcRect, gSdlSurface, &destRect);
+    } else if (scaleToWindow && needsScale) {
+        // Partially off-screen: SDL clips, the manual scaler does not.
+        SDL_BlitScaled(surface, &srcRect, gSdlSurface, &destRect);
     } else {
         SDL_BlitSurface(surface, &srcRect, gSdlSurface, &destRect);
     }
@@ -421,13 +442,13 @@ static void movie_MVE_ShowFrame(SDL_Surface* surface, int srcWidth, int srcHeigh
 // 0x478710
 static void movieShowFrame(SDL_Surface* a1, int a2, int a3, int a4, int a5, int a6, int a7, int a8, int a9)
 {
-    if (GNWWin == -1) {
+    if (GNWWin == -1 || a1 == NULL || a1->pixels == NULL
+        || a2 <= 0 || a3 <= 0 || a2 > 16384 || a3 > 16384 || a1->pitch < a2) {
         return;
     }
-
     lastMovieBW = a2;
     gMovieSdlSurface = a1;
-    lastMovieBH = a2;
+    lastMovieBH = a3;
     lastMovieW = a6;
     lastMovieH = a7;
     lastMovieX = a4;
@@ -446,7 +467,7 @@ static void movieShowFrame(SDL_Surface* a1, int a2, int a3, int a4, int a5, int 
     if (movieFrameGrabFunc != NULL) {
         movieFrameGrabFunc(static_cast<unsigned char*>(a1->pixels), a2, a3, a1->pitch);
     } else {
-        MovieBlitFunc* func = showFrameFuncs[movieAlphaFlag][movieScaleFlag][movieSubRectFlag];
+        MovieBlitFunc* func = showFrameFuncs[movieAlphaFlag ? 1 : 0][movieScaleFlag ? 1 : 0][movieSubRectFlag ? 1 : 0];
         if (func(GNWWin, static_cast<unsigned char*>(a1->pixels), a2, a3, a1->pitch) != 0) {
             if (preDrawFunc != NULL) {
                 preDrawFunc(GNWWin, &movieRect);
@@ -475,8 +496,16 @@ void movieSetCaptureFrameFunc(MovieCaptureFrameProc* func)
 static int movieScaleSubRect(int win, unsigned char* data, int width, int height, int pitch)
 {
     int windowWidth = win_width(win);
+    int windowHeight = win_height(win);
+    if (data == NULL || width <= 0 || height <= 0 || pitch < width
+        || windowWidth <= 0 || windowHeight <= 0 || win_get_buf(win) == NULL
+        || movieX < 0 || movieY < 0 || movieX >= windowWidth || movieY >= windowHeight
+        || height > windowHeight - movieY || height > movieH) {
+        movieFlags |= 0x01;
+        return 0;
+    }
     unsigned char* windowBuffer = win_get_buf(win) + windowWidth * movieY + movieX;
-    if (width * 4 / 3 > movieW) {
+    if ((long long)width * 4 / 3 > movieW || (long long)width * 4 / 3 > windowWidth - movieX) {
         movieFlags |= 0x01;
         return 0;
     }
@@ -525,7 +554,18 @@ static int movieScaleSubRectAlpha(int win, unsigned char* data, int width, int h
 static int blitAlpha(int win, unsigned char* data, int width, int height, int pitch)
 {
     int windowWidth = win_width(win);
+    int windowHeight = win_height(win);
     unsigned char* windowBuffer = win_get_buf(win);
+    if (data == NULL || alphaWindowBuf == NULL || alphaBuf == NULL || windowBuffer == NULL
+        || width <= 0 || height <= 0 || pitch < width
+        || movieX < 0 || movieY < 0 || movieX >= windowWidth || movieY >= windowHeight) {
+        return 0;
+    }
+    if (width > movieW) width = movieW;
+    if (height > movieH) height = movieH;
+    if (width > windowWidth - movieX) width = windowWidth - movieX;
+    if (height > windowHeight - movieY) height = windowHeight - movieY;
+    if (width <= 0 || height <= 0) return 0;
     alphaBltBuf(data, width, height, pitch, alphaWindowBuf, alphaBuf, windowBuffer + windowWidth * movieY + movieX, windowWidth);
     return 1;
 }
@@ -534,6 +574,12 @@ static int blitAlpha(int win, unsigned char* data, int width, int height, int pi
 static int movieScaleWindow(int win, unsigned char* data, int width, int height, int pitch)
 {
     int windowWidth = win_width(win);
+    int windowHeight = win_height(win);
+    if (data == NULL || width <= 0 || height <= 0 || pitch < width
+        || windowWidth <= 0 || height > windowHeight || win_get_buf(win) == NULL) {
+        movieFlags |= 1;
+        return 0;
+    }
     if (width != 3 * windowWidth / 4) {
         movieFlags |= 1;
         return 0;
@@ -563,17 +609,31 @@ static int movieScaleWindow(int win, unsigned char* data, int width, int height,
 static int blitNormal(int win, unsigned char* data, int width, int height, int pitch)
 {
     int windowWidth = win_width(win);
+    int windowHeight = win_height(win);
     unsigned char* windowBuffer = win_get_buf(win);
-    drawScaled(windowBuffer + windowWidth * movieY + movieX, movieW, movieH, windowWidth, data, width, height, pitch);
+    if (data == NULL || windowBuffer == NULL || width <= 0 || height <= 0 || pitch < width
+        || movieX < 0 || movieY < 0 || movieX >= windowWidth || movieY >= windowHeight) {
+        return 0;
+    }
+    int destWidth = movieW;
+    int destHeight = movieH;
+    if (destWidth > windowWidth - movieX) destWidth = windowWidth - movieX;
+    if (destHeight > windowHeight - movieY) destHeight = windowHeight - movieY;
+    if (destWidth <= 0 || destHeight <= 0) return 0;
+    drawScaled(windowBuffer + windowWidth * movieY + movieX, destWidth, destHeight, windowWidth, data, width, height, pitch);
     return 1;
 }
 
 // 0x478BEC
 static void movieSetPalette(unsigned char* palette, int start, int end)
 {
-    if (end != 0) {
-        paletteFunc(palette + start * 3, start, end + start - 1);
+    if (palette == NULL || paletteFunc == NULL || end <= 0) {
+        return;
     }
+    if (start < 0) start = 0;
+    if (start > 255) return;
+    if (end > 256 - start) end = 256 - start;
+    paletteFunc(palette + start * 3, start, end + start - 1);
 }
 
 // 0x478C18
@@ -613,9 +673,14 @@ static void cleanupMovie(int a1)
     }
 
     if (gMovieSdlSurface != NULL) {
-        if (SDL_LockSurface(gMovieSdlSurface) == 0) {
-            lastMovieBuffer = (unsigned char*)mymalloc(lastMovieBH * lastMovieBW, __FILE__, __LINE__); // "..\\int\\MOVIE.C", 802
-            buf_to_buf((unsigned char*)gMovieSdlSurface->pixels + gMovieSdlSurface->pitch * lastMovieSX + lastMovieSY, lastMovieBW, lastMovieBH, gMovieSdlSurface->pitch, lastMovieBuffer, lastMovieBW);
+        if (lastMovieBW > 0 && lastMovieBH > 0 && lastMovieBW <= 16384 && lastMovieBH <= 16384
+            && lastMovieSX >= 0 && lastMovieSY >= 0
+            && lastMovieSX + lastMovieBW <= gMovieSdlSurface->w
+            && lastMovieSY + lastMovieBH <= gMovieSdlSurface->h
+            && SDL_LockSurface(gMovieSdlSurface) == 0) {
+            lastMovieBuffer = (unsigned char*)mymalloc((size_t)lastMovieBH * lastMovieBW, __FILE__, __LINE__);
+            // NOTE: X/Y were transposed in the source offset.
+            buf_to_buf((unsigned char*)gMovieSdlSurface->pixels + gMovieSdlSurface->pitch * lastMovieSY + lastMovieSX, lastMovieBW, lastMovieBH, gMovieSdlSurface->pitch, lastMovieBuffer, lastMovieBW);
             SDL_UnlockSurface(gMovieSdlSurface);
         } else {
             debug_printf("Couldn't lock movie surface\n");
@@ -630,9 +695,14 @@ static void cleanupMovie(int a1)
 
     _MVE_ReleaseMem();
 
-    db_fclose(handle);
-
-    if (alphaWindowBuf != NULL) {
+    if (handle != NULL) {
+        db_fclose(handle);
+        handle = NULL;
+    }
+    if (alphaWindowBuf != NULL && GNWWin != -1 && win_get_buf(GNWWin) != NULL
+        && movieX >= 0 && movieY >= 0 && movieW > 0 && movieH > 0
+        && movieX + movieW <= win_width(GNWWin)
+        && movieY + movieH <= win_height(GNWWin)) {
         buf_to_buf(alphaWindowBuf, movieW, movieH, movieW, win_get_buf(GNWWin) + movieY * win_width(GNWWin) + movieX, win_width(GNWWin));
         win_draw_rect(GNWWin, &movieRect);
     }
@@ -643,8 +713,9 @@ static void cleanupMovie(int a1)
     }
 
     if (alphaBuf != NULL) {
-        myfree(alphaBuf, __FILE__, __LINE__); // "..\\int\\MOVIE.C", 840
+        myfree(alphaBuf, __FILE__, __LINE__);
         alphaBuf = NULL;
+        alphaBufSize = 0;
     }
 
     if (alphaWindowBuf != NULL) {
@@ -729,15 +800,15 @@ int movieSetFlags(int flags)
 // 0x47901C
 void movieSetSubtitleFont(int font)
 {
-    subtitleFont = font;
+    subtitleFont = (font < -1 || font > 10000) ? -1 : font;
 }
 
 // 0x479024
 void movieSetSubtitleColor(float r, float g, float b)
 {
-    subtitleR = (int)(r * 31.0f);
-    subtitleG = (int)(g * 31.0f);
-    subtitleB = (int)(b * 31.0f);
+    subtitleR = !(r >= 0.0f) ? 0 : (r > 1.0f ? 31 : (int)(r * 31.0f));
+    subtitleG = !(g >= 0.0f) ? 0 : (g > 1.0f ? 31 : (int)(g * 31.0f));
+    subtitleB = !(b >= 0.0f) ? 0 : (b > 1.0f ? 31 : (int)(b * 31.0f));
 }
 
 // 0x479060
@@ -766,6 +837,9 @@ static void cleanupLast()
 // 0x479120
 static DB_FILE* openFile(char* filePath)
 {
+    if (filePath == NULL || filePath[0] == '\0') {
+        return NULL;
+    }
     handle = db_fopen(filePath, "rb");
     if (handle == NULL) {
         if (failedOpenFunc == NULL) {
@@ -773,7 +847,8 @@ static DB_FILE* openFile(char* filePath)
             return 0;
         }
 
-        while (handle == NULL && failedOpenFunc(filePath) != 0) {
+        for (int attempt = 0; handle == NULL && attempt < 1000
+             && failedOpenFunc(filePath) != 0; attempt++) {
             handle = db_fopen(filePath, "rb");
         }
     }
@@ -783,6 +858,10 @@ static DB_FILE* openFile(char* filePath)
 // 0x479184
 static void openSubtitle(char* filePath)
 {
+    if (filePath == NULL || GNWWin == -1) {
+        movieFlags &= ~MOVIE_EXTENDED_FLAG_0x10;
+        return;
+    }
     subtitleW = win_width(GNWWin);
     subtitleH = text_height() + 4;
 
@@ -790,6 +869,10 @@ static void openSubtitle(char* filePath)
         filePath = subtitleFilenameFunc(filePath);
     }
 
+    if (filePath == NULL || strlen(filePath) >= COMPAT_MAX_PATH) {
+        movieFlags &= ~MOVIE_EXTENDED_FLAG_0x10;
+        return;
+    }
     char path[COMPAT_MAX_PATH];
     strcpy(path, filePath);
 
@@ -811,10 +894,11 @@ static void openSubtitle(char* filePath)
             break;
         }
 
-        MovieSubtitleListNode* subtitle = (MovieSubtitleListNode*)mymalloc(sizeof(*subtitle), __FILE__, __LINE__); // "..\\int\\MOVIE.C", 1050
+        if (subtitleCount >= 100000) break;
+        MovieSubtitleListNode* subtitle = (MovieSubtitleListNode*)mymalloc(sizeof(*subtitle), __FILE__, __LINE__);
         subtitle->next = NULL;
-
-        subtitleCount++;
+        subtitle->text = NULL;
+        subtitle->num = 0;
 
         char* pch;
 
@@ -841,8 +925,10 @@ static void openSubtitle(char* filePath)
             }
 
             prev = subtitle;
+            subtitleCount++;
         } else {
             debug_printf("subtitle: couldn't parse %s\n", string);
+            myfree(subtitle, __FILE__, __LINE__);
         }
     }
 
@@ -893,14 +979,14 @@ static void doSubtitle()
 
         win_fill(GNWWin, row.x, row.y, row.width, row.height, 0);
 
-        int oldFont;
+        int oldFont = text_curr();
         if (subtitleFont != -1) {
             oldFont = text_curr();
             text_font(subtitleFont);
         }
 
-        int colorIndex = (subtitleR << 10) | (subtitleG << 5) | subtitleB;
-        windowWrapLine(GNWWin, subtitleList->text, row.width, row.height, row.x, row.y, colorTable[colorIndex] | 0x2000000, TEXT_ALIGNMENT_CENTER);
+        int colorIndex = ((subtitleR & 31) << 10) | ((subtitleG & 31) << 5) | (subtitleB & 31);
+        windowWrapLine(GNWWin, subtitleList->text != NULL ? subtitleList->text : (char*)"", row.width, row.height, row.x, row.y, colorTable[colorIndex] | 0x2000000, TEXT_ALIGNMENT_CENTER);
 
         // Rect edges are inclusive, so the row ends on its last pixel rather
         // than one past it.
@@ -929,10 +1015,10 @@ static int movieStart(int win, char* filePath, int (*a3)())
     int v16;
     int v17;
 
-    if (running) {
+    if (running || win == -1 || filePath == NULL || filePath[0] == '\0'
+        || win_width(win) <= 0 || win_height(win) <= 0 || win_get_buf(win) == NULL) {
         return 1;
     }
-
     cleanupLast();
 
     handle = openFile(filePath);
@@ -967,7 +1053,14 @@ static int movieStart(int win, char* filePath, int (*a3)())
         v15 = 0;
     }
 
-    _MVE_rmPrepMovie(handle, v15, v16, v17);
+    if (_MVE_rmPrepMovie(handle, v15, v16, v17) < 0) {
+        // Any negative prep result is terminal: the movie library has
+        // already ended the movie, so unwind our own state instead of
+        // stepping a dead movie.
+        debug_printf("Movie prep failed\n");
+        cleanupMovie(1);
+        return 1;
+    }
 
     if (movieScaleFlag) {
         debug_printf("scaled\n");
@@ -980,29 +1073,36 @@ static int movieStart(int win, char* filePath, int (*a3)())
     }
 
     if (alphaHandle != NULL) {
-        unsigned long size;
-        db_freadLong(alphaHandle, &size);
-
-        short tmp;
-        db_freadInt16(alphaHandle, &tmp);
-        db_freadInt16(alphaHandle, &tmp);
-
-        alphaBuf = (unsigned char*)mymalloc(size, __FILE__, __LINE__); // "..\\int\\MOVIE.C", 1178
-        alphaWindowBuf = (unsigned char*)mymalloc(movieH * movieW, __FILE__, __LINE__); // "..\\int\\MOVIE.C", 1179
-
-        unsigned char* windowBuffer = win_get_buf(GNWWin);
-        buf_to_buf(windowBuffer + win_width(GNWWin) * movieY + movieX,
-            movieW,
-            movieH,
-            win_width(GNWWin),
-            alphaWindowBuf,
-            movieW);
+        unsigned long size = 0;
+        short tmp = 0;
+        if (db_freadLong(alphaHandle, &size) == 0 || size == 0
+            || size > 64ul * 1024 * 1024
+            || movieW <= 0 || movieH <= 0
+            || movieX < 0 || movieY < 0
+            || movieX + movieW > win_width(GNWWin)
+            || movieY + movieH > win_height(GNWWin)) {
+            db_fclose(alphaHandle);
+            alphaHandle = NULL;
+        } else {
+            db_freadInt16(alphaHandle, &tmp);
+            db_freadInt16(alphaHandle, &tmp);
+            alphaBufSize = size;
+            alphaBuf = (unsigned char*)mymalloc(size, __FILE__, __LINE__);
+            alphaWindowBuf = (unsigned char*)mymalloc((size_t)movieH * movieW, __FILE__, __LINE__);
+            unsigned char* windowBuffer = win_get_buf(GNWWin);
+            buf_to_buf(windowBuffer + win_width(GNWWin) * movieY + movieX,
+                movieW, movieH, win_width(GNWWin), alphaWindowBuf, movieW);
+        }
     }
 
-    movieRect.ulx = movieX;
-    movieRect.uly = movieY;
+    movieRect.ulx = movieX < 0 ? 0 : movieX;
+    movieRect.uly = movieY < 0 ? 0 : movieY;
     movieRect.lrx = movieW + movieX;
     movieRect.lry = movieH + movieY;
+    if (movieRect.lrx >= win_width(GNWWin)) movieRect.lrx = win_width(GNWWin) - 1;
+    if (movieRect.lry >= win_height(GNWWin)) movieRect.lry = win_height(GNWWin) - 1;
+    if (movieRect.lrx < movieRect.ulx) movieRect.lrx = movieRect.ulx;
+    if (movieRect.lry < movieRect.uly) movieRect.lry = movieRect.uly;
 
     return 0;
 }
@@ -1022,7 +1122,8 @@ static bool localMovieCallback()
 // 0x4798CC
 int movieRun(int win, char* filePath)
 {
-    if (running) {
+    if (running || win == -1 || filePath == NULL
+        || win_width(win) <= 0 || win_height(win) <= 0) {
         return 1;
     }
 
@@ -1038,10 +1139,18 @@ int movieRun(int win, char* filePath)
 // 0x479920
 int movieRunRect(int win, char* filePath, int a3, int a4, int a5, int a6)
 {
-    if (running) {
+    if (running || win == -1 || filePath == NULL
+        || win_width(win) <= 0 || win_height(win) <= 0 || a5 <= 0 || a6 <= 0) {
         return 1;
     }
-
+    // Clip the requested rect to the window.
+    if (a3 < 0) { a5 += a3; a3 = 0; }
+    if (a4 < 0) { a6 += a4; a4 = 0; }
+    if (a3 + a5 > win_width(win)) a5 = win_width(win) - a3;
+    if (a4 + a6 > win_height(win)) a6 = win_height(win) - a4;
+    if (a5 <= 0 || a6 <= 0) {
+        return 1;
+    }
     movieX = a3;
     movieY = a4;
     movieOffset = a3 + a4 * win_width(win);
@@ -1058,13 +1167,18 @@ static int stepMovie()
     int rc;
 
     if (alphaHandle != NULL) {
-        unsigned long size;
-        db_freadLong(alphaHandle, &size);
-        db_fread(alphaBuf, 1, size, alphaHandle);
+        unsigned long size = 0;
+        if (alphaBuf == NULL || db_freadLong(alphaHandle, &size) == 0
+            || size > alphaBufSize) {
+            return -1;
+        }
+        if (size > 0 && db_fread(alphaBuf, 1, size, alphaHandle) != size) {
+            return -1;
+        }
     }
 
     rc = _MVE_rmStepMovie();
-    if (rc != -1) {
+    if (rc >= 0) {
         doSubtitle();
     }
 
@@ -1080,6 +1194,8 @@ void movieSetSubtitleFunc(MovieSubtitleFunc* func)
 // 0x4799D4
 void movieSetVolume(int volume)
 {
+    if (volume < 0) volume = 0;
+    if (volume > 32767) volume = 32767;
     int normalized_volume = soundVolumeHMItoDirectSound(volume);
     movieLibSetVolume(normalized_volume);
 }
@@ -1103,7 +1219,7 @@ void movieUpdate()
         return;
     }
 
-    if (stepMovie() == -1) {
+    if (stepMovie() < 0) {
         cleanupMovie(1);
         return;
     }

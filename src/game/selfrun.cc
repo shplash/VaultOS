@@ -1,4 +1,5 @@
 #include "game/selfrun.h"
+#include "game/safe_text.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -146,7 +147,7 @@ int selfrun_prep_recording(const char* recordingName, const char* mapFileName, S
     }
 
     snprintf(selfrunData->recordingFileName, sizeof(selfrunData->recordingFileName), "%s%s", recordingName, ".vcr");
-    strcpy(selfrunData->mapFileName, mapFileName);
+    bounded_copy(selfrunData->mapFileName, sizeof(selfrunData->mapFileName), mapFileName);
 
     selfrunData->stopKeyCode = KEY_CTRL_R;
 

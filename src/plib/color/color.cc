@@ -104,6 +104,14 @@ static ColorCloseFunc* closeFunc;
 // 0x6ABB60
 static ColorOpenFunc* openFunc;
 
+
+static unsigned char gammaLookup(unsigned char value)
+{
+    // Palette bytes are 6-bit in valid data; clamp anything larger instead
+    // of reading past the 64-entry gamma table.
+    return currentGammaTable[value > 63 ? 63 : value];
+}
+
 // 0x4BFDC0
 static void* colorOpen(const char* filePath)
 {
@@ -181,12 +189,17 @@ Color colorMixMul(Color a, Color b)
 // 0x4BFE74
 int calculateColor(int a1, int a2)
 {
-    return intensityColorTable[a2][a1 >> 9];
+    if (a2 < 0 || a2 > 255) return 0;
+    int index = a1 >> 9;
+    if (index < 0) index = 0;
+    if (index > 255) index = 255;
+    return intensityColorTable[a2][index];
 }
 
 // 0x4BFE8C
 Color RGB2Color(ColorRGB c)
 {
+    if (c < 0 || c >= 32768) return 0;
     return colorTable[c];
 }
 
@@ -194,6 +207,7 @@ Color RGB2Color(ColorRGB c)
 int Color2RGB(int a1)
 {
     int v1, v2, v3;
+    if (a1 < 0 || a1 > 255) return 0;
 
     v1 = cmap[3 * a1] >> 1;
     v2 = cmap[3 * a1 + 1] >> 1;
@@ -204,36 +218,33 @@ int Color2RGB(int a1)
 
 // Performs animated palette transition.
 //
+
 // 0x4BFEE0
 void fadeSystemPalette(unsigned char* oldPalette, unsigned char* newPalette, int steps)
 {
+    if (oldPalette == NULL || newPalette == NULL) return;
+    if (steps < 0) steps = 0;
+    if (steps > 10000) steps = 10000;
     for (int step = 0; step < steps; step++) {
         sharedFpsLimiter.mark();
-
         unsigned char palette[768];
-
         for (int index = 0; index < 768; index++) {
-            palette[index] = oldPalette[index] - (oldPalette[index] - newPalette[index]) * step / steps;
+            palette[index] = (unsigned char)(oldPalette[index]
+                - (oldPalette[index] - newPalette[index]) * step / steps);
         }
-
-        if (colorFadeBkFuncP != NULL) {
-            if (step % 128 == 0) {
-                colorFadeBkFuncP();
-            }
+        if (colorFadeBkFuncP != NULL && step % 128 == 0) {
+            colorFadeBkFuncP();
         }
-
         setSystemPalette(palette);
         renderPresent();
         sharedFpsLimiter.throttle();
     }
-
     sharedFpsLimiter.mark();
     setSystemPalette(newPalette);
     renderPresent();
     sharedFpsLimiter.throttle();
 }
 
-// 0x4BFF94
 void colorSetFadeBkFunc(fade_bk_func* callback)
 {
     colorFadeBkFuncP = callback;
@@ -247,48 +258,55 @@ void setBlackSystemPalette()
     setSystemPalette(tmp);
 }
 
+
 // 0x4BFFA4
 void setSystemPalette(unsigned char* palette)
 {
+    if (palette == NULL) return;
     unsigned char newPalette[768];
-
     for (int index = 0; index < 768; index++) {
-        newPalette[index] = currentGammaTable[palette[index]];
+        newPalette[index] = gammaLookup(palette[index]);
         systemCmap[index] = palette[index];
     }
-
     GNW95_SetPalette(newPalette);
 }
 
-// 0x4BFFE0
 unsigned char* getSystemPalette()
 {
     return systemCmap;
 }
 
+
 // 0x4BFFE8
 void setSystemPaletteEntries(unsigned char* palette, int start, int end)
 {
-    unsigned char newPalette[768];
-
-    int length = end - start + 1;
-    for (int index = 0; index < length; index++) {
-        newPalette[index * 3] = currentGammaTable[palette[index * 3]];
-        newPalette[index * 3 + 1] = currentGammaTable[palette[index * 3 + 1]];
-        newPalette[index * 3 + 2] = currentGammaTable[palette[index * 3 + 2]];
-
-        systemCmap[start * 3 + index * 3] = palette[index * 3];
-        systemCmap[start * 3 + index * 3 + 1] = palette[index * 3 + 1];
-        systemCmap[start * 3 + index * 3 + 2] = palette[index * 3 + 2];
+    if (palette == NULL) return;
+    // Clamp to the 256-entry palette; crafted MVE ranges (start/count as
+    // unsigned shorts) must not overflow newPalette/systemCmap.
+    if (end < start) return;
+    if (start < 0) {
+        palette += (long long)(-start) * 3;
+        start = 0;
     }
-
-    GNW95_SetPaletteEntries(newPalette, start, end - start + 1);
+    if (start > 255) return;
+    if (end > 255) end = 255;
+    int length = end - start + 1;
+    unsigned char newPalette[768];
+    for (int index = 0; index < length; index++) {
+        for (int component = 0; component < 3; component++) {
+            unsigned char value = palette[index * 3 + component];
+            newPalette[index * 3 + component] = gammaLookup(value);
+            systemCmap[(start + index) * 3 + component] = value;
+        }
+    }
+    GNW95_SetPaletteEntries(newPalette, start, length);
 }
 
-// 0x4C00D8
 void getSystemPaletteEntry(int entry, unsigned char* r, unsigned char* g, unsigned char* b)
 {
     int baseIndex;
+    if (r == NULL || g == NULL || b == NULL) return;
+    if (entry < 0 || entry > 255) { *r = *g = *b = 0; return; }
 
     baseIndex = entry * 3;
     *r = systemCmap[baseIndex];
@@ -432,81 +450,100 @@ static void setMixTable()
     }
 }
 
+
 // 0x4C046C
 bool loadColorTable(const char* path)
 {
+    if (path == NULL) {
+        errorStr = _aColor_cColorTa;
+        return false;
+    }
     if (colorNameMangler != NULL) {
         path = colorNameMangler(path);
+        if (path == NULL) {
+            errorStr = _aColor_cColorTa;
+            return false;
+        }
     }
 
-    // NOTE: Uninline.
     void* handle = colorOpen(path);
     if (handle == nullptr) {
         errorStr = _aColor_cColorTa;
         return false;
     }
 
+    // Read into temporaries and only commit on complete success, so a
+    // truncated color.pal cannot leave uninitialized/stale tables in use.
+    unsigned char newCmap[768];
+    unsigned char newMapped[256];
     for (int index = 0; index < 256; index++) {
-        unsigned char r;
-        unsigned char g;
-        unsigned char b;
-
-        // NOTE: Uninline.
-        colorRead(handle, &r, sizeof(r));
-
-        // NOTE: Uninline.
-        colorRead(handle, &g, sizeof(g));
-
-        // NOTE: Uninline.
-        colorRead(handle, &b, sizeof(b));
-
-        if (r <= 0x3F && g <= 0x3F && b <= 0x3F) {
-            mappedColor[index] = 1;
-        } else {
-            r = 0;
-            g = 0;
-            b = 0;
-            mappedColor[index] = 0;
+        unsigned char rgb[3];
+        if (colorRead(handle, rgb, sizeof(rgb)) != (int)sizeof(rgb)) {
+            colorClose(handle);
+            errorStr = _aColor_cColorTa;
+            return false;
         }
-
-        cmap[index * 3] = r;
-        cmap[index * 3 + 1] = g;
-        cmap[index * 3 + 2] = b;
+        unsigned char r = rgb[0];
+        unsigned char g = rgb[1];
+        unsigned char b = rgb[2];
+        if (r <= 0x3F && g <= 0x3F && b <= 0x3F) {
+            newMapped[index] = 1;
+        } else {
+            r = g = b = 0;
+            newMapped[index] = 0;
+        }
+        newCmap[index * 3] = r;
+        newCmap[index * 3 + 1] = g;
+        newCmap[index * 3 + 2] = b;
     }
 
-    // NOTE: Uninline.
-    colorRead(handle, colorTable, 0x8000);
+    static unsigned char newColorTable[32768];
+    if (colorRead(handle, newColorTable, 0x8000) != 0x8000) {
+        colorClose(handle);
+        errorStr = _aColor_cColorTa;
+        return false;
+    }
 
-    unsigned int type;
-    // NOTE: Uninline.
-    colorRead(handle, &type, sizeof(type));
+    unsigned int type = 0;
+    if (colorRead(handle, &type, sizeof(type)) != (int)sizeof(type)) {
+        colorClose(handle);
+        errorStr = _aColor_cColorTa;
+        return false;
+    }
 
+    static unsigned char newIntensity[256][256];
+    static unsigned char newMixAdd[256][256];
+    static unsigned char newMixMul[256][256];
+    bool hasNewTables = false;
     if (type == 'NEWC') {
-        // NOTE: Uninline.
-        colorRead(handle, intensityColorTable, 0x10000);
+        if (colorRead(handle, newIntensity, 0x10000) != 0x10000
+            || colorRead(handle, newMixAdd, 0x10000) != 0x10000
+            || colorRead(handle, newMixMul, 0x10000) != 0x10000) {
+            colorClose(handle);
+            errorStr = _aColor_cColorTa;
+            return false;
+        }
+        hasNewTables = true;
+    }
+    colorClose(handle);
 
-        // NOTE: Uninline.
-        colorRead(handle, colorMixAddTable, 0x10000);
-
-        // NOTE: Uninline.
-        colorRead(handle, colorMixMulTable, 0x10000);
+    memcpy(cmap, newCmap, sizeof(cmap));
+    memcpy(mappedColor, newMapped, sizeof(mappedColor));
+    memcpy(colorTable, newColorTable, sizeof(colorTable));
+    if (hasNewTables) {
+        memcpy(intensityColorTable, newIntensity, sizeof(intensityColorTable));
+        memcpy(colorMixAddTable, newMixAdd, sizeof(colorMixAddTable));
+        memcpy(colorMixMulTable, newMixMul, sizeof(colorMixMulTable));
     } else {
         setIntensityTables();
-
         for (int index = 0; index < 256; index++) {
             setMixTableColor(index);
         }
     }
-
     rebuildColorBlendTables();
-
-    // NOTE: Uninline.
-    colorClose(handle);
-
     return true;
 }
 
-// 0x4C063C
 char* colorError()
 {
     return errorStr;
@@ -515,6 +552,7 @@ char* colorError()
 // 0x4C0644
 void setColorPalette(unsigned char* pal)
 {
+    if (pal == NULL) return;
     memcpy(cmap, pal, sizeof(cmap));
     memset(mappedColor, 1, sizeof(mappedColor));
 }
@@ -523,6 +561,7 @@ void setColorPalette(unsigned char* pal)
 void setColorPaletteEntry(int entry, unsigned char r, unsigned char g, unsigned char b)
 {
     int baseIndex;
+    if (entry < 0 || entry > 255) return;
 
     baseIndex = entry * 3;
     cmap[baseIndex] = r;
@@ -534,6 +573,8 @@ void setColorPaletteEntry(int entry, unsigned char r, unsigned char g, unsigned 
 void getColorPaletteEntry(int entry, unsigned char* r, unsigned char* g, unsigned char* b)
 {
     int baseIndex;
+    if (r == NULL || g == NULL || b == NULL) return;
+    if (entry < 0 || entry > 255) { *r = *g = *b = 0; return; }
 
     baseIndex = entry * 3;
     *r = cmap[baseIndex];
@@ -613,60 +654,72 @@ static void rebuildColorBlendTables()
     }
 }
 
+
 // 0x4C0948
 unsigned char* getColorBlendTable(int ch)
 {
-    unsigned char* ptr;
-
+    if (ch < 0 || ch > 255 || mallocPtr == NULL) return NULL;
     if (blendTable[ch] == NULL) {
-        ptr = (unsigned char*)mallocPtr(4100);
-        *(int*)ptr = 1;
+        unsigned char* ptr = (unsigned char*)mallocPtr(4100);
+        if (ptr == NULL) return NULL;
+        *(int*)ptr = 0;
         blendTable[ch] = ptr + 4;
-        buildBlendTable(blendTable[ch], ch);
+        buildBlendTable(blendTable[ch], (unsigned char)ch);
     }
-
-    ptr = blendTable[ch];
-    *(int*)((unsigned char*)ptr - 4) = *(int*)((unsigned char*)ptr - 4) + 1;
-
+    unsigned char* ptr = blendTable[ch];
+    *(int*)((unsigned char*)ptr - 4) += 1;
     return ptr;
 }
+
 
 // 0x4C09A8
 void freeColorBlendTable(int a1)
 {
+    if (a1 < 0 || a1 > 255) return;
     unsigned char* v2 = blendTable[a1];
-    if (v2 != NULL) {
-        int* count = (int*)(v2 - sizeof(int));
-        *count -= 1;
-        if (*count == 0) {
-            freePtr(count);
-            blendTable[a1] = NULL;
-        }
+    if (v2 == NULL) return;
+    int* count = (int*)(v2 - sizeof(int));
+    if (*count <= 0) {
+        // Extra free: do not drive the refcount negative or free twice.
+        return;
+    }
+    *count -= 1;
+    if (*count == 0) {
+        blendTable[a1] = NULL;
+        if (freePtr != NULL) freePtr(count);
     }
 }
 
-// 0x4C09E0
 void colorRegisterAlloc(ColorMallocFunc* mallocProc, ColorReallocFunc* reallocProc, ColorFreeFunc* freeProc)
 {
-    mallocPtr = mallocProc;
-    reallocPtr = reallocProc;
-    freePtr = freeProc;
+    if (mallocProc != NULL && reallocProc != NULL && freeProc != NULL) {
+        mallocPtr = mallocProc;
+        reallocPtr = reallocProc;
+        freePtr = freeProc;
+    } else {
+        mallocPtr = defaultMalloc;
+        reallocPtr = defaultRealloc;
+        freePtr = defaultFree;
+    }
 }
+
 
 // 0x4C09F4
 void colorGamma(double value)
 {
-    currentGamma = value;
-
-    for (int i = 0; i < 64; i++) {
-        double value = pow(i, currentGamma);
-        currentGammaTable[i] = (unsigned char)std::clamp(value, 0.0, 63.0);
+    // Reject NaN/inf/negative gamma from config; keep the previous value.
+    if (!(value >= 0.0) || value > 10.0) {
+        value = currentGamma;
     }
-
+    currentGamma = value;
+    for (int i = 0; i < 64; i++) {
+        double gammaValue = pow((double)i, currentGamma);
+        if (!(gammaValue >= 0.0)) gammaValue = 0.0;
+        currentGammaTable[i] = (unsigned char)std::clamp(gammaValue, 0.0, 63.0);
+    }
     setSystemPalette(systemCmap);
 }
 
-// 0x4C0A90
 double colorGetGamma()
 {
     return currentGamma;
@@ -701,6 +754,10 @@ bool colorPushColorPalette()
     }
 
     ColorPaletteStackEntry* entry = (ColorPaletteStackEntry*)malloc(sizeof(*entry));
+    if (entry == NULL) {
+        errorStr = _aColor_cColorpa;
+        return false;
+    }
     colorPaletteStack[tos] = entry;
 
     memcpy(entry->mappedColors, mappedColor, sizeof(mappedColor));
@@ -723,6 +780,10 @@ bool colorPopColorPalette()
     tos--;
 
     ColorPaletteStackEntry* entry = colorPaletteStack[tos];
+    if (entry == NULL) {
+        errorStr = aColor_cColor_0;
+        return false;
+    }
 
     memcpy(mappedColor, entry->mappedColors, sizeof(mappedColor));
     memcpy(cmap, entry->cmap, sizeof(cmap));
@@ -762,21 +823,27 @@ bool initColors()
     return true;
 }
 
+
 // 0x4C159C
 void colorsClose()
 {
+    // Free blend tables outright (not via refcount decrement) so repeated
+    // close cannot decrement again; pointers are nulled.
     for (int index = 0; index < 256; index++) {
-        freeColorBlendTable(index);
+        if (blendTable[index] != NULL) {
+            unsigned char* base = blendTable[index] - sizeof(int);
+            blendTable[index] = NULL;
+            if (freePtr != NULL) freePtr(base);
+        }
     }
-
-    for (int index = 0; index < tos; index++) {
+    for (int index = 0; index < tos && index < COLOR_PALETTE_STACK_CAPACITY; index++) {
         free(colorPaletteStack[index]);
+        colorPaletteStack[index] = NULL;
     }
-
     tos = 0;
+    colorsInited = false;
 }
 
-// 0x4C15E8
 unsigned char* getColorPalette()
 {
     return cmap;
