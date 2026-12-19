@@ -925,7 +925,7 @@ static void movieRenderSubtitles()
         const int colorG = gMovieSubtitlesColorG < 0 ? 0 : (gMovieSubtitlesColorG > 31 ? 31 : gMovieSubtitlesColorG);
         const int colorB = gMovieSubtitlesColorB < 0 ? 0 : (gMovieSubtitlesColorB > 31 ? 31 : gMovieSubtitlesColorB);
         int colorIndex = (colorR << 10) | (colorG << 5) | colorB;
-        _windowWrapLine(gMovieWindow, gMovieSubtitleHead->text != nullptr ? gMovieSubtitleHead->text : "",
+        _windowWrapLine(gMovieWindow, gMovieSubtitleHead->text,
             row.width, row.height, row.x, row.y, _colorTable[colorIndex] | 0x2000000, TEXT_ALIGNMENT_CENTER);
 
         // Rect edges are inclusive, so the row ends on its last pixel rather
